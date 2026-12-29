@@ -1,9 +1,9 @@
 # DOWN Resource Budget & Measurement Strategy
 
-- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
-- **Important**: Every baseline figure below is directly measured from Milestone 3.1/3.2 artifacts; all Milestone 3.3+ budgets are **PROPOSED TARGETS (NOT MEASURED)** until services are implemented and benchmarked in QEMU.
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B — Core Services Resource Baseline & Measurement Strategy
+- **Important**: Baseline figures below are directly measured on target ARM64/QEMU artifacts (including Milestone 3.3.1B `down-logd`); unimplemented components (`down-init`, `down-svcmgr`, `down-healthd`) and aggregate system idle deltas remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked together in QEMU.
 
-## 1. Measured Current Baseline (Milestones 3.1 & 3.2)
+## 1. Measured Current Baseline (Milestones 3.1 – 3.3.1B)
 
 | Metric | Observed Baseline | Source / Condition |
 | :--- | :--- | :--- |
@@ -12,18 +12,20 @@
 | **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,244–16,260 kB` (`~15.9 MiB`) | Includes kernel image/slabs/buffers + BusyBox userspace |
 | **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2) |
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
-| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A) |
+| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A/B) |
 | **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `528,524` bytes (`516 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
+| **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=283885, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
+| **`down-logd` Idle QEMU Memory (`smaps_rollup` / `status`)** | `588 KiB` `Pss` (`1,604 KiB` `VmRSS`, `104 KiB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 4,056 kB`, `VmStk: 132 kB`); note `down-logd` CPU usage and ring/rotation footprint are not measured yet |
 
 ## 2. Proposed Resource Budgets (Not Measured)
 
-All figures below are **design budgets (proposed, not measured)** to guide Milestone 3.3.1+ implementation. On our `112.0 MiB` QEMU baseline, the entire core userspace control plane must consume under `~6%` of total usable RAM while leaving `> 90 MiB` free for graphics, media, and applications.
+All aggregate/future daemon budgets below are **design budgets (proposed, not measured)** to guide Milestone 3.3.1+ implementation (except `down-logd`'s idle single-process binary size and `Pss`/`VmRSS` baseline measured in Section 1; idle CPU and under-load burst overhead remain **Not Measured**). On our `112.0 MiB` QEMU baseline, the entire core userspace control plane must consume under `~6%` of total usable RAM while leaving `> 90 MiB` free for graphics, media, and applications.
 
 | Component | Proposed Binary Size | Proposed RSS (`VmRSS` / `Pss`) | Proposed Idle CPU | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **`down-init`** (future PID 1) | `<= 400 KiB` | `<= 1.0 MiB` (`Pss`) | `0.0%` (blocked in `wait`/`epoll_wait`) | **Proposed (Not Measured)** |
 | **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Proposed (Not Measured)** |
-| **`down-logd`** (incl. `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | **Proposed (Not Measured)** |
+| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & idle `588 KiB Pss` measured; future ring/CPU **Not Measured** |
 | **`down-healthd`** (`10s` tick) | `<= 450 KiB` | `<= 1.2 MiB` (`Pss`) | `< 0.2%` averaged over 60s | **Proposed (Not Measured)** |
 | **Log Storage (`tmpfs` `/run/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Proposed (Not Measured)** |
 | **Total Core Services Overhead** | `<= 1.8 MiB` flash | **`<= 6.0 MiB` total RAM (`Pss` + `tmpfs` logs)** | **`< 0.5%` aggregate idle CPU** | **Proposed (Not Measured)** |

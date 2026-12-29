@@ -12,3 +12,7 @@ fi
 if [ -f "${TARGET_DIR}/usr/bin/down-info" ]; then
 	chmod 0755 "${TARGET_DIR}/usr/bin/down-info"
 fi
+
+if [ -f "${TARGET_DIR}/usr/bin/down-logd" ]; then
+	chmod 0755 "${TARGET_DIR}/usr/bin/down-logd"
+fi

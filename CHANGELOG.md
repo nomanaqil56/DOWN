@@ -2,6 +2,28 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.1B] - 2026-12-29
+
+### Added
+- Implemented the first DOWN OS core daemon [`system/down-logd/`](file:///D:/DOWN/PROJECT/system/down-logd/README.md) (`down-logd v0.1.0`, `edition = "2024"`, zero external dependencies, built on `down-runtime`):
+  - `src/protocol.rs` — bounded `<LEVEL>\0<SERVICE>\0<MESSAGE>` parser (`576` B datagram cap, `32` B `[A-Za-z0-9._-]` service ID, `512` B message cap, all 8 severity levels `EMERGENCY..DEBUG`, UTF-8/empty/trailing-NUL rejection) and zero-heap-allocation `768` B stack formatter with control-character sanitization and kernel `SCM_CREDENTIALS` (`pid`/`uid`/`gid`) attribution.
+  - `src/config.rs` — `KEY=VALUE` configuration loader (`--config`, `DOWN_LOGD_CONFIG`, `/etc/down/logd.conf`) supporting `socket_path`, `log_file`, `log_file_mode`, and `max_file_bytes` while rejecting unknown keys or permissive file modes (`> 0o660` / exec bits / world bits).
+  - `src/storage.rs` — append-only `O_NOFOLLOW` regular-file writer creating parent directories safely, tightening pre-existing file permission bits, enforcing `max_file_bytes` (`512 KiB` default) without truncating existing logs, and handling write I/O failures safely.
+  - `src/daemon.rs` & `src/main.rs` — single-threaded `Epoll` + `SignalFd` (`SIGTERM`/`SIGINT`) loop on `UnixDgramSocket::bind(..., true)` (`SO_PASSCRED`) with signal-priority shutdown stopping new message intake, flushing/syncing storage, and emitting `READY=1`/`STOPPING=1` notifications.
+  - `tests/logd_integration.rs` & `system/down-logd/README.md` — unit and end-to-end daemon tests covering all 8 severities, invalid inputs/oversized datagrams/missing credentials, forged payload rejection, multi-client writes, append preservation, restrictive modes, file-cap/write errors, `SIGTERM`/`SIGINT` graceful shutdown, `READY=1`/`STOPPING=1` notifications, bind conflict `AddrInUse`, and post-drop socket-path preservation.
+- Packaged `down-logd` natively in `BR2_EXTERNAL`: added [`package/down-logd/`](file:///D:/DOWN/PROJECT/buildroot/down-external/package/down-logd/down-logd.mk), enabled `BR2_PACKAGE_DOWN_LOGD=y` in `down_qemu_aarch64_defconfig`, installed `/usr/bin/down-logd` (`0755`), and refactored [`external.mk`](file:///D:/DOWN/PROJECT/buildroot/down-external/external.mk) + [`down-system.mk`](file:///D:/DOWN/PROJECT/buildroot/down-external/package/down-system/down-system.mk) to share `DOWN_BUILD_RUST_PACKAGE`.
+
+### Changed
+- Updated Root [`Cargo.toml`](file:///D:/DOWN/PROJECT/Cargo.toml) & [`Cargo.lock`](file:///D:/DOWN/PROJECT/Cargo.lock) to include workspace member `system/down-logd`.
+- Updated [`down-system/scripts/build-down.sh`](file:///D:/DOWN/PROJECT/down-system/scripts/build-down.sh) and [`buildroot/down-external/board/qemu-aarch64/post-build.sh`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/post-build.sh) to validate, build, permission-normalize, and verify `/usr/bin/down-logd` inside `rootfs.ext4` via `debugfs`.
+- Updated [`README.md`](file:///D:/DOWN/PROJECT/README.md), [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md), [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), [`service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), and [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md). (`down-svcmgr`, `down-healthd`, and `down-init` remain unimplemented.)
+
+### Verified
+- `cargo fmt --all -- --check`: passed; `cargo tree --workspace --offline`: zero external crates.
+- Host workspace tests (`RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked`): `35/35` passed (`24` `down-runtime`, `7` `down-logd` lib, `2` `logd_integration`, `2` `down-info`).
+- Buildroot ARM64 stripped `/usr/bin/down-logd`: `299,656` bytes (`text=283885, data=9896, bss=232`), linking `libgcc_s.so.1` and `libc.so.6`; `build-down.sh` & `tests/verify-milestone-3.2.sh` (`5/5` checks) passed.
+- QEMU ARM64 (`Linux 6.18.7`, glibc `2.44`): `/usr/bin/down-logd` live run (`Threads: 1`, `Pss: 588 KiB`, `VmRSS: 1,604 KiB`, `Private_Dirty: 104 KiB`, `0640` log file, clean `SIGTERM` shutdown, duplicate bind `AddrInUse`), plus `33/33` ARM64 tests passed (`24` `down-runtime`, `7` `down-logd` lib, `2` `logd_integration`).
+
 ## [Milestone 3.3.1A — Socket Cleanup Hardening] - 2026-12-29
 
 ### Fixed

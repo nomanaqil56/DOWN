@@ -1,7 +1,7 @@
 # DOWN Core Services Architecture
 
-- **Milestone**: 3.3.0 / 3.3.1A — DOWN Core Services Architecture & `down-runtime` Foundation
-- **Status**: `down-runtime` (`system/down-runtime/`) implemented in Milestone 3.3.1A; core daemons (`down-logd`, `down-svcmgr`, `down-healthd`, `down-init`) remain design-only and are NOT yet implemented
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B — DOWN Core Services Architecture, `down-runtime`, and `down-logd`
+- **Status**: `down-runtime` (`system/down-runtime/`, Milestone 3.3.1A) and `down-logd` (`system/down-logd/`, Milestone 3.3.1B append-only daemon) are implemented; `down-svcmgr`, `down-healthd`, `down-init`, and future ring/rotation extensions remain design-only and are NOT yet implemented
 - **Target Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` baseline and future embedded/TV SoCs), glibc `2.44`, Rust `1.101.0`
 
 ## 1. Design Goals & Baseline Constraints
@@ -69,22 +69,14 @@ Implemented in [`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runt
 - **Configuration Handling (`config`)**: Bounded (`64 KiB` default cap), strict `KEY=VALUE` parser (`KeyValueConfig`) rejecting malformed lines, duplicate keys (unless allowed), and oversized files.
 - **Error Handling (`error`)**: Lightweight `enum DownError` implementing `Display`, `std::error::Error`, and `From<io::Error>` without panic-driven control flow.
 - **Resource & System Helpers (`sysinfo`)**: Reusable `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/loadavg`, `/proc/<pid>/status`, `/proc/cpuinfo`, `/sys`, device-tree, and `/etc/os-release` parsers now shared directly by `down-info` (`down-system/`) and future `down-healthd`.
-- **Logging Interface (Deferred to Milestone 3.3.1B)**: Non-blocking `AF_UNIX` `SOCK_DGRAM` client targeting `/run/down/log.sock` will be added alongside `down-logd`.
+- **Logging Interface (Future Client Helper)**: Non-blocking `AF_UNIX` `SOCK_DGRAM` client wrapper in `down-runtime` targeting `/run/down/log.sock` (`<LEVEL>\0<SERVICE>\0<MESSAGE>`) can be layered later cleanly atop `UnixDgramSocket` (services or `down-svcmgr` log forwarders can already use `UnixDgramSocket::send_to` directly).
 
-### 4.2 `down-logd` (Centralized Logging)
-- **Transport**: Listens on `AF_UNIX` `SOCK_DGRAM` `/run/down/log.sock` (optionally pre-created by `down-svcmgr` so early boot logs never drop).
-- **Log Record Schema**: Fixed maximum message size (`512` bytes payload) containing:
-  - Monotonic kernel timestamp (`CLOCK_MONOTONIC` milliseconds)
-  - Severity (`ERROR`, `WARN`, `INFO`, `DEBUG`)
-  - Kernel-authenticated `pid`, `uid`, and `gid` obtained on `/run/down/log.sock` (`SOCK_DGRAM`) by enabling `SO_PASSCRED` on the receiving socket and inspecting `SCM_CREDENTIALS` ancillary control messages via `recvmsg()` (never trusting PID/UID/GID fields supplied in an application payload)
-  - Service tag (`<= 32` bytes)
-- **Memory & Storage Management**:
-  - Preallocated in-memory circular buffer (`64 KiB`–`128 KiB` default) serving fast tail queries (`downctl logs`).
-  - Bounded log rotation on `/run/log/down.log` (e.g., `256 KiB` x `2` rotated files = `512 KiB` hard cap on `tmpfs`, preventing `/run` `tmpfs` RAM exhaustion).
-  - Persistent flash sink is deferred and opt-in (to avoid wearing out embedded eMMC/NAND flash with routine `INFO` logs).
-- **Startup, Shutdown & Crash Reporting**:
-  - `down-svcmgr` captures child `stdout`/`stderr` pipes (non-blocking in `epoll`) and forwards lines into `down-logd`, preserving Rust panic messages.
-  - `down-svcmgr` emits structured lifecycle events (`STARTING`, `READY`, `STOPPING`, `EXITED`, `SIGNALED`, `CRASH_LOOP_QUARANTINED`) directly to `down-logd`.
+### 4.2 `down-logd` (Centralized Logging — Initial Implementation in Milestone 3.3.1B)
+Implemented in [`system/down-logd/`](file:///D:/DOWN/PROJECT/system/down-logd/README.md) using `down-runtime` (`epoll`, `signalfd`, `UnixDgramSocket`, `notify`, `KeyValueConfig`) with zero external crates and single-threaded execution (`Threads: 1`):
+- **Transport**: Listens on non-blocking `AF_UNIX` `SOCK_DGRAM` `/run/down/log.sock` (configurable via `KEY=VALUE` `/etc/down/logd.conf` or `--config <PATH>`). Never unlinks pre-existing paths on bind or `Drop`; future `down-svcmgr` owns `/run/down/` cleanup across restarts.
+- **Wire Protocol & Security**: Fixed `576`-byte datagram cap (`<LEVEL>\0<SERVICE>\0<MESSAGE>`), `<= 32`-byte service tag (`[A-Za-z0-9._-]`), `<= 512`-byte message text (control bytes replaced with spaces), all `8` severity levels (`EMERGENCY`, `ALERT`, `CRITICAL`, `ERROR`, `WARNING`, `NOTICE`, `INFO`, `DEBUG`), and kernel-authenticated `pid`/`uid`/`gid` obtained solely via `SO_PASSCRED` + `SCM_CREDENTIALS`.
+- **Current Output & Bounds**: Uses append-only bounded regular-file output at `/var/log/down.log` (`O_NOFOLLOW`, default `0640`, default `524,288`-byte `max_file_bytes` cap so `tmpfs` `/var/log -> ../tmp` cannot exhaust RAM) with graceful I/O error handling (`write_errors` counter, no crashes). Formatted into a `768`-byte stack buffer with daemon `UNIX_EPOCH` timestamps (`<secs>.<millis:03>`) without heap allocation on the hot path.
+- **Deferred Enhancements (Milestone 3.3.2+)**: In-memory tail ring buffer (`64–128 KiB` for `downctl logs`), multi-file size rotation (`256 KiB x 2`), monotonic `CLOCK_MONOTONIC` timestamp export in `down-runtime`, and `down-svcmgr` `stdout`/`stderr` + lifecycle forwarding (`down-svcmgr` is not implemented yet).
 
 ### 4.3 `down-svcmgr` (Service Manager)
 A focused, simple supervisor rather than a complex systemd clone:

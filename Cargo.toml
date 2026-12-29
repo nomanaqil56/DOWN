@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "system/down-runtime",
+    "system/down-logd",
     "down-system",
 ]
 resolver = "3"

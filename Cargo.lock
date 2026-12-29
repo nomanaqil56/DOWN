@@ -10,5 +10,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "down-logd"
+version = "0.1.0"
+dependencies = [
+ "down-runtime",
+]
+
+[[package]]
 name = "down-runtime"
 version = "0.1.0"

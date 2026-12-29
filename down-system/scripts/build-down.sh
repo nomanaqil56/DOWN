@@ -57,12 +57,15 @@ for ext_file in \
     "${PROJECT_ROOT}/Cargo.toml" \
     "${PROJECT_ROOT}/Cargo.lock" \
     "${PROJECT_ROOT}/system/down-runtime/Cargo.toml" \
+    "${PROJECT_ROOT}/system/down-logd/Cargo.toml" \
     "${BR2_EXTERNAL_DIR}/external.desc" \
     "${BR2_EXTERNAL_DIR}/Config.in" \
     "${BR2_EXTERNAL_DIR}/external.mk" \
     "${BR2_EXTERNAL_DIR}/configs/down_qemu_aarch64_defconfig" \
     "${BR2_EXTERNAL_DIR}/package/down-system/Config.in" \
     "${BR2_EXTERNAL_DIR}/package/down-system/down-system.mk" \
+    "${BR2_EXTERNAL_DIR}/package/down-logd/Config.in" \
+    "${BR2_EXTERNAL_DIR}/package/down-logd/down-logd.mk" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/post-build.sh" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release"; do
     if [ ! -f "${ext_file}" ]; then
@@ -71,10 +74,12 @@ for ext_file in \
     fi
 done
 
-if ! grep -q '^BR2_PACKAGE_DOWN_SYSTEM=y$' "${BUILDROOT_OUT}/.config"; then
-    echo "ERROR: BR2_PACKAGE_DOWN_SYSTEM=y is not enabled in ${BUILDROOT_OUT}/.config" >&2
-    exit 1
-fi
+for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD; do
+    if ! grep -q "^${req_pkg}=y$" "${BUILDROOT_OUT}/.config"; then
+        echo "ERROR: ${req_pkg}=y is not enabled in ${BUILDROOT_OUT}/.config" >&2
+        exit 1
+    fi
+done
 
 echo "[5/9] Running Rust workspace unit tests (${HOST_TARGET})..."
 (
@@ -82,47 +87,61 @@ echo "[5/9] Running Rust workspace unit tests (${HOST_TARGET})..."
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo test --workspace --offline --locked --target "${HOST_TARGET}"
 )
 
-echo "[6/9] Building down-system package through Buildroot (-j${JOBS})..."
-if compgen -G "${BUILDROOT_OUT}/build/down-system-*/.stamp_target_installed" > /dev/null; then
-    make -C "${BUILDROOT_OUT}" \
-        BR2_EXTERNAL="${BR2_EXTERNAL_DIR}" \
-        -j"${JOBS}" BR2_JLEVEL="${JOBS}" \
-        down-system-rebuild
-else
-    make -C "${BUILDROOT_OUT}" \
-        BR2_EXTERNAL="${BR2_EXTERNAL_DIR}" \
-        -j"${JOBS}" BR2_JLEVEL="${JOBS}" \
-        down-system
-fi
+build_or_rebuild_br_pkg() {
+    local pkg="$1"
+    if compgen -G "${BUILDROOT_OUT}/build/${pkg}-*/.stamp_target_installed" > /dev/null; then
+        make -C "${BUILDROOT_OUT}" \
+            BR2_EXTERNAL="${BR2_EXTERNAL_DIR}" \
+            -j"${JOBS}" BR2_JLEVEL="${JOBS}" \
+            "${pkg}-rebuild"
+    else
+        make -C "${BUILDROOT_OUT}" \
+            BR2_EXTERNAL="${BR2_EXTERNAL_DIR}" \
+            -j"${JOBS}" BR2_JLEVEL="${JOBS}" \
+            "${pkg}"
+    fi
+}
 
-TARGET_BIN="${BUILDROOT_OUT}/target/usr/bin/down-info"
-echo "[7/9] Validating installed ARM64 ELF executable (${TARGET_BIN})..."
-if [ ! -f "${TARGET_BIN}" ]; then
-    echo "ERROR: Installed executable missing at ${TARGET_BIN}" >&2
-    exit 1
-fi
-
-FILE_DESC="$(file "${TARGET_BIN}")"
-echo "  file: ${FILE_DESC}"
-case "${FILE_DESC}" in
-    *"ELF 64-bit"*"ARM aarch64"*"dynamically linked"*"/lib/ld-linux-aarch64.so.1"*)
-        ;;
-    *)
-        echo "ERROR: Executable failed ARM64 dynamic ELF validation: ${FILE_DESC}" >&2
+validate_arm64_elf() {
+    local bin_path="$1"
+    echo "  Validating ${bin_path}..."
+    if [ ! -f "${bin_path}" ]; then
+        echo "ERROR: Installed executable missing at ${bin_path}" >&2
         exit 1
-        ;;
-esac
+    fi
 
-DYNAMIC_INFO="$(readelf -d "${TARGET_BIN}")"
-echo "${DYNAMIC_INFO}" | grep -E "NEEDED|FLAGS" || true
-if ! echo "${DYNAMIC_INFO}" | grep -q '\[libc\.so\.6\]'; then
-    echo "ERROR: Executable is missing libc.so.6 dynamic dependency" >&2
-    exit 1
-fi
-if ! echo "${DYNAMIC_INFO}" | grep -q '\[libgcc_s\.so\.1\]'; then
-    echo "ERROR: Executable is missing libgcc_s.so.1 dynamic dependency" >&2
-    exit 1
-fi
+    local file_desc
+    file_desc="$(file "${bin_path}")"
+    echo "  file: ${file_desc}"
+    case "${file_desc}" in
+        *"ELF 64-bit"*"ARM aarch64"*"dynamically linked"*"/lib/ld-linux-aarch64.so.1"*)
+            ;;
+        *)
+            echo "ERROR: Executable failed ARM64 dynamic ELF validation: ${file_desc}" >&2
+            exit 1
+            ;;
+    esac
+
+    local dynamic_info
+    dynamic_info="$(readelf -d "${bin_path}")"
+    echo "${dynamic_info}" | grep -E "NEEDED|FLAGS" || true
+    if ! echo "${dynamic_info}" | grep -q '\[libc\.so\.6\]'; then
+        echo "ERROR: Executable is missing libc.so.6 dynamic dependency" >&2
+        exit 1
+    fi
+    if ! echo "${dynamic_info}" | grep -q '\[libgcc_s\.so\.1\]'; then
+        echo "ERROR: Executable is missing libgcc_s.so.1 dynamic dependency" >&2
+        exit 1
+    fi
+}
+
+echo "[6/9] Building down-system and down-logd packages through Buildroot (-j${JOBS})..."
+build_or_rebuild_br_pkg "down-system"
+build_or_rebuild_br_pkg "down-logd"
+
+echo "[7/9] Validating installed ARM64 ELF executables..."
+validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-info"
+validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-logd"
 
 echo "[8/9] Building complete Buildroot root filesystem and images (-j${JOBS})..."
 make -C "${BUILDROOT_OUT}" \
@@ -150,10 +169,18 @@ if [ -z "${DEBUGFS_BIN}" ]; then
     exit 1
 fi
 
-BIN_STAT="$("${DEBUGFS_BIN}" -R "stat /usr/bin/down-info" "${ROOTFS_IMG}" 2>&1)"
-echo "${BIN_STAT}" | grep -E "Type: regular|Mode:  0755|User:     0   Group:     0|Size:"
-echo "${BIN_STAT}" | grep -q "Type: regular" || { echo "ERROR: /usr/bin/down-info is not a regular file in rootfs" >&2; exit 1; }
-echo "${BIN_STAT}" | grep -q "Mode:  0755" || { echo "ERROR: /usr/bin/down-info does not have 0755 mode in rootfs" >&2; exit 1; }
+verify_rootfs_executable() {
+    local guest_path="$1"
+    local bin_stat
+    bin_stat="$("${DEBUGFS_BIN}" -R "stat ${guest_path}" "${ROOTFS_IMG}" 2>&1)"
+    echo "  ${guest_path}:"
+    echo "${bin_stat}" | grep -E "Type: regular|Mode:  0755|User:     0   Group:     0|Size:"
+    echo "${bin_stat}" | grep -q "Type: regular" || { echo "ERROR: ${guest_path} is not a regular file in rootfs" >&2; exit 1; }
+    echo "${bin_stat}" | grep -q "Mode:  0755" || { echo "ERROR: ${guest_path} does not have 0755 mode in rootfs" >&2; exit 1; }
+}
+
+verify_rootfs_executable "/usr/bin/down-info"
+verify_rootfs_executable "/usr/bin/down-logd"
 
 OSREL_STAT="$("${DEBUGFS_BIN}" -R "stat /usr/lib/os-release" "${ROOTFS_IMG}" 2>&1)"
 echo "${OSREL_STAT}" | grep -q "Type: regular" || { echo "ERROR: /usr/lib/os-release is not a regular file in rootfs" >&2; exit 1; }

@@ -59,7 +59,7 @@ mem_limit_kb=4096
 ## 3. Lifecycle Phases
 
 ### 3.1 Startup & Boot Parallelism (Avoiding Boot Slowdowns)
-1. **Socket Pre-Creation & Lifecycle Ownership (Zero-Wait IPC)**: `down-svcmgr` owns the `root`-only `/run/down/` directory, pre-cleans or resets stale entries under controlled supervisor lifecycle states (because `down-runtime` sockets never auto-unlink paths on bind or `Drop`), and pre-binds critical early sockets (such as `/run/down/log.sock` if configured, or spawns `down-logd` first in Tier 0) so services can open log/control channels without retry sleep loops.
+1. **Socket Pre-Creation & Lifecycle Ownership (Zero-Wait IPC)**: `down-svcmgr` (future Milestone 3.3.2+) will own the `root`-only `/run/down/` directory, pre-clean or reset stale entries under controlled supervisor lifecycle states (because `down-runtime` and `down-logd` never auto-unlink paths on bind or `Drop`), and pre-bind critical early sockets (such as `/run/down/log.sock` if configured, or spawn `down-logd` first in Tier 0) so services can open log/control channels without retry sleep loops. (`down-logd` itself creates missing parent directories when permitted and emits `READY=1` after bind + log open, and `STOPPING=1` after flushing/closing logs on `SIGTERM`/`SIGINT`.)
 2. **Parallel Tier Execution**: Once a dependency node enters `Running`, `down-svcmgr` immediately spawns **all** unblocked dependents in parallel rather than executing serial `rcS` shell scripts (`S01...`, `S40network`, `S50crond`).
 3. **Decoupling Critical Path from Slow I/O**: Long-running network setup (`udhcpc` / `down-netd`) uses `type=simple` or signals `READY=1` once interface monitoring starts rather than blocking `down-tv-ui` waiting for an upstream DHCP lease.
 

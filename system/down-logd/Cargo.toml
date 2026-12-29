@@ -1,0 +1,12 @@
+[package]
+name = "down-logd"
+version = "0.1.0"
+edition = "2024"
+description = "Centralized single-threaded logging daemon for DOWN OS"
+
+[[bin]]
+name = "down-logd"
+path = "src/main.rs"
+
+[dependencies]
+down-runtime = { path = "../down-runtime" }
