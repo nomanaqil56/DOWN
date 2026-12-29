@@ -1,0 +1,14 @@
+# Upstream Buildroot checkout (managed separately in buildroot/source)
+buildroot/source/
+
+# Rust / Cargo build outputs
+**/target/
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

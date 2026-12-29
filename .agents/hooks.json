@@ -1,0 +1,11 @@
+{
+  "git-push-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\\hooks\\check-git-push.ps1",
+        "timeout": 15
+      }
+    ]
+  }
+}
