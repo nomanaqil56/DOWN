@@ -67,7 +67,7 @@ mem_limit_kb=4096
 1. `down-svcmgr` prepares non-blocking `stdout`/`stderr` capture pipes (`O_NONBLOCK`, `FD_CLOEXEC`) and spawns the child (`fork`/`exec` or `posix_spawn` in future implementation), clearing inherited unnecessary FDs.
 2. Environment passed to child stays minimal: `PATH`, `DOWN_SERVICE=<name>`, `NOTIFY_SOCKET=/run/down/notify.sock`, `DOWN_LOG_SOCKET=/run/down/log.sock`.
 3. **Readiness Handshake**:
-   - `type=notify`: Child opens config, binds its own `/run/down/<svc>.sock`, installs `signalfd`, and sends `READY=1` via `NOTIFY_SOCKET`. `down-svcmgr` verifies sender PID via `SO_PEERCRED` matches the tracked child PID.
+   - `type=notify`: Child opens config, binds its own `/run/down/<svc>.sock`, installs `signalfd`, and sends `READY=1` via `NOTIFY_SOCKET` (`/run/down/notify.sock`, `AF_UNIX` `SOCK_DGRAM`). `down-svcmgr` enables `SO_PASSCRED` on `/run/down/notify.sock`, receives datagrams with `recvmsg()`, and verifies that the kernel-supplied `SCM_CREDENTIALS` ancillary `pid` matches the tracked child PID (never trusting PID/UID/GID strings in the datagram payload).
    - Startup timeout (`startup_timeout_ms`, e.g., `5000ms` via `timerfd`) prevents a wedged service from stalling dependents forever.
    - `type=simple`: Enters `Running` as soon as child spawn succeeds (used for one-shot helpers or services without socket readiness).
 
@@ -95,3 +95,11 @@ mem_limit_kb=4096
 3. Each stopping service gets `stop_timeout_ms` (default `2000ms`, tracked via `timerfd`).
 4. Services failing to exit within `stop_timeout_ms` receive `SIGKILL` and are reaped immediately.
 5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics are rotated/flushed before `umount` / `poweroff`.
+
+### 3.7 Future `down-init` PID 1 Failure Handling, Acceptance Gate & Rollback
+BusyBox `/sbin/init` remains the default PID 1 until `down-init` satisfies all lifecycle and failure-recovery tests via a separate QEMU boot profile or `init=/usr/bin/down-init` kernel override:
+- **Early mount failure**: If mounting `/proc`, `/sys`, `/dev/pts`, `/dev/shm`, `/run`, or `/tmp` fails, `down-init` logs the error to `/dev/kmsg` / `/dev/console` and opens an emergency rescue shell (`/bin/sh` on `/dev/console`) rather than exiting PID 1 and triggering a kernel panic.
+- **Child process crash & zombie reaping**: `down-init` drains `waitpid(-1, &status, WNOHANG)` continuously on `SIGCHLD` so direct children and adopted double-forked orphans never remain `<defunct>` zombies.
+- **Service-manager (`down-svcmgr`) failure**: `down-init` treats `down-svcmgr` as a supervised primary child with bounded restarts; persistent failure opens an emergency serial rescue shell (`/bin/sh`) instead of crashing PID 1.
+- **Shutdown failure**: If services ignore `SIGTERM` or filesystems fail to unmount cleanly, `down-init` enforces bounded `SIGKILL` escalation, runs `sync()`, attempts read-only remount (`MS_RDONLY`), and logs any busy mount error to `/dev/console` before invoking `reboot()`.
+- **Recovery verification & rollback**: After testing `init=/usr/bin/down-init`, always verify recovery by rebooting the same rootfs with the preserved BusyBox `/sbin/init` (dropping the `init=` override). If any future default switch encounters failures, roll back via `init=/bin/busybox init` at boot or rebuild with the preserved `BR2_INIT_BUSYBOX=y` defconfig.

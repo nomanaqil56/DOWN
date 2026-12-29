@@ -19,19 +19,19 @@ Milestone 3.3.0 defines the architecture for `down-runtime`, `down-logd`, `down-
 - Share lifecycle, config parsing, error handling, `/proc`/`/sys` readers, `epoll` loop helpers, and IPC framing through a single internal Rust library crate (`down-runtime`), statically linked (`rlib`) into each binary.
 
 **Alternatives Rejected**:
-- *Single monolithic daemon containing init, logging, supervision, and health*: A panic or memory corruption in log parsing or a future TV subsystem would crash PID 1 / supervision and trigger a kernel panic or full UI outage; prevents per-service cgroup v2 `memory.max` limits (`CONFIG_MEMCG=y`).
+- *Single monolithic daemon containing init, logging, supervision, and health*: A panic or memory corruption in log parsing or a future TV subsystem would crash PID 1 / supervision and trigger a kernel panic or full UI outage; prevents future per-service cgroup v2 `memory.max` containment (note: `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` are compile-time prerequisites only — cgroup v2 mounting, `+memory` activation in `cgroup.subtree_control`, supervisor permissions, and runtime verification remain future implementation tasks).
 - *Micro-processes for every tiny helper or `.so` Rust plugins*: Rust has no stable ABI across `.so` boundaries, and spawning excessive tiny processes increases page-table and dynamic-linker overhead on `112 MiB` RAM.
 
 ### 2. Synchronous Single-Threaded `epoll` Event Loops (No Async Runtime)
 - Core daemons (`down-logd`, `down-svcmgr`, `down-healthd`) will use synchronous, single-threaded Linux `epoll_create1` / `epoll_wait` event loops paired with `signalfd`, `timerfd`, and `O_NONBLOCK` sockets (all verified `=y` in kernel `6.18.7`).
 
 **Alternatives Rejected**:
-- *`tokio` / `async-std` multi-threaded async runtimes*: Core daemons handle ~5–20 local services, not high-concurrency network servers. An async runtime adds dozens of transitive crates, larger binaries, slower offline Buildroot vendoring, and worker thread stacks (`2–8 MiB` per thread) with no measurable benefit.
-- *Thread-per-client blocking I/O or sleep-polling loops*: Thread stacks waste RAM, and polling loops wake the CPU unnecessarily while idle.
+- *`tokio` / `async-std` multi-threaded async runtimes*: Core daemons handle ~5–20 local services, not high-concurrency network servers. An async runtime adds dozens of transitive crates, larger binaries, and slower offline Buildroot vendoring without measurable benefit. Note that while Linux default thread stacks (`2–8 MiB`) represent **virtual stack reservation (`VmSize`)** rather than immediate physical RAM (`Private_Dirty` / `Pss`, typically tens of KiB when idle), single-threaded `epoll` cleanly avoids per-thread virtual reservations, TLS/allocator/scheduler overhead, and extra context switches.
+- *Thread-per-client blocking I/O or sleep-polling loops*: Per-thread virtual reservations, TLS/stack dirtying, and polling loops add unnecessary overhead compared to one `epoll` loop.
 
-### 3. `AF_UNIX` IPC (`SOCK_SEQPACKET` + `SOCK_DGRAM`) with `SO_PEERCRED` and Future `SCM_RIGHTS`
-- Control/status RPC (`/run/down/svcmgr.sock`, `/run/down/healthd.sock`) uses `AF_UNIX` `SOCK_SEQPACKET` with compact fixed headers (`4 KiB` max message size) and kernel `SO_PEERCRED` authentication.
-- Log ingestion (`/run/down/log.sock`) and readiness notifications (`/run/down/notify.sock`) use non-blocking `AF_UNIX` `SOCK_DGRAM`.
+### 3. `AF_UNIX` IPC (`SOCK_SEQPACKET` + `SOCK_DGRAM`) with Kernel Peer Authentication and Future `SCM_RIGHTS`
+- Control/status RPC (`/run/down/svcmgr.sock`, `/run/down/healthd.sock`) uses connected `AF_UNIX` `SOCK_SEQPACKET` with compact fixed headers (`4 KiB` max message size) and `getsockopt(SO_PEERCRED)` connection-time authentication.
+- Log ingestion (`/run/down/log.sock`) and readiness notifications (`/run/down/notify.sock`) use non-blocking `AF_UNIX` `SOCK_DGRAM` where the receiver enables `SO_PASSCRED` and inspects per-datagram `SCM_CREDENTIALS` ancillary messages via `recvmsg()`, never trusting PID/UID/GID strings in ordinary payload bytes.
 - Future bulk media/graphics frames (`down-mediad`, `down-displayd`, `down-audiod`, `down-tv-ui`) will pass `memfd` / DMA-BUF file descriptors via `SCM_RIGHTS` over `AF_UNIX` rather than copying frames through sockets.
 
 **Alternatives Rejected**:
@@ -48,14 +48,16 @@ Milestone 3.3.0 defines the architecture for `down-runtime`, `down-logd`, `down-
 - *Keeping shell scripts (`rcS` + `start-stop-daemon`) permanently*: Serial execution slows boot, lacks automatic crash recovery with burst limits, and loses panic output when stderr is uncaptured.
 
 ### 5. Four-Stage Non-Disruptive Migration from BusyBox `init` to `down-init`
-- BusyBox `/sbin/init` remains PID 1 throughout Milestone 3.3.0 and early service implementation.
-- Core daemons will first be validated running under BusyBox `init` (`Stage 1`), then tested as PID 1 via QEMU kernel cmdline override `init=/usr/bin/down-init` (`Stage 2`) before any default `BR2_INIT` switch (`Stage 3`).
+- Existing BusyBox `/sbin/init`, `/etc/inittab`, and `/etc/init.d/*` remain completely preserved throughout Milestone 3.3.0 and initial daemon rollout.
+- Core daemons will first be validated running under BusyBox `init` (`Stage 1`), then tested as PID 1 in QEMU using a separate boot configuration or kernel command-line override (`init=/usr/bin/down-init`) without replacing `/sbin/init` (`Stage 2`), including explicit verification of early mount failure handling, child crash + orphan zombie reaping, `down-svcmgr` restart/rescue fallback, shutdown unmount recovery, and an explicit recovery reboot back to BusyBox `/sbin/init`.
+- Default `/sbin/init` replacement (`Stage 3`) is strictly gated on passing all acceptance and BusyBox-recovery checks, retaining `init=/bin/busybox init` and the `BR2_INIT_BUSYBOX=y` defconfig as documented rollback paths.
 
 **Alternatives Rejected**:
 - *Replacing BusyBox `/sbin/init` immediately*: High risk of unbootable rootfs images before `down-runtime`, `down-logd`, and `down-svcmgr` are verified under QEMU.
 
 ## Trade-offs & Uncertainties
 
-- **Linux syscall bindings**: Rust `std` does not expose `epoll`, `signalfd`, `timerfd`, or `SO_PEERCRED` directly. Milestone 3.3.1 must choose between direct `extern "C"` bindings against glibc `2.44` (zero Cargo dependencies, slightly higher maintenance care for `aarch64` C struct layouts) vs. adding the single dependency-free `libc` crate (requiring offline vendoring or `--offline` cache).
+- **Linux syscall bindings**: Rust `std` does not expose `epoll`, `signalfd`, `timerfd`, `SO_PEERCRED`, or `SO_PASSCRED`/`SCM_CREDENTIALS` directly. Milestone 3.3.1 must choose between direct `extern "C"` bindings against glibc `2.44` (zero Cargo dependencies, slightly higher maintenance care for `aarch64` C struct layouts) vs. adding the single dependency-free `libc` crate (requiring offline vendoring or `--offline` cache).
+- **Cgroup v2 activation & verification**: Kernel `6.18.7` compiles `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y`, but `/sys/fs/cgroup` is not yet mounted and `+memory` controller activation, supervisor permissions, and `memory.current`/`memory.high`/`memory.max` enforcement remain unverified until implemented in a future milestone.
 - **Exact RAM & Boot Deltas**: The `<= 6.0 MiB` total core-services `Pss` budget and `< 100 ms` startup overhead in [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md) are **proposed targets (not measured)** and must be measured in QEMU via `/proc/<pid>/smaps_rollup` and `/proc/uptime` once implemented.
 - **Audio Kernel Drivers**: Kernel `.config` inspection showed `CONFIG_DRM=y`, `CONFIG_INPUT_EVDEV=y`, and `CONFIG_MEMCG=y` are already enabled, while `CONFIG_SND` is not yet enabled; future `down-audiod` work will require explicit kernel audio configuration review.

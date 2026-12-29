@@ -55,14 +55,14 @@ DOWN OS targets resource-constrained television and embedded ARM64 hardware whil
 ### Why Separate Processes Instead of a Single Monolith?
 - **Fault isolation**: Media decoding (`down-mediad`), third-party apps (`down-appd`), network DHCP/HTTP (`down-netd`), and input drivers (`down-inputd`) parse untrusted external bytes. Process boundaries prevent memory/panic propagation across services.
 - **Independent restarts & memory reclamation**: Restarting a crashed or leaky service immediately returns all of its heap/DMA mappings to the Linux kernel.
-- **Cgroup containment**: Kernel `6.18.7` has `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` enabled, allowing per-service RAM ceilings (`memory.max`) only when services reside in separate processes/cgroups.
+- **Cgroup containment (future capability)**: Kernel `6.18.7` compiles in `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y`, which is a prerequisite for per-service cgroup v2 memory limits once process boundaries exist. However, those kernel options alone do not enable usable cgroup v2 enforcement yet; cgroup mounting, controller activation, supervisor permissions, and runtime verification remain future implementation tasks (see Section 4.3 and [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md)).
 - **Shared library pages mitigate RAM cost**: Dynamic linking against `libc.so.6` (`1.6 MiB`) and `libgcc_s.so.1` (`123 KiB`) shares read-only code pages across all Rust binaries.
 
 ## 4. Component Designs
 
 ### 4.1 `down-runtime` (Shared Library)
 Provides minimal, deterministic building blocks without `tokio`, `serde`, or macro-heavy dependency trees:
-- **Execution Engine**: Synchronous, single-threaded `epoll` event loop wrapping Linux `epoll_create1`, `epoll_ctl`, `epoll_wait`, `timerfd_create`, and `signalfd` (all verified `=y` in kernel `6.18.7`). Eliminates worker thread-pool stacks and async runtime state machines.
+- **Execution Engine**: Synchronous, single-threaded `epoll` event loop wrapping Linux `epoll_create1`, `epoll_ctl`, `epoll_wait`, `timerfd_create`, and `signalfd` (all verified `=y` in kernel `6.18.7`). Eliminates worker thread pools, per-thread virtual stack reservations/TLS overhead, and async runtime state machines (see [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md)).
 - **Lifecycle Hooks**:
   - `notify_ready()` / `notify_stopping()` / `notify_watchdog()` over `NOTIFY_SOCKET` (`AF_UNIX` `SOCK_DGRAM`).
   - Standard `SIGTERM` / `SIGINT` handling via `signalfd` for deterministic, panic-free cleanup.
@@ -76,7 +76,7 @@ Provides minimal, deterministic building blocks without `tokio`, `serde`, or mac
 - **Log Record Schema**: Fixed maximum message size (`512` bytes payload) containing:
   - Monotonic kernel timestamp (`CLOCK_MONOTONIC` milliseconds)
   - Severity (`ERROR`, `WARN`, `INFO`, `DEBUG`)
-  - Kernel-authenticated `pid` + `uid` via `SO_PEERCRED` (`SCM_CREDENTIALS`)
+  - Kernel-authenticated `pid`, `uid`, and `gid` obtained on `/run/down/log.sock` (`SOCK_DGRAM`) by enabling `SO_PASSCRED` on the receiving socket and inspecting `SCM_CREDENTIALS` ancillary control messages via `recvmsg()` (never trusting PID/UID/GID fields supplied in an application payload)
   - Service tag (`<= 32` bytes)
 - **Memory & Storage Management**:
   - Preallocated in-memory circular buffer (`64 KiB`–`128 KiB` default) serving fast tail queries (`downctl logs`).
@@ -97,30 +97,42 @@ A focused, simple supervisor rather than a complex systemd clone:
   - Per-service `restart=never|on-failure|always`, exponential backoff, and crash burst quarantine (e.g., max 5 failures in 30s -> `Quarantined`) to avoid 100% CPU fork loops.
 - **Graceful Shutdown & Status**:
   - Stops services in reverse topological order (`SIGTERM` -> bounded `timerfd` grace period -> `SIGKILL`), flushing `down-logd` last.
-  - Exposes live status (`state`, `pid`, `restarts`, `uptime_s`, `last_exit`) over `/run/down/svcmgr.sock`.
+  - Exposes live status (`state`, `pid`, `restarts`, `uptime_s`, `last_exit`) over `/run/down/svcmgr.sock` (`SOCK_SEQPACKET`, authenticating connected peers via `SO_PEERCRED`).
+- **Future Cgroup v2 Memory Enforcement (Prerequisites)**:
+  - `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` alone do not make cgroup v2 limits usable. Before `down-svcmgr` can enforce per-service `memory.high` / `memory.max` limits, DOWN OS must mount cgroup v2 (`mount -t cgroup2 none /sys/fs/cgroup`), verify `+memory` in `cgroup.controllers` and activate `+memory` in `cgroup.subtree_control`, grant `down-svcmgr` write/delegation permissions to manage service subtrees and `cgroup.procs`, and verify `memory.current`, `memory.high`, and `memory.max` behavior at runtime in QEMU.
 
 ### 4.4 `down-healthd` (Health Monitor)
 Runs single-threaded in `epoll_wait()` using one coarse `timerfd` (default `10s` interval, `0%` CPU between ticks):
 - **Direct `/proc` and `/sys` Metrics (Available on Linux `6.18.7`)**:
   - **CPU usage**: Delta of `/proc/stat` aggregate CPU jiffies (`user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`).
-  - **RAM usage**: `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `Slab`) plus per-service `VmRSS`/`Pss` from `/proc/<pid>/statm` and `/proc/<pid>/smaps_rollup` (or cgroup v2 `memory.current` once mounted).
+  - **RAM usage**: `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `Slab`) plus per-service `VmRSS`/`Pss` from `/proc/<pid>/statm` and `/proc/<pid>/smaps_rollup` (and, in a future milestone after cgroup v2 mounting and `+memory` controller activation are implemented and verified, `memory.current` / `memory.high` / `memory.max`).
   - **Available storage**: `statvfs()` on `/` and mounted data partitions discovered from `/proc/mounts`.
   - **Uptime & load**: `/proc/uptime` and `/proc/loadavg`.
   - **Thermals (future physical hardware)**: `/sys/class/thermal/thermal_zone*/temp` (optional; skipped gracefully if absent on QEMU).
 - **Service Health**: Polls `down-svcmgr` status socket at the same coarse tick (and optionally checks service watchdog timestamps) to flag crashed, quarantined, or memory-leaking services to `down-logd`.
 
-### 4.5 `down-init` (Future Init System & Safe Migration Strategy)
-BusyBox `/sbin/init` remains untouched in Milestones 3.2 and 3.3.0. `down-init` will be introduced incrementally across four reversible stages:
+### 4.5 `down-init` (Future Init System, Safe Migration & Rollback)
+BusyBox `/sbin/init`, `/etc/inittab`, and `/etc/init.d/*` remain completely untouched and preserved as the active init system throughout Milestones 3.2, 3.3.0, and early implementation. `down-init` will be introduced across four reversible stages and must never replace default `/sbin/init` before passing every acceptance test:
 
 1. **Stage 0 (Current)**: BusyBox `init` (`PID 1`) + `/etc/inittab` + `/etc/init.d/rcS`.
 2. **Stage 1 (Supervised Coexistence under BusyBox)**:
-   - Develop `down-logd`, `down-svcmgr`, and `down-healthd` running **under** BusyBox `init` (started via `inittab` `::respawn:` or `/etc/init.d/S10down-svcmgr`).
-   - Existing `getty`, `syslogd`, `network` remain operational while DOWN services are tested cleanly.
-3. **Stage 2 (Non-Destructive Kernel Boot Testing of `down-init`)**:
-   - Install `/usr/bin/down-init` without overwriting `/sbin/init`.
-   - Boot test in QEMU using `-append "... init=/usr/bin/down-init"`. Verify early mounts (`/proc`, `/sys`, `/dev/pts`, `/dev/shm`, `/run`, `/tmp`), `SIGCHLD` zombie reaping, launching `down-svcmgr`, spawning `getty`, and clean `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
-4. **Stage 3 (Opt-In Switch with Fallback)**:
-   - Only after `down-init` passes crash-recovery, shutdown unmount, and boot-latency checks in QEMU, switch a dedicated Buildroot config to `BR2_INIT_NONE` + `/sbin/init -> /usr/bin/down-init`, keeping the BusyBox init defconfig available as fallback.
+   - Develop and benchmark `down-logd`, `down-svcmgr`, and `down-healthd` running **under** BusyBox `init` (started via `inittab` or `/etc/init.d/`).
+   - Existing `getty`, `syslogd`, `network`, and BusyBox recovery remain intact.
+3. **Stage 2 (Isolated QEMU Testing via Separate Boot Config / Kernel Override + Recovery Check)**:
+   - Install `/usr/bin/down-init` alongside the unmodified BusyBox `/sbin/init`.
+   - Test `down-init` in QEMU using a separate boot configuration or kernel command-line override (`-append "... init=/usr/bin/down-init"`), never altering the default `/sbin/init` symlink.
+   - Verify all PID 1 acceptance scenarios and failure cases:
+     - **Early mount failure** (`/proc`, `/sys`, `/dev/pts`, `/dev/shm`, `/run`, `/tmp` mount error or rootfs remount failure): write diagnostics to `/dev/kmsg` / `/dev/console` and drop to an interactive rescue shell (`/bin/sh` on `/dev/console`) rather than causing an unrecoverable silent panic.
+     - **Child process crash & orphan zombie reaping**: handle `SIGCHLD` via `waitpid(-1, WNOHANG)` loop to reap all direct children and adopted grandchildren cleanly without leaving `<defunct>` zombies.
+     - **Service-manager (`down-svcmgr`) failure**: detect exit, log status, and restart `down-svcmgr` with bounded burst limits; if `down-svcmgr` crash-loops persistently, fall back to an emergency `/bin/sh` console shell rather than exiting PID 1.
+     - **Shutdown failure**: enforce bounded `SIGTERM` -> `SIGKILL` timeouts, flush buffers (`sync()`), attempt `umount` and read-only remount (`MS_RDONLY`), and report unmount failures on `/dev/console` before invoking `reboot(LINUX_REBOOT_CMD_POWER_OFF / RESTART)`.
+   - **Explicit Recovery Verification**: Before proceeding past Stage 2, reboot the exact same rootfs image **without** `init=/usr/bin/down-init` (returning to the known-working BusyBox `/sbin/init`) and verify clean boot, root login, and service startup.
+4. **Stage 3 (Gated Opt-In Switch with Fallback)**:
+   - Only after Stage 2 passes all acceptance and recovery checks may a dedicated configuration switch `/sbin/init` to `down-init`, keeping the BusyBox init defconfig and fallback path preserved.
+
+#### Rollback Procedure
+- **During Stage 2 (QEMU override testing)**: Remove `init=/usr/bin/down-init` from the QEMU kernel command line (or select the default BusyBox boot entry) and reboot directly into BusyBox `/sbin/init`.
+- **If a future Stage 3 image fails to boot**: Override the boot command line with `init=/bin/busybox init` (while BusyBox remains installed) or rebuild using the preserved BusyBox-init defconfig (`BR2_INIT_BUSYBOX=y` with `/etc/inittab` and `/etc/init.d/*` preserved in version control).
 
 ## 5. Accommodating Future TV & Platform Components
 

@@ -14,7 +14,7 @@ DOWN OS userspace communication serves three distinct traffic patterns:
 
 | Mechanism | Strengths | Weaknesses for DOWN OS | Verdict |
 | :--- | :--- | :--- | :--- |
-| **Unix Domain Sockets (`AF_UNIX`)** (`SOCK_SEQPACKET` / `SOCK_STREAM` / `SOCK_DGRAM`) | Kernel built-in (`CONFIG_UNIX=y`), zero network stack overhead, works across unrelated/restarted processes, integrates natively with `epoll`, supports kernel peer identity (`SO_PEERCRED`) and FD passing (`SCM_RIGHTS`). | Requires `/run/down` `tmpfs` mount and simple wire framing. | **Selected** (Primary IPC) |
+| **Unix Domain Sockets (`AF_UNIX`)** (`SOCK_SEQPACKET` / `SOCK_STREAM` / `SOCK_DGRAM`) | Kernel built-in (`CONFIG_UNIX=y`), zero network stack overhead, works across unrelated/restarted processes, integrates natively with `epoll`, supports kernel peer identity (`SO_PEERCRED` on connected sockets; `SO_PASSCRED` + `SCM_CREDENTIALS` on datagram sockets) and FD passing (`SCM_RIGHTS`). | Requires `/run/down` `tmpfs` mount and simple wire framing. | **Selected** (Primary IPC) |
 | **D-Bus** | Standard Linux desktop service bus, introspection, activation. | Requires broker daemon (`dbus-daemon`/`dbus-broker`), XML/marshaling complexity, significant RAM overhead and Rust crate dependencies. | **Rejected** |
 | **HTTP / gRPC over Loopback TCP** | Language-agnostic, familiar tooling. | TCP/IP loopback + HTTP/2 + protobuf runtime adds unnecessary latency, allocations, binary size, and attack surface for local single-host IPC. | **Rejected** |
 | **Anonymous Pipes (`pipe2`)** | Extremely simple, zero filesystem path. | Only usable between parent and child; cannot survive daemon restart or serve arbitrary clients. | **Used only** for `down-svcmgr` capturing child `stdout`/`stderr` |
@@ -47,11 +47,15 @@ When `down-displayd`, `down-mediad`, `down-audiod`, and `down-tv-ui` are introdu
 
 ## 4. Security & Performance Considerations
 
-- **Kernel Peer Authentication (`SO_PEERCRED`)**: Every `down-svcmgr` command and `down-logd` datagram inspects kernel-supplied `ucred` (`pid`, `uid`, `gid`) via `getsockopt(SO_PEERCRED)` / `SO_PASSCRED` (`SCM_CREDENTIALS`). Clients cannot spoof PIDs or elevate privilege via forged payload fields.
+- **Kernel Peer Authentication (`SO_PEERCRED` vs. `SO_PASSCRED` / `SCM_CREDENTIALS`)**:
+  - **Connected `AF_UNIX` `SOCK_SEQPACKET` sockets (`/run/down/svcmgr.sock`, `/run/down/healthd.sock`)**: Use `getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ...)` to query the peer's kernel-authenticated `struct ucred` (`pid`, `uid`, `gid`) bound when the connection was established.
+  - **Unconnected `AF_UNIX` `SOCK_DGRAM` sockets (`/run/down/log.sock` in `down-logd`, `/run/down/notify.sock` in `down-svcmgr`)**: `SO_PEERCRED` applies to connected sockets and does not provide per-datagram sender credentials on an unconnected datagram server socket. Instead, the receiving daemon enables `setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &1, ...)` on the socket and reads datagrams via `recvmsg()`, inspecting the kernel-attached `SCM_CREDENTIALS` ancillary control message for each datagram.
+  - **Mechanism distinction**: `SO_PEERCRED` retrieves connection-scoped credentials for an accepted client FD, whereas `SO_PASSCRED` + `SCM_CREDENTIALS` attaches per-datagram kernel credentials to connectionless messages from arbitrary clients.
+  - **Zero trust in payload identity**: Services must never trust PID, UID, or GID values supplied inside an ordinary application payload. Attribution in `down-logd` and sender verification in `down-svcmgr` (`NOTIFY_SOCKET`) must rely solely on kernel-verified `SCM_CREDENTIALS` / `ucred` metadata.
 - **Filesystem Permissions**:
   - `/run/down/` owned by `root:root`, mode `0755` (discoverable).
-  - `/run/down/svcmgr.sock` mode `0600` (`root`-only control for start/stop/shutdown; future read-only status socket or UID checks can separate unprivileged UI status queries from privileged mutations).
-  - `/run/down/log.sock` mode `0666` (or `0660` with service group) so non-root sandboxed future services can still emit logs while `SO_PEERCRED` records their real UID/PID.
+  - `/run/down/svcmgr.sock` mode `0600` (`root`-only control for start/stop/shutdown; future read-only status socket or UID checks via `SO_PEERCRED` can separate unprivileged UI status queries from privileged mutations).
+  - `/run/down/log.sock` mode `0666` (or `0660` with service group) so non-root sandboxed future services can emit logs while `down-logd` verifies their real PID/UID/GID via `SO_PASSCRED` + `SCM_CREDENTIALS`.
 - **Denial-of-Service & Bounded Queues**:
   - Strict `4 KiB` max control message size and max simultaneous client connection cap (e.g., `16` concurrent `svcmgr.sock` connections in `epoll`).
   - Non-blocking sockets (`O_NONBLOCK`) with immediate read timeout/drop on stalled slow clients so a buggy UI client never freezes `down-svcmgr`.

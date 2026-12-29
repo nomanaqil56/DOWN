@@ -20,8 +20,8 @@
 - Added reproducible `down_qemu_aarch64_defconfig`, packaging ADR ([ADR-0001](file:///D:/DOWN/PROJECT/docs/decisions/0001-down-system-buildroot-packaging.md)), updated `build-down.sh`, and automated verification script [`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh).
 
 ### Milestone 3.3.0: DOWN Core Services Architecture Design (Completed 2026-12-29)
-- Designed the modular userspace architecture for `down-runtime`, `down-logd`, `down-svcmgr`, `down-healthd`, and the staged migration path to `down-init` (preserving BusyBox `init` safely during initial rollout).
-- Documented system topology, lifecycle state machine, `AF_UNIX` (`SOCK_SEQPACKET` / `SOCK_DGRAM` + `SO_PEERCRED` + future `SCM_RIGHTS`) IPC design, proposed resource budgets, measurement methodology, and [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md) under `docs/architecture/` and `docs/decisions/`.
+- Designed the modular userspace architecture for `down-runtime`, `down-logd`, `down-svcmgr`, `down-healthd`, and the staged migration path to `down-init` (preserving BusyBox `init` intact with explicit recovery verification and rollback).
+- Documented system topology, lifecycle state machine, `AF_UNIX` (`SOCK_SEQPACKET` + `SO_PEERCRED`, `SOCK_DGRAM` + `SO_PASSCRED`/`SCM_CREDENTIALS`, and future `SCM_RIGHTS`) IPC design, cgroup v2 prerequisites, proposed (`NOT MEASURED`) resource budgets, measurement methodology, and [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md) under `docs/architecture/` and `docs/decisions/`.
 
 ---
 
@@ -31,7 +31,7 @@
 - Implement the shared `down-runtime` crate (`epoll`/`signalfd`/`timerfd` loop, `KEY=VALUE` parser, `AF_UNIX` IPC, `/proc` readers) and centralized `down-logd` daemon running alongside BusyBox `init`, with measured RAM (`Pss`) and CPU benchmarks in QEMU.
 
 ### Milestone 3.3.2: `down-svcmgr`, `down-healthd`, & `down-init` Coexistence
-- Implement service supervision, DAG dependency scheduling, health monitoring, and non-destructive `init=/usr/bin/down-init` QEMU verification before retiring BusyBox `init`.
+- Implement service supervision, DAG dependency scheduling, health monitoring, future cgroup v2 setup/verification, and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

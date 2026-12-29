@@ -33,14 +33,22 @@ All figures below are **design budgets (proposed, not measured)** to guide Miles
 
 ## 3. Strategies to Prevent Background CPU & RAM Bloat
 
-1. **No Async Runtime Thread Pools**: Using single-threaded `epoll` instead of `tokio`/`async-std` avoids spawning per-CPU worker threads (`2–8 MiB` stack allocations) and eliminates executor scheduler wakeups.
+1. **No Async Runtime Thread Pools**: Using single-threaded `epoll` instead of `tokio`/`async-std` or thread-per-client pools avoids unnecessary virtual stack reservations, per-thread TLS/allocator/scheduler overhead, context switches, and heavy transitive crate dependencies.
+   - **Virtual vs. Resident vs. Proportional Memory**: On Linux `aarch64`, default thread stack limits (`2 MiB` Rust thread default / `8 MiB` typical glibc `ulimit -s`) represent **virtual address space reservation (`VmSize`)**, not physical RAM. Linux faults stack pages lazily on first touch, so idle worker threads typically hold only small **resident stack memory** (`Private_Dirty`, often tens of KiB) rather than `2–8 MiB` of physical RAM. Actual memory impact must always be evaluated via **Proportional Set Size (`Pss`)** and `Private_Dirty` rather than virtual stack sizes. Still, eliminating worker pools removes per-thread virtual reservations, kernel thread structs, TLS allocations, and async scheduler wakeups cleanly.
 2. **Zero Polling Loops**:
    - Child exits use `signalfd(SIGCHLD)`.
    - Service readiness uses `NOTIFY_SOCKET` datagrams.
    - `down-healthd` wakes via a single `timerfd` (`10s` default) rather than busy loops or 100ms timers.
 3. **Hard `tmpfs` Caps**: Because `/run` and `/tmp` are RAM-backed `tmpfs` mounts (`/etc/fstab`), `down-logd` MUST enforce strict size-based log rotation (`<= 512 KiB`) so log storms cannot consume system RAM.
 4. **Shared `libc.so.6` + Size-Optimized Rust Compilation**: Keeping dynamic linking with `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) avoids duplicating `1.6 MiB` of static libc inside every binary and maximizes shared read-only page mappings in RAM.
-5. **Cgroup v2 Memory Ceilings (Future Enforcement)**: Kernel `6.18.7` has `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` compiled in; mounting cgroup v2 (`sys/fs/cgroup`) allows `down-svcmgr` to apply `memory.high` / `memory.max` limits on non-critical or media/app services so memory leaks are contained locally.
+5. **Cgroup v2 Memory Ceilings (Future Enforcement — Not Yet Active)**:
+   - While kernel `6.18.7` compiles in `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y`, kernel build flags alone do **not** provide usable cgroup v2 memory limits (currently `/sys/fs/cgroup` is not mounted in `/etc/fstab` or `/etc/inittab`).
+   - Enforcing per-service limits is a **future implementation task** requiring all of the following prerequisites:
+     1. Kernel cgroup v2 and memory controller support (`CONFIG_CGROUPS=y`, `CONFIG_MEMCG=y`).
+     2. Mounting the unified cgroup v2 filesystem (`mount -t cgroup2 none /sys/fs/cgroup`).
+     3. Confirming `+memory` availability in `/sys/fs/cgroup/cgroup.controllers` and activating `+memory` in `cgroup.subtree_control` along the parent hierarchy.
+     4. Granting `down-svcmgr` appropriate privileges (`root` or delegated subtree ownership) to create service cgroups, assign PIDs via `cgroup.procs`, and configure limits.
+     5. Runtime verification in QEMU that `memory.current`, `memory.high`, and `memory.max` are readable and actively enforce throttling/OOM containment.
 6. **Zero Unnecessary Dependencies**: Core daemons restrict dependencies to Rust `std` (plus, if needed for `epoll`/`signalfd`/`SO_PEERCRED`, at most direct glibc `extern "C"` FFI or the single dependency-free `libc` crate).
 
 ## 4. Measurement Methodology (Mandatory Before Optimization Claims)
