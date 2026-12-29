@@ -13,17 +13,18 @@
 - Integrated `down-info` into `/usr/bin/down-info` via Buildroot rootfs overlay (`down-system/overlay`) and reproducible build script (`down-system/scripts/build-down.sh`).
 - Verified inside live QEMU ARM64 `virt` (`start-qemu.sh`).
 
+### Milestone 3.2: `BR2_EXTERNAL` Integration and OS Release Identity (Completed 2026-12-29)
+- Created version-controlled `BR2_EXTERNAL` tree (`buildroot/down-external/`, name `DOWN`) keeping upstream `buildroot/source/` unmodified.
+- Replaced the precompiled overlay binary dependency with native Buildroot package `down-system` (`package/down-system/`) compiling `down-system/src/main.rs` from source.
+- Established DOWN OS `/usr/lib/os-release` (symlinked at `/etc/os-release`) metadata (`NAME="DOWN OS"`, `ID=down`, `VERSION="0.1.0"`, `ID_LIKE=buildroot`) and updated `down-info` to read `OS Identity` and `OS Release` dynamically from `/etc/os-release`.
+- Added reproducible `down_qemu_aarch64_defconfig`, packaging ADR ([ADR-0001](file:///D:/DOWN/PROJECT/docs/decisions/0001-down-system-buildroot-packaging.md)), updated `build-down.sh`, and automated verification script [`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh).
+
 ---
 
 ## Next Up
 
-### Milestone 3.2: Buildroot `BR2_EXTERNAL` Packaging & OS Metadata
-- Package `down-system` via a clean `BR2_EXTERNAL` Buildroot recipe so source builds directly from Buildroot without relying on prebuilt binary files in Git.
-- Track a reproducible Buildroot defconfig fragment under `configs/qemu/` inside version control.
-- Define custom DOWN OS `/etc/os-release` metadata while preserving Buildroot cleanliness.
-
 ### Milestone 3.3: Core Rust Userspace Services & Init Integration
-- Design modular userspace daemon/service architecture (`services/`, `system/`) with measured memory and startup overhead in QEMU.
+- Design modular userspace daemon/service architecture (`services/`, `system/`) packaged inside `buildroot/down-external/`, with measured memory and startup overhead in QEMU.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

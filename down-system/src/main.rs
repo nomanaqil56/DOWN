@@ -5,8 +5,11 @@ const UNAVAILABLE: &str = "Unavailable";
 
 #[derive(Debug, PartialEq, Eq)]
 struct OsReleaseInfo {
+    name: Option<String>,
+    version: Option<String>,
     pretty_name: Option<String>,
     id: Option<String>,
+    id_like: Option<String>,
     version_id: Option<String>,
 }
 
@@ -63,6 +66,7 @@ fn parse_os_release(content: &str) -> OsReleaseInfo {
     let mut version = None;
     let mut pretty_name = None;
     let mut id = None;
+    let mut id_like = None;
     let mut version_id = None;
 
     for line in content.lines() {
@@ -82,36 +86,53 @@ fn parse_os_release(content: &str) -> OsReleaseInfo {
             "VERSION" => version = Some(val),
             "PRETTY_NAME" => pretty_name = Some(val),
             "ID" => id = Some(val),
+            "ID_LIKE" => id_like = Some(val),
             "VERSION_ID" => version_id = Some(val),
             _ => {}
         }
     }
 
     if pretty_name.is_none() {
-        pretty_name = match (name, version) {
+        pretty_name = match (&name, &version) {
             (Some(n), Some(v)) => Some(format!("{n} {v}")),
-            (Some(n), None) => Some(n),
-            (None, Some(v)) => Some(v),
+            (Some(n), None) => Some(n.clone()),
+            (None, Some(v)) => Some(v.clone()),
             (None, None) => None,
         };
     }
 
     OsReleaseInfo {
+        name,
+        version,
         pretty_name,
         id,
+        id_like,
         version_id,
     }
 }
 
 fn unquote(val: &str) -> String {
-    if val.len() >= 2
+    let inner = if val.len() >= 2
         && ((val.starts_with('"') && val.ends_with('"'))
             || (val.starts_with('\'') && val.ends_with('\'')))
     {
-        val[1..val.len() - 1].to_string()
+        &val[1..val.len() - 1]
     } else {
-        val.to_string()
+        val
+    };
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
     }
+    out
 }
 
 fn read_os_release() -> Option<OsReleaseInfo> {
@@ -119,10 +140,49 @@ fn read_os_release() -> Option<OsReleaseInfo> {
         .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
         .ok()?;
     let parsed = parse_os_release(&content);
-    if parsed.pretty_name.is_none() && parsed.id.is_none() && parsed.version_id.is_none() {
+    if parsed.name.is_none()
+        && parsed.pretty_name.is_none()
+        && parsed.id.is_none()
+        && parsed.version_id.is_none()
+    {
         None
     } else {
         Some(parsed)
+    }
+}
+
+fn format_os_identity(os_release: Option<&OsReleaseInfo>) -> String {
+    os_release
+        .and_then(|rel| rel.name.as_ref().or(rel.pretty_name.as_ref()))
+        .cloned()
+        .unwrap_or_else(|| UNAVAILABLE.to_string())
+}
+
+fn format_os_release(os_release: Option<&OsReleaseInfo>) -> String {
+    let Some(rel) = os_release else {
+        return UNAVAILABLE.to_string();
+    };
+    let primary = rel
+        .pretty_name
+        .as_deref()
+        .or(rel.name.as_deref())
+        .unwrap_or(UNAVAILABLE);
+
+    let mut meta = Vec::new();
+    if let Some(id) = rel.id.as_deref() {
+        meta.push(format!("id={id}"));
+    }
+    if let Some(ver) = rel.version_id.as_deref().or(rel.version.as_deref()) {
+        meta.push(format!("version={ver}"));
+    }
+    if let Some(like) = rel.id_like.as_deref() {
+        meta.push(format!("id_like={like}"));
+    }
+
+    if meta.is_empty() {
+        primary.to_string()
+    } else {
+        format!("{primary} ({})", meta.join(", "))
     }
 }
 
@@ -331,7 +391,10 @@ fn main() {
     println!("  DOWN OS — Native System Information");
     println!("  Utility : down-info v{}", env!("CARGO_PKG_VERSION"));
     println!("==========================================");
-    println!("OS Identity      : DOWN OS");
+    println!(
+        "OS Identity      : {}",
+        format_os_identity(os_release.as_ref())
+    );
     println!("Hostname         : {hostname}");
     println!("Kernel           : {kernel}");
     println!("Architecture     : {arch}");
@@ -345,19 +408,10 @@ fn main() {
         format_memory_kb(meminfo.available_kb)
     );
     println!("Uptime           : {}", format_uptime(uptime_secs));
-    match os_release {
-        Some(rel) => {
-            let pretty = rel.pretty_name.as_deref().unwrap_or(UNAVAILABLE);
-            match (rel.id.as_deref(), rel.version_id.as_deref()) {
-                (Some(id), Some(ver)) => {
-                    println!("OS Release       : {pretty} (id={id}, version={ver})")
-                }
-                (Some(id), None) => println!("OS Release       : {pretty} (id={id})"),
-                _ => println!("OS Release       : {pretty}"),
-            }
-        }
-        None => println!("OS Release       : {UNAVAILABLE}"),
-    }
+    println!(
+        "OS Release       : {}",
+        format_os_release(os_release.as_ref())
+    );
     println!("==========================================");
 }
 
@@ -442,10 +496,53 @@ PRETTY_NAME=\"Buildroot 2026.11\"
         assert_eq!(
             parsed,
             OsReleaseInfo {
+                name: Some("Buildroot".to_string()),
+                version: Some("2026.11".to_string()),
                 pretty_name: Some("Buildroot 2026.11".to_string()),
                 id: Some("buildroot".to_string()),
+                id_like: None,
                 version_id: Some("2026.11".to_string()),
             }
         );
+        assert_eq!(format_os_identity(Some(&parsed)), "Buildroot");
+        assert_eq!(
+            format_os_release(Some(&parsed)),
+            "Buildroot 2026.11 (id=buildroot, version=2026.11)"
+        );
+    }
+
+    #[test]
+    fn parses_down_os_release_metadata() {
+        let sample = "\
+NAME=\"DOWN OS\"
+ID=down
+PRETTY_NAME=\"DOWN OS\"
+VERSION_ID=\"0.1.0\"
+VERSION=\"0.1.0\"
+ID_LIKE=buildroot
+";
+        let parsed = parse_os_release(sample);
+        assert_eq!(
+            parsed,
+            OsReleaseInfo {
+                name: Some("DOWN OS".to_string()),
+                version: Some("0.1.0".to_string()),
+                pretty_name: Some("DOWN OS".to_string()),
+                id: Some("down".to_string()),
+                id_like: Some("buildroot".to_string()),
+                version_id: Some("0.1.0".to_string()),
+            }
+        );
+        assert_eq!(format_os_identity(Some(&parsed)), "DOWN OS");
+        assert_eq!(
+            format_os_release(Some(&parsed)),
+            "DOWN OS (id=down, version=0.1.0, id_like=buildroot)"
+        );
+    }
+
+    #[test]
+    fn handles_missing_os_release_gracefully() {
+        assert_eq!(format_os_identity(None), "Unavailable");
+        assert_eq!(format_os_release(None), "Unavailable");
     }
 }

@@ -1,6 +1,6 @@
 # down-system (`down-info`)
 
-Native Rust userspace system information utility for **DOWN OS** (`aarch64`).
+Native Rust userspace system information utility for **DOWN OS** (`aarch64`), packaged in Buildroot via [`buildroot/down-external/package/down-system/`](file:///D:/DOWN/PROJECT/buildroot/down-external/package/down-system/down-system.mk).
 
 ## Layout
 
@@ -12,21 +12,16 @@ down-system/
 │   └── config.toml
 ├── src/
 │   └── main.rs
-├── overlay/
-│   └── usr/
-│       └── bin/
-│           └── down-info
 ├── scripts/
-│   ├── build-down.sh
-│   └── post-build.sh
+│   └── build-down.sh
 └── README.md
 ```
 
 ## Implemented Functionality
 
-`down-info` uses only the Rust standard library (`edition = "2024"`) with zero external crate dependencies and reads live kernel/system interfaces:
+`down-info` uses only the Rust standard library (`edition = "2024"`) with zero external crate dependencies and reads live kernel and OS interfaces:
 
-- **OS Identity**: `DOWN OS` (`down-info v0.1.0`)
+- **OS Identity & Release**: `NAME`, `PRETTY_NAME`, `ID`, `VERSION_ID`, `VERSION`, and `ID_LIKE` from `/etc/os-release` (fallback `/usr/lib/os-release`)
 - **Hostname**: `/proc/sys/kernel/hostname` (fallback `/etc/hostname`)
 - **Kernel Version**: `/proc/sys/kernel/ostype` and `/proc/sys/kernel/osrelease`
 - **CPU Architecture**: `std::env::consts::ARCH` (`aarch64`)
@@ -34,27 +29,25 @@ down-system/
 - **Machine Model**: `/proc/device-tree/model` (when present)
 - **Memory**: `MemTotal` and `MemAvailable` from `/proc/meminfo`
 - **Uptime**: `/proc/uptime`
-- **OS Release**: `PRETTY_NAME`, `ID`, and `VERSION_ID` from `/etc/os-release` (fallback `/usr/lib/os-release`)
 
 Missing or malformed fields fall back cleanly to `Unavailable`.
 
-## Cross-Compilation Configuration
+## Buildroot Package & Cross-Compilation
 
-`.cargo/config.toml` configures Cargo for the Buildroot ARM64 glibc toolchain:
+Buildroot integrates `down-system` natively via `BR2_EXTERNAL` (`buildroot/down-external`, `BR2_PACKAGE_DOWN_SYSTEM=y`):
 
-- **Target**: `aarch64-unknown-linux-gnu`
-- **Linker**: `/home/down/DOWN-BUILDS/qemu-aarch64/host/bin/aarch64-linux-gcc` (Buildroot GCC 15.3.0)
-- **Sysroot**: `--sysroot=/home/down/DOWN-BUILDS/qemu-aarch64/host/aarch64-buildroot-linux-gnu/sysroot`
-- **Release Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (dynamically linked against `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`, producing a `320288`-byte stripped ARM64 ELF executable)
+- **Source Integration**: `DOWN_SYSTEM_SITE_METHOD = local` syncs `down-system/` (excluding `target/` and `overlay/`) directly into Buildroot's build directory.
+- **Compiler & Sysroot**: Invokes host Rust `1.101.0` (`--release --offline --locked --target aarch64-unknown-linux-gnu`) with Buildroot's `$(TARGET_CC)` (`aarch64-buildroot-linux-gnu-gcc` `15.3.0`) and `--sysroot=$(STAGING_DIR)`.
+- **Release Profile**: Preserves `Cargo.toml` settings (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`), producing a `320,136`-byte dynamically linked ARM64 PIE executable (`/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, `libc.so.6`).
+- **Standalone Local Builds**: `.cargo/config.toml` remains configured for direct `cargo build` testing inside `down-system/`.
 
-## Build & Test
+## Build & Verification
 
 Run from Ubuntu WSL:
 
 ```bash
 /mnt/d/DOWN/PROJECT/down-system/scripts/build-down.sh
+/mnt/d/DOWN/PROJECT/tests/verify-milestone-3.2.sh
 ```
 
-`build-down.sh` sets the clean Linux `PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, adding `~/.cargo/bin` only for Cargo), runs host unit tests (`6` tests in `src/main.rs`), builds the ARM64 release binary, verifies `file` and `readelf -d`, installs `overlay/usr/bin/down-info`, and runs `make -C /home/down/DOWN-BUILDS/qemu-aarch64 -j6 BR2_JLEVEL=6`.
-
-`scripts/post-build.sh` runs via `BR2_ROOTFS_POST_BUILD_SCRIPT` to ensure `/usr/bin/down-info` has `0755` permissions inside `rootfs.ext4` when the overlay resides on WSL DrvFs (`/mnt/d`).
+`build-down.sh` validates the environment, Rust `1.101.0`, ARM64 cross-toolchain, and `BR2_EXTERNAL`, runs unit tests (`8` tests in `src/main.rs`), compiles and installs `down-system` through Buildroot (`down-system-rebuild` / `down-system`, `-j6`), builds `rootfs.ext4`, and verifies `/usr/bin/down-info` and `/etc/os-release` inside `rootfs.ext4` via `debugfs`.

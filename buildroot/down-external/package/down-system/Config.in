@@ -1,0 +1,9 @@
+config BR2_PACKAGE_DOWN_SYSTEM
+	bool "down-system (down-info)"
+	depends on BR2_aarch64
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	help
+	  Native Rust system information utility (down-info) for DOWN OS.
+
+comment "down-system requires an aarch64 glibc toolchain"
+	depends on !BR2_aarch64 || !BR2_TOOLCHAIN_USES_GLIBC
