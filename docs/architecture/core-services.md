@@ -1,7 +1,7 @@
 # DOWN Core Services Architecture
 
-- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
-- **Status**: Design Specification (No runtime services implemented yet)
+- **Milestone**: 3.3.0 / 3.3.1A — DOWN Core Services Architecture & `down-runtime` Foundation
+- **Status**: `down-runtime` (`system/down-runtime/`) implemented in Milestone 3.3.1A; core daemons (`down-logd`, `down-svcmgr`, `down-healthd`, `down-init`) remain design-only and are NOT yet implemented
 - **Target Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` baseline and future embedded/TV SoCs), glibc `2.44`, Rust `1.101.0`
 
 ## 1. Design Goals & Baseline Constraints
@@ -60,16 +60,16 @@ DOWN OS targets resource-constrained television and embedded ARM64 hardware whil
 
 ## 4. Component Designs
 
-### 4.1 `down-runtime` (Shared Library)
-Provides minimal, deterministic building blocks without `tokio`, `serde`, or macro-heavy dependency trees:
-- **Execution Engine**: Synchronous, single-threaded `epoll` event loop wrapping Linux `epoll_create1`, `epoll_ctl`, `epoll_wait`, `timerfd_create`, and `signalfd` (all verified `=y` in kernel `6.18.7`). Eliminates worker thread pools, per-thread virtual stack reservations/TLS overhead, and async runtime state machines (see [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md)).
-- **Lifecycle Hooks**:
-  - `notify_ready()` / `notify_stopping()` / `notify_watchdog()` over `NOTIFY_SOCKET` (`AF_UNIX` `SOCK_DGRAM`).
-  - Standard `SIGTERM` / `SIGINT` handling via `signalfd` for deterministic, panic-free cleanup.
-- **Configuration Handling**: Strict, zero-allocation-friendly `KEY=VALUE` / flat section parser (no YAML/JSON parser in core services). Rejects unknown critical keys or oversized files (`> 64 KiB`).
-- **Error Handling**: Lightweight `enum DownError` implementing `Display` + `std::error::Error` wrapping `io::Error` and explicit domain variants (no panic-driven control flow).
-- **Logging Interface**: Non-blocking `AF_UNIX` `SOCK_DGRAM` client writing structured records to `/run/down/log.sock` with seamless fallback to `stderr` if `down-logd` is not yet bound or busy.
-- **Resource & System Helpers**: Reusable `/proc` and `/sys` parsers (migrated from `down-info` in a future implementation step so `down-info` and `down-healthd` share one tested parser).
+### 4.1 `down-runtime` (Shared Library — Implemented in Milestone 3.3.1A)
+Implemented in [`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md) with zero external crates (`edition = "2024"`), providing minimal deterministic building blocks without `tokio`, `serde`, or heavy dependency trees:
+- **Direct glibc FFI (`ffi` internal module)**: Verified `extern "C"` bindings against glibc `2.44` (`aarch64` and `x86_64` ABI compile-time assertions) for `epoll`, `timerfd`, `signalfd`, `AF_UNIX` sockets, and `SO_PEERCRED`/`SO_PASSCRED`/`SCM_CREDENTIALS`.
+- **Execution Engine (`event`)**: Synchronous, single-threaded `epoll` event loop wrapping Linux `epoll_create1`, `epoll_ctl`, `epoll_wait`, `timerfd_create`, and `signalfd` with RAII file-descriptor ownership and `O_NONBLOCK`/`FD_CLOEXEC` defaults. Eliminates worker thread pools, per-thread virtual stack reservations/TLS overhead, and async runtime state machines (see [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md)).
+- **Unix Domain Socket IPC (`ipc`)**: Bounded, non-blocking `AF_UNIX` `SOCK_SEQPACKET` (`SO_PEERCRED` peer auth) and `SOCK_DGRAM` (`SO_PASSCRED` + `SCM_CREDENTIALS` via `recvmsg()`) wrappers with automatic socket-file cleanup on `Drop`.
+- **Lifecycle Hooks (`notify`)**: `notify_ready()` / `notify_stopping()` / `notify_watchdog()` over `NOTIFY_SOCKET` (`AF_UNIX` `SOCK_DGRAM`) plus `NotifyReceiver` with kernel `SCM_CREDENTIALS` verification.
+- **Configuration Handling (`config`)**: Bounded (`64 KiB` default cap), strict `KEY=VALUE` parser (`KeyValueConfig`) rejecting malformed lines, duplicate keys (unless allowed), and oversized files.
+- **Error Handling (`error`)**: Lightweight `enum DownError` implementing `Display`, `std::error::Error`, and `From<io::Error>` without panic-driven control flow.
+- **Resource & System Helpers (`sysinfo`)**: Reusable `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/loadavg`, `/proc/<pid>/status`, `/proc/cpuinfo`, `/sys`, device-tree, and `/etc/os-release` parsers now shared directly by `down-info` (`down-system/`) and future `down-healthd`.
+- **Logging Interface (Deferred to Milestone 3.3.1B)**: Non-blocking `AF_UNIX` `SOCK_DGRAM` client targeting `/run/down/log.sock` will be added alongside `down-logd`.
 
 ### 4.2 `down-logd` (Centralized Logging)
 - **Transport**: Listens on `AF_UNIX` `SOCK_DGRAM` `/run/down/log.sock` (optionally pre-created by `down-svcmgr` so early boot logs never drop).

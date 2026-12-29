@@ -8,8 +8,5 @@ description = "DOWN OS system information utility"
 name = "down-info"
 path = "src/main.rs"
 
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = "symbols"
+[dependencies]
+down-runtime = { path = "../system/down-runtime" }

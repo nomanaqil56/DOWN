@@ -23,12 +23,17 @@
 - Designed the modular userspace architecture for `down-runtime`, `down-logd`, `down-svcmgr`, `down-healthd`, and the staged migration path to `down-init` (preserving BusyBox `init` intact with explicit recovery verification and rollback).
 - Documented system topology, lifecycle state machine, `AF_UNIX` (`SOCK_SEQPACKET` + `SO_PEERCRED`, `SOCK_DGRAM` + `SO_PASSCRED`/`SCM_CREDENTIALS`, and future `SCM_RIGHTS`) IPC design, cgroup v2 prerequisites, proposed (`NOT MEASURED`) resource budgets, measurement methodology, and [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md) under `docs/architecture/` and `docs/decisions/`.
 
+### Milestone 3.3.1A: Shared Rust Runtime Foundation (`down-runtime`) (Completed 2026-12-29)
+- Implemented zero-dependency internal crate [`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md) with `error`, `config` (`KEY=VALUE`), `event` (`epoll`, `timerfd`, `signalfd`), `ipc` (`AF_UNIX` `SOCK_SEQPACKET`/`SO_PEERCRED` and `SOCK_DGRAM`/`SO_PASSCRED`/`SCM_CREDENTIALS`), `notify` (`READY=1`/`STOPPING=1`/`WATCHDOG=1`), and `sysinfo` (`/proc`, `/sys`, `/etc/os-release`) backed by verified direct glibc `2.44` FFI.
+- Established root Cargo workspace (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`), refactored `down-info` (`down-system/`) to use `down_runtime::sysinfo`, and integrated workspace builds cleanly into Buildroot `BR2_EXTERNAL` (`buildroot/down-external/external.mk`).
+- Verified offline release cross-compilation (`libdown_runtime.rlib` `504,802` bytes; stripped `/usr/bin/down-info` `320,136` bytes), `22/22` host unit tests, `5/5` Milestone 3.2 regression checks, and `20/20` `down-runtime` tests + live `down-info` inside QEMU ARM64 Linux `6.18.7`.
+
 ---
 
 ## Next Up
 
-### Milestone 3.3.1: `down-runtime` & `down-logd` Implementation
-- Implement the shared `down-runtime` crate (`epoll`/`signalfd`/`timerfd` loop, `KEY=VALUE` parser, `AF_UNIX` IPC, `/proc` readers) and centralized `down-logd` daemon running alongside BusyBox `init`, with measured RAM (`Pss`) and CPU benchmarks in QEMU.
+### Milestone 3.3.1B: Centralized Logging Daemon (`down-logd`)
+- Implement `down-logd` and the `down-runtime` log client using `down-runtime`'s `epoll`/`timerfd`/`signalfd` event loop and authenticated `AF_UNIX` `SOCK_DGRAM` (`/run/down/log.sock` with `SO_PASSCRED`/`SCM_CREDENTIALS`) alongside BusyBox `init`, with measured RAM (`Pss`) and CPU benchmarks in QEMU.
 
 ### Milestone 3.3.2: `down-svcmgr`, `down-healthd`, & `down-init` Coexistence
 - Implement service supervision, DAG dependency scheduling, health monitoring, future cgroup v2 setup/verification, and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.

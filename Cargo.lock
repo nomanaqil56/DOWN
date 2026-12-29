@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "down-info"
 version = "0.1.0"
+dependencies = [
+ "down-runtime",
+]
+
+[[package]]
+name = "down-runtime"
+version = "0.1.0"

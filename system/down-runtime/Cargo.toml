@@ -1,0 +1,7 @@
+[package]
+name = "down-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Shared core runtime foundation for DOWN OS userspace services"
+
+[dependencies]

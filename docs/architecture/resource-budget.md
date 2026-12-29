@@ -12,7 +12,8 @@
 | **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,244–16,260 kB` (`~15.9 MiB`) | Includes kernel image/slabs/buffers + BusyBox userspace |
 | **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2) |
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
-| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` |
+| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A) |
+| **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `504,802` bytes (`493 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
 
 ## 2. Proposed Resource Budgets (Not Measured)
 
@@ -49,7 +50,7 @@ All figures below are **design budgets (proposed, not measured)** to guide Miles
      3. Confirming `+memory` availability in `/sys/fs/cgroup/cgroup.controllers` and activating `+memory` in `cgroup.subtree_control` along the parent hierarchy.
      4. Granting `down-svcmgr` appropriate privileges (`root` or delegated subtree ownership) to create service cgroups, assign PIDs via `cgroup.procs`, and configure limits.
      5. Runtime verification in QEMU that `memory.current`, `memory.high`, and `memory.max` are readable and actively enforce throttling/OOM containment.
-6. **Zero Unnecessary Dependencies**: Core daemons restrict dependencies to Rust `std` (plus, if needed for `epoll`/`signalfd`/`SO_PEERCRED`, at most direct glibc `extern "C"` FFI or the single dependency-free `libc` crate).
+6. **Zero Unnecessary Dependencies**: Core crates restrict dependencies to Rust `std` and direct glibc `extern "C"` FFI (`down-runtime/src/ffi.rs`, zero third-party Cargo dependencies, verified offline in Milestone 3.3.1A).
 
 ## 4. Measurement Methodology (Mandatory Before Optimization Claims)
 

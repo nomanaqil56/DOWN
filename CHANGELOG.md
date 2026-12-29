@@ -2,6 +2,33 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.1A] - 2026-12-29
+
+### Added
+- Implemented the shared internal Rust runtime foundation crate `down-runtime` (`system/down-runtime/`, zero external dependencies, `edition = "2024"`):
+  - `src/ffi.rs` — direct glibc `2.44` `extern "C"` FFI bindings with compile-time layout/offset assertions for `aarch64` (`struct epoll_event` `16` B aligned) and `x86_64` (`12` B packed).
+  - `src/error.rs` — `DownError`, `Result<T>`, `Display`, `std::error::Error`, `From<io::Error>`.
+  - `src/config.rs` — bounded strict `KEY=VALUE` configuration parser (`KeyValueConfig`, `ConfigOptions`, `64 KiB` default cap, comment/quote handling, duplicate-key rejection).
+  - `src/event.rs` — RAII wrappers for Linux `epoll_create1`/`epoll_ctl`/`epoll_wait`, `timerfd_create`/`timerfd_settime`, and `signalfd` (`SignalSet`, `SignalMaskGuard`, `SignalFd`).
+  - `src/ipc.rs` — bounded non-blocking `AF_UNIX` `SOCK_SEQPACKET` (`SO_PEERCRED`) and `SOCK_DGRAM` (`SO_PASSCRED` + `SCM_CREDENTIALS` via `recvmsg()`) sockets with automatic path cleanup on `Drop`.
+  - `src/notify.rs` — `NOTIFY_SOCKET` datagram helpers for `READY=1`, `STOPPING=1`, `WATCHDOG=1`, plus `NotifyReceiver` with kernel credential verification.
+  - `src/sysinfo.rs` — reusable parsers for `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/loadavg`, `/proc/<pid>/status`, `/proc/cpuinfo`, `/sys`, device-tree, and `/etc/os-release`.
+  - `system/down-runtime/README.md` — crate documentation, public API overview, error model, and build/test commands.
+- Established root Cargo workspace (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`) sharing `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) and ARM64 cross-linker/sysroot configuration.
+
+### Changed
+- Refactored `down-system` (`down-info`) to consume `down_runtime::sysinfo` instead of duplicating `/proc`, `/sys`, device-tree, and `os-release` parsers (moved crate lockfile to workspace root `Cargo.lock`).
+- Updated `buildroot/down-external/external.mk` and `buildroot/down-external/package/down-system/down-system.mk` to share `DOWN_RUST_WORKSPACE_SITE` and `DOWN_RUST_WORKSPACE_RSYNC_EXCLUSIONS` across future Buildroot Rust packages.
+- Updated `down-system/scripts/build-down.sh` to validate workspace manifests and run `cargo test --workspace --offline --locked`.
+- Updated `docs/decisions/0002-core-services-architecture.md`, `docs/architecture/core-services.md`, `README.md`, `ROADMAP.md`, `down-system/README.md`, and `CHANGELOG.md`. (Core daemons `down-logd`, `down-svcmgr`, `down-healthd`, and `down-init` remain unimplemented pending Milestone 3.3.1B+.)
+
+### Verified
+- Host unit tests (`RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked`): `22/22` passed (`20` `down-runtime` + `2` `down-info`), zero warnings.
+- Offline dependency audit (`cargo tree --workspace --offline`): `down-info v0.1.0 -> down-runtime v0.1.0` (`0` external crates).
+- ARM64 release cross-build (`libdown_runtime.rlib` `504,802` B; Buildroot stripped `/usr/bin/down-info` `320,136` B, `text=305265, data=10328, bss=200`, linking `libgcc_s.so.1` and `libc.so.6`).
+- Full `build-down.sh` and `tests/verify-milestone-3.2.sh`: all `5/5` Milestone 3.2 regression checks passed.
+- Live QEMU ARM64 (`Linux 6.18.7`, glibc `2.44`): `down-info` executed cleanly as `root` with DOWN OS identity, and cross-compiled `down-runtime` unit tests passed `20/20` (`--test-threads=1`).
+
 ## [Milestone 3.3.0] - 2026-12-29
 
 ### Added

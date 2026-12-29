@@ -5,9 +5,9 @@
 ################################################################################
 
 DOWN_SYSTEM_VERSION = 0.1.0
-DOWN_SYSTEM_SITE = $(abspath $(BR2_EXTERNAL_DOWN_PATH)/../../down-system)
+DOWN_SYSTEM_SITE = $(DOWN_RUST_WORKSPACE_SITE)
 DOWN_SYSTEM_SITE_METHOD = local
-DOWN_SYSTEM_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude target --exclude overlay
+DOWN_SYSTEM_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = $(DOWN_RUST_WORKSPACE_RSYNC_EXCLUSIONS)
 DOWN_SYSTEM_LICENSE = Unspecified
 
 DOWN_SYSTEM_CARGO_HOME = $(or $(CARGO_HOME),$(HOME)/.cargo)
@@ -28,7 +28,7 @@ define DOWN_SYSTEM_BUILD_CMDS
 	CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu" \
 	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$(TARGET_CC)" \
 	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--sysroot=$(STAGING_DIR)" \
-	$(DOWN_SYSTEM_CARGO) build --release --offline --locked --target aarch64-unknown-linux-gnu
+	$(DOWN_SYSTEM_CARGO) build --release --offline --locked --target aarch64-unknown-linux-gnu -p down-info
 endef
 
 define DOWN_SYSTEM_INSTALL_TARGET_CMDS

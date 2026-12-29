@@ -54,6 +54,9 @@ fi
 
 echo "[4/9] Validating BR2_EXTERNAL tree (${BR2_EXTERNAL_DIR})..."
 for ext_file in \
+    "${PROJECT_ROOT}/Cargo.toml" \
+    "${PROJECT_ROOT}/Cargo.lock" \
+    "${PROJECT_ROOT}/system/down-runtime/Cargo.toml" \
     "${BR2_EXTERNAL_DIR}/external.desc" \
     "${BR2_EXTERNAL_DIR}/Config.in" \
     "${BR2_EXTERNAL_DIR}/external.mk" \
@@ -73,10 +76,10 @@ if ! grep -q '^BR2_PACKAGE_DOWN_SYSTEM=y$' "${BUILDROOT_OUT}/.config"; then
     exit 1
 fi
 
-echo "[5/9] Running Rust unit tests (${HOST_TARGET})..."
+echo "[5/9] Running Rust workspace unit tests (${HOST_TARGET})..."
 (
-    cd "${DOWN_SYSTEM_DIR}"
-    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo test --target "${HOST_TARGET}"
+    cd "${PROJECT_ROOT}"
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo test --workspace --offline --locked --target "${HOST_TARGET}"
 )
 
 echo "[6/9] Building down-system package through Buildroot (-j${JOBS})..."
