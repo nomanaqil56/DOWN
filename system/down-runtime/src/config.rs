@@ -318,6 +318,9 @@ empty_val =
         fs::write(&path, big.as_bytes()).unwrap();
         let file_err = KeyValueConfig::parse_file_with_options(&path, opts).unwrap_err();
         let _ = fs::remove_file(&path);
-        assert!(matches!(file_err, DownError::LimitExceeded { limit: 64, .. }));
+        assert!(matches!(
+            file_err,
+            DownError::LimitExceeded { limit: 64, .. }
+        ));
     }
 }

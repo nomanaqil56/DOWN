@@ -59,4 +59,13 @@ When `down-displayd`, `down-mediad`, `down-audiod`, and `down-tv-ui` are introdu
 - **Denial-of-Service & Bounded Queues**:
   - Strict `4 KiB` max control message size and max simultaneous client connection cap (e.g., `16` concurrent `svcmgr.sock` connections in `epoll`).
   - Non-blocking sockets (`O_NONBLOCK`) with immediate read timeout/drop on stalled slow clients so a buggy UI client never freezes `down-svcmgr`.
+- **Socket Ownership & Cleanup Rules (`down_runtime::ipc`)**:
+  - `UnixSeqpacketListener::bind` and `UnixDgramSocket::bind` never auto-unlink an existing filesystem path; existing active sockets, stale sockets, regular files, directories, and symlinks cause `bind(2)` to fail with `AddrInUse` (`EADDRINUSE`) untouched. Any stale socket recovery or `/run/down` cleanup is an explicit service-manager lifecycle responsibility rather than an implicit bind side effect.
+  - Bound socket paths record filesystem identity `(dev, ino)` from `symlink_metadata()` immediately after `bind(2)`. Struct `Drop` order tears down the path guard before closing `fd` (so the kernel still pins the filesystem inode) and removes the path only when `symlink_metadata()` confirms it is still a socket matching `(dev, ino)`. If another process replaces the path with a new socket, regular file, or symlink, dropping the original listener leaves the replacement untouched.
+- **Nonblocking `SOCK_SEQPACKET` Connection Lifecycle (`UnixSeqpacketStream`)**:
+  - `UnixSeqpacketStream::connect(path)` exposes explicit `ConnectionState` (`Connected`, `InProgress`, `PendingRetry`, `Failed`) instead of assuming readiness:
+    - Immediate completion returns `Connected`.
+    - Nonblocking `EINPROGRESS`, `EALREADY`, or `EINTR` transitions to `InProgress`; register `as_fd()` in `Epoll` for `EventMask::OUT | EventMask::ERR | EventMask::HUP` and call `finish_connect()`, which checks nonblocking readiness (`poll`), `getsockopt(SOL_SOCKET, SO_ERROR)`, and `getpeername(2)`.
+    - Nonblocking `AF_UNIX` `EAGAIN` (saturated listener backlog) transitions to `PendingRetry`; call `finish_connect()` to retry `connect(2)` cleanly.
+  - `send()`, `send_bounded()`, `recv()`, and `peer_credentials()` reject calls with `ErrorKind::NotConnected` unless `is_connected()` is `true`.
 - **Single-Allocation / Stack Buffers**: Fixed stack scratch buffers in `down-logd` and `down-svcmgr` prevent heap fragmentation over multi-month TV uptime.

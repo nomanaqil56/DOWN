@@ -33,7 +33,7 @@ DOWN OS is an independent, lightweight, Linux-based operating system designed pr
 - **Package Selection**: `BR2_PACKAGE_DOWN_SYSTEM=y` under `External options -> DOWN OS packages -> down-system (down-info)`.
 - **Packaging Mechanism**: `generic-package` in [`down-system.mk`](file:///D:/DOWN/PROJECT/buildroot/down-external/package/down-system/down-system.mk) using `DOWN_SYSTEM_SITE = $(DOWN_RUST_WORKSPACE_SITE)` and `DOWN_RUST_WORKSPACE_RSYNC_EXCLUSIONS` from [`external.mk`](file:///D:/DOWN/PROJECT/buildroot/down-external/external.mk). Buildroot compiles `-p down-info` (linking `down-runtime`) via host Rust `1.101.0` against Buildroot's `$(TARGET_CC)` (`aarch64-buildroot-linux-gnu-gcc` `15.3.0`) and `$(STAGING_DIR)` sysroot, preserving workspace `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`). See [ADR-0001](file:///D:/DOWN/PROJECT/docs/decisions/0001-down-system-buildroot-packaging.md) and [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md).
 - **OS Release Identity**: `buildroot/down-external/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release` replaces Buildroot's default `/usr/lib/os-release` while keeping `/etc/os-release -> ../usr/lib/os-release`. `board/qemu-aarch64/post-build.sh` normalizes `0644` permissions on `os-release` and `0755` permissions on `/usr/bin/down-info` (for WSL DrvFs compatibility).
-- **Dynamic Linking & Measured Sizes**: `/usr/bin/down-info` (`320,136` bytes stripped ARM64 PIE ELF; `text=305265, data=10328, bss=200`) dynamically links `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`. Workspace `libdown_runtime.rlib` measures `504,802` bytes (`0` external crates in `cargo tree --workspace --offline`).
+- **Dynamic Linking & Measured Sizes**: `/usr/bin/down-info` (`320,136` bytes stripped ARM64 PIE ELF; `text=305265, data=10328, bss=200`) dynamically links `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`. Workspace `libdown_runtime.rlib` measures `539,762` bytes (`0` external crates in `cargo tree --workspace --offline`).
 
 ## Build Instructions
 
@@ -79,10 +79,10 @@ make -C /home/down/DOWN-BUILDS/qemu-aarch64-clean -j6 BR2_JLEVEL=6
 
 ### Automated & Workspace Verification (Milestone 3.3.1A)
 
-- **Workspace Unit Tests (Host)**: `22/22` passed (`20` in `down-runtime` covering config parsing, limits, errors, `epoll`/`timerfd`/`signalfd`, FD cleanup, `AF_UNIX` `SOCK_SEQPACKET`/`SO_PEERCRED`, `SOCK_DGRAM`/`SO_PASSCRED`/`SCM_CREDENTIALS`, `NOTIFY_SOCKET`, and `/proc` readers; `2` in `down-info`), with `RUSTFLAGS="-D warnings"`.
+- **Formatting & Workspace Unit Tests (Host)**: `cargo fmt --all -- --check` passed; `26/26` tests passed (`24` in `down-runtime` covering config parsing, limits, errors, `epoll`/`timerfd`/`signalfd`, FD cleanup, `AF_UNIX` bind safety & `(dev, ino)` ownership, `SOCK_SEQPACKET` `ConnectionState`/`finish_connect`/`SO_ERROR` & `SO_PEERCRED`, `SOCK_DGRAM`/`SO_PASSCRED`/`SCM_CREDENTIALS`, `NOTIFY_SOCKET`, and `/proc` readers; `2` in `down-info`), with `RUSTFLAGS="-D warnings"`.
 - **QEMU ARM64 Runtime Verification (`Linux 6.18.7`, glibc `2.44`)**:
-  - Booted rebuilt rootfs in QEMU (`start-qemu.sh`), logged in as `root`, and executed `down-info` (`OS Identity: DOWN OS`, `Hostname: down-os`, `Kernel: Linux 6.18.7`, `Architecture: aarch64`, `Total Memory: 112.0 MiB`).
-  - Executed cross-compiled ARM64 `down-runtime` test binary inside QEMU (`--test-threads=1`): `20/20` passed (`0.09s`).
+  - Booted rebuilt rootfs in QEMU (`start-qemu.sh -- -snapshot`), logged in as `root`, and executed `down-info` (`OS Identity: DOWN OS`, `Hostname: down-os`, `Kernel: Linux 6.18.7`, `Architecture: aarch64`, `Total Memory: 112.0 MiB`).
+  - Executed cross-compiled ARM64 `down-runtime` test binary inside QEMU (`--test-threads=1`): `24/24` passed (`0.11s`).
 - **Buildroot & RootFS Verification ([`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh))**: All `5/5` non-interactive checks pass (`workspace unit tests`, `BR2_EXTERNAL` metadata, `file`/`readelf -d` + `GLIBC_*` symbol compatibility on `320,136`-byte `down-info`, byte-for-byte `debugfs` verification inside `rootfs.ext4`, and clean `down_qemu_aarch64_defconfig` reproducibility).
 
 ## Known Limitations

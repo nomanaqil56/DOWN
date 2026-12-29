@@ -51,4 +51,4 @@ Run from Ubuntu WSL:
 /mnt/d/DOWN/PROJECT/tests/verify-milestone-3.2.sh
 ```
 
-`build-down.sh` validates the environment, workspace manifests, Rust `1.101.0`, ARM64 cross-toolchain, and `BR2_EXTERNAL`, runs workspace unit tests (`22` tests total: `20` in `down-runtime` and `2` in `down-info`), compiles and installs `down-system` through Buildroot (`down-system-rebuild` / `down-system`, `-j6`), builds `rootfs.ext4`, and verifies `/usr/bin/down-info` and `/etc/os-release` inside `rootfs.ext4` via `debugfs`.
+`build-down.sh` validates the environment, workspace manifests, Rust `1.101.0`, ARM64 cross-toolchain, and `BR2_EXTERNAL`, runs workspace unit tests (`26` tests total: `24` in `down-runtime` and `2` in `down-info`), compiles and installs `down-system` through Buildroot (`down-system-rebuild` / `down-system`, `-j6`), builds `rootfs.ext4`, and verifies `/usr/bin/down-info` and `/etc/os-release` inside `rootfs.ext4` via `debugfs`.

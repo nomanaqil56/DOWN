@@ -13,7 +13,7 @@
 | **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2) |
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
 | **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A) |
-| **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `504,802` bytes (`493 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
+| **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `539,762` bytes (`527 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
 
 ## 2. Proposed Resource Budgets (Not Measured)
 

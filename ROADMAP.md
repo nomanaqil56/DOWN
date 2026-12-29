@@ -26,7 +26,7 @@
 ### Milestone 3.3.1A: Shared Rust Runtime Foundation (`down-runtime`) (Completed 2026-12-29)
 - Implemented zero-dependency internal crate [`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md) with `error`, `config` (`KEY=VALUE`), `event` (`epoll`, `timerfd`, `signalfd`), `ipc` (`AF_UNIX` `SOCK_SEQPACKET`/`SO_PEERCRED` and `SOCK_DGRAM`/`SO_PASSCRED`/`SCM_CREDENTIALS`), `notify` (`READY=1`/`STOPPING=1`/`WATCHDOG=1`), and `sysinfo` (`/proc`, `/sys`, `/etc/os-release`) backed by verified direct glibc `2.44` FFI.
 - Established root Cargo workspace (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`), refactored `down-info` (`down-system/`) to use `down_runtime::sysinfo`, and integrated workspace builds cleanly into Buildroot `BR2_EXTERNAL` (`buildroot/down-external/external.mk`).
-- Verified offline release cross-compilation (`libdown_runtime.rlib` `504,802` bytes; stripped `/usr/bin/down-info` `320,136` bytes), `22/22` host unit tests, `5/5` Milestone 3.2 regression checks, and `20/20` `down-runtime` tests + live `down-info` inside QEMU ARM64 Linux `6.18.7`.
+- Verified offline release cross-compilation (`libdown_runtime.rlib` `539,762` bytes; stripped `/usr/bin/down-info` `320,136` bytes), `26/26` host unit tests, `5/5` Milestone 3.2 regression checks, and `24/24` `down-runtime` tests + live `down-info` inside QEMU ARM64 Linux `6.18.7`.
 
 ---
 

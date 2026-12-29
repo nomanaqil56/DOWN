@@ -1,10 +1,12 @@
 //! Unix domain socket (`AF_UNIX`) IPC primitives with kernel peer authentication.
 
+use std::env;
 use std::fs;
+use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{DownError, Result};
@@ -20,9 +22,70 @@ pub struct PeerCredentials {
     pub gid: u32,
 }
 
+/// Lifecycle state of a client [`UnixSeqpacketStream`] socket.
+///
+/// Nonblocking `connect()` calls do not assume immediate readiness:
+/// - `Connected`: handshake completed; `send`, `recv`, and `peer_credentials` are enabled.
+/// - `InProgress`: kernel returned `EINPROGRESS`, `EALREADY`, or `EINTR`; register `as_fd()` in
+///   [`crate::event::Epoll`] for `EventMask::OUT | EventMask::ERR | EventMask::HUP` and call
+///   [`UnixSeqpacketStream::finish_connect`] to check readiness and `SO_ERROR`.
+/// - `PendingRetry`: Linux `AF_UNIX` `connect()` returned `EAGAIN` (for instance, saturated
+///   listener backlog); call [`UnixSeqpacketStream::finish_connect`] after waiting to retry.
+/// - `Failed`: connection attempt errored; further connection or I/O attempts fail cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    InProgress,
+    PendingRetry,
+    Failed,
+}
+
+/// Tracks ownership of a filesystem socket path bound by this process.
+///
+/// Declared before `fd` in socket structs so `Drop` runs while `fd` is still open. While the
+/// kernel holds `fd` open on the bound `AF_UNIX` socket, that directory entry's inode cannot be
+/// freed/reused for a newly created socket, ensuring `(dev, ino)` uniquely verifies ownership.
+struct OwnedSocketPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl OwnedSocketPath {
+    fn capture(path: &Path) -> Result<Self> {
+        let cleanup_path = if path.is_relative() {
+            env::current_dir()?.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let meta = fs::symlink_metadata(&cleanup_path)?;
+        if !meta.file_type().is_socket() {
+            return Err(DownError::InvalidInput(
+                "bound path metadata does not identify a Unix domain socket",
+            ));
+        }
+        Ok(Self {
+            path: cleanup_path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+impl Drop for OwnedSocketPath {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
 pub struct UnixSeqpacketListener {
+    // Field order matters: unlink owned path before closing `fd` so kernel keeps inode pinned.
+    _bound_path: Option<OwnedSocketPath>,
     fd: OwnedFd,
-    bound_path: Option<PathBuf>,
 }
 
 impl UnixSeqpacketListener {
@@ -32,7 +95,6 @@ impl UnixSeqpacketListener {
 
     pub fn bind_with_backlog(path: &Path, backlog: i32) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
-        remove_stale_socket_if_present(path)?;
 
         let raw = unsafe {
             ffi::socket(
@@ -45,21 +107,11 @@ impl UnixSeqpacketListener {
             return Err(DownError::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-        let rc = unsafe {
-            ffi::bind(
-                fd.as_raw_fd(),
-                (&addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
-                addr_len,
-            )
-        };
-        if rc < 0 {
-            return Err(DownError::last_os_error());
-        }
+        let owner = bind_unix_socket(&fd, path, &addr, addr_len)?;
 
         let listener = Self {
+            _bound_path: Some(owner),
             fd,
-            bound_path: Some(path.to_path_buf()),
         };
 
         let rc = unsafe { ffi::listen(listener.fd.as_raw_fd(), backlog) };
@@ -81,7 +133,7 @@ impl UnixSeqpacketListener {
                 )
             };
             if raw < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(ffi::EAGAIN) => return Ok(None),
                     Some(ffi::EINTR) => continue,
@@ -90,6 +142,8 @@ impl UnixSeqpacketListener {
             }
             return Ok(Some(UnixSeqpacketStream {
                 fd: unsafe { OwnedFd::from_raw_fd(raw) },
+                state: ConnectionState::Connected,
+                target: None,
             }));
         }
     }
@@ -99,19 +153,23 @@ impl UnixSeqpacketListener {
     }
 }
 
-impl Drop for UnixSeqpacketListener {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.bound_path {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 pub struct UnixSeqpacketStream {
     fd: OwnedFd,
+    state: ConnectionState,
+    target: Option<(ffi::SockAddrUn, ffi::socklen_t)>,
 }
 
 impl UnixSeqpacketStream {
+    /// Initiates a nonblocking `AF_UNIX` `SOCK_SEQPACKET` connection.
+    ///
+    /// - Immediate completion sets `connection_state()` to [`ConnectionState::Connected`].
+    /// - Nonblocking `EINPROGRESS`, `EALREADY`, or `EINTR` transitions to
+    ///   [`ConnectionState::InProgress`]; wait for writability in `Epoll` and call
+    ///   [`Self::finish_connect`].
+    /// - Nonblocking `AF_UNIX` `EAGAIN` transitions to [`ConnectionState::PendingRetry`];
+    ///   call [`Self::finish_connect`] to retry after the peer drains its backlog.
+    /// - `send`, `send_bounded`, `recv`, and `peer_credentials` reject I/O until
+    ///   `is_connected()` is `true`.
     pub fn connect(path: &Path) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
         let raw = unsafe {
@@ -133,16 +191,116 @@ impl UnixSeqpacketStream {
                 addr_len,
             )
         };
-        if rc < 0 {
-            return Err(DownError::last_os_error());
+        let state = classify_connect_result(rc, io::Error::last_os_error())?;
+        let target = if state == ConnectionState::Connected {
+            None
+        } else {
+            Some((addr, addr_len))
+        };
+
+        Ok(Self { fd, state, target })
+    }
+
+    pub fn connection_state(&self) -> ConnectionState {
+        self.state
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state == ConnectionState::Connected
+    }
+
+    /// Drives a pending nonblocking connection toward completion.
+    ///
+    /// Returns `Ok(true)` once connected, `Ok(false)` while still pending (`InProgress` or
+    /// `PendingRetry`), or `Err` if the connection failed (updating `connection_state()` to
+    /// [`ConnectionState::Failed`]).
+    pub fn finish_connect(&mut self) -> Result<bool> {
+        match self.state {
+            ConnectionState::Connected => Ok(true),
+            ConnectionState::Failed => Err(not_connected_error("socket connection failed")),
+            ConnectionState::PendingRetry => self.retry_pending_connect(),
+            ConnectionState::InProgress => self.check_in_progress_connect(),
+        }
+    }
+
+    fn retry_pending_connect(&mut self) -> Result<bool> {
+        let Some((ref addr, addr_len)) = self.target else {
+            self.state = ConnectionState::Failed;
+            return Err(DownError::InvalidInput(
+                "missing target address for pending connection",
+            ));
+        };
+
+        let rc = unsafe {
+            ffi::connect(
+                self.fd.as_raw_fd(),
+                (addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
+                addr_len,
+            )
+        };
+        match classify_connect_result(rc, io::Error::last_os_error()) {
+            Ok(ConnectionState::Connected) => {
+                self.state = ConnectionState::Connected;
+                self.target = None;
+                Ok(true)
+            }
+            Ok(next @ (ConnectionState::InProgress | ConnectionState::PendingRetry)) => {
+                self.state = next;
+                Ok(false)
+            }
+            Ok(ConnectionState::Failed) => unreachable!(),
+            Err(err) => {
+                self.state = ConnectionState::Failed;
+                Err(err)
+            }
+        }
+    }
+
+    fn check_in_progress_connect(&mut self) -> Result<bool> {
+        // Query poll() first so we do not read (and clear) SO_ERROR before readiness/error fires.
+        let revents = poll_connect_readiness(self.fd.as_raw_fd())?;
+        if revents == 0 {
+            return Ok(false);
         }
 
-        Ok(Self { fd })
+        let so_err = get_socket_error(self.fd.as_raw_fd()).inspect_err(|_| {
+            self.state = ConnectionState::Failed;
+        })?;
+        if so_err != 0 {
+            self.state = ConnectionState::Failed;
+            return Err(DownError::Io(io::Error::from_raw_os_error(so_err)));
+        }
+
+        if (revents & ffi::POLLERR) != 0 {
+            self.state = ConnectionState::Failed;
+            return Err(DownError::Io(io::Error::from_raw_os_error(ffi::ENOTCONN)));
+        }
+
+        // Unconnected AF_UNIX sockets report POLLOUT | POLLHUP with SO_ERROR == 0,
+        // so confirm an attached peer via getpeername(2).
+        verify_peer_connected(self.fd.as_raw_fd()).inspect_err(|_| {
+            self.state = ConnectionState::Failed;
+        })?;
+
+        self.state = ConnectionState::Connected;
+        self.target = None;
+        Ok(true)
+    }
+
+    fn ensure_connected(&self) -> Result<()> {
+        match self.state {
+            ConnectionState::Connected => Ok(()),
+            ConnectionState::InProgress | ConnectionState::PendingRetry => {
+                Err(not_connected_error("socket connection is not yet complete"))
+            }
+            ConnectionState::Failed => Err(not_connected_error("socket connection failed")),
+        }
     }
 
     /// Queries kernel-authenticated credentials captured when the `SOCK_SEQPACKET`
     /// connection was established (`SO_PEERCRED`).
     pub fn peer_credentials(&self) -> Result<PeerCredentials> {
+        self.ensure_connected()?;
         let mut cred = ffi::UCred::default();
         let mut len = size_of::<ffi::UCred>() as ffi::socklen_t;
         let rc = unsafe {
@@ -172,6 +330,7 @@ impl UnixSeqpacketStream {
     }
 
     pub fn send_bounded(&self, data: &[u8], max_bytes: usize) -> Result<usize> {
+        self.ensure_connected()?;
         if data.len() > max_bytes {
             return Err(DownError::LimitExceeded {
                 what: "IPC message",
@@ -189,7 +348,7 @@ impl UnixSeqpacketStream {
                 )
             };
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(ffi::EINTR) {
                     continue;
                 }
@@ -200,6 +359,7 @@ impl UnixSeqpacketStream {
     }
 
     pub fn recv(&self, buf: &mut [u8]) -> Result<Option<usize>> {
+        self.ensure_connected()?;
         if buf.is_empty() {
             return Err(DownError::InvalidInput("receive buffer cannot be empty"));
         }
@@ -220,7 +380,7 @@ impl UnixSeqpacketStream {
         loop {
             let rc = unsafe { ffi::recvmsg(self.fd.as_raw_fd(), &mut msg, ffi::MSG_DONTWAIT) };
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(ffi::EAGAIN) => return Ok(None),
                     Some(ffi::EINTR) => continue,
@@ -248,37 +408,27 @@ impl UnixSeqpacketStream {
 }
 
 pub struct UnixDgramSocket {
+    // Field order matters: unlink owned path before closing `fd` so kernel keeps inode pinned.
+    _bound_path: Option<OwnedSocketPath>,
     fd: OwnedFd,
-    bound_path: Option<PathBuf>,
 }
 
 impl UnixDgramSocket {
     pub fn unbound() -> Result<Self> {
         Ok(Self {
+            _bound_path: None,
             fd: create_dgram_fd()?,
-            bound_path: None,
         })
     }
 
     pub fn bind(path: &Path, enable_passcred: bool) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
-        remove_stale_socket_if_present(path)?;
-
         let fd = create_dgram_fd()?;
-        let rc = unsafe {
-            ffi::bind(
-                fd.as_raw_fd(),
-                (&addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
-                addr_len,
-            )
-        };
-        if rc < 0 {
-            return Err(DownError::last_os_error());
-        }
+        let owner = bind_unix_socket(&fd, path, &addr, addr_len)?;
 
         let bound = Self {
+            _bound_path: Some(owner),
             fd,
-            bound_path: Some(path.to_path_buf()),
         };
 
         if enable_passcred {
@@ -332,7 +482,7 @@ impl UnixDgramSocket {
                 )
             };
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(ffi::EINTR) {
                     continue;
                 }
@@ -370,7 +520,7 @@ impl UnixDgramSocket {
         let n = loop {
             let rc = unsafe { ffi::recvmsg(self.fd.as_raw_fd(), &mut msg, ffi::MSG_DONTWAIT) };
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(ffi::EAGAIN) => return Ok(None),
                     Some(ffi::EINTR) => continue,
@@ -417,14 +567,6 @@ impl UnixDgramSocket {
     }
 }
 
-impl Drop for UnixDgramSocket {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.bound_path {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 fn create_dgram_fd() -> Result<OwnedFd> {
     let raw = unsafe {
         ffi::socket(
@@ -439,6 +581,101 @@ fn create_dgram_fd() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+fn bind_unix_socket(
+    fd: &OwnedFd,
+    path: &Path,
+    addr: &ffi::SockAddrUn,
+    addr_len: ffi::socklen_t,
+) -> Result<OwnedSocketPath> {
+    // Let kernel bind(2) fail atomically with EADDRINUSE if any dirent exists at `path`.
+    let rc = unsafe {
+        ffi::bind(
+            fd.as_raw_fd(),
+            (addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
+            addr_len,
+        )
+    };
+    if rc < 0 {
+        return Err(DownError::last_os_error());
+    }
+    OwnedSocketPath::capture(path)
+}
+
+fn classify_connect_result(rc: ffi::c_int, err: io::Error) -> Result<ConnectionState> {
+    if rc == 0 {
+        return Ok(ConnectionState::Connected);
+    }
+    match err.raw_os_error() {
+        Some(ffi::EISCONN) => Ok(ConnectionState::Connected),
+        Some(ffi::EINPROGRESS | ffi::EALREADY | ffi::EINTR) => Ok(ConnectionState::InProgress),
+        Some(ffi::EAGAIN) => Ok(ConnectionState::PendingRetry),
+        _ => Err(DownError::Io(err)),
+    }
+}
+
+fn poll_connect_readiness(fd: RawFd) -> Result<i16> {
+    let mut pfd = ffi::PollFd {
+        fd,
+        events: ffi::POLLOUT | ffi::POLLERR | ffi::POLLHUP,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { ffi::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ffi::EINTR) {
+                continue;
+            }
+            return Err(DownError::Io(err));
+        }
+        return Ok(if rc == 0 { 0 } else { pfd.revents });
+    }
+}
+
+fn get_socket_error(fd: RawFd) -> Result<ffi::c_int> {
+    let mut so_err: ffi::c_int = 0;
+    let mut len = size_of::<ffi::c_int>() as ffi::socklen_t;
+    let rc = unsafe {
+        ffi::getsockopt(
+            fd,
+            ffi::SOL_SOCKET,
+            ffi::SO_ERROR,
+            (&mut so_err as *mut ffi::c_int).cast::<ffi::c_void>(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(DownError::last_os_error());
+    }
+    if len as usize != size_of::<ffi::c_int>() {
+        return Err(DownError::InvalidInput("unexpected SO_ERROR length"));
+    }
+    Ok(so_err)
+}
+
+fn verify_peer_connected(fd: RawFd) -> Result<()> {
+    let mut peer = ffi::SockAddrUn {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut peer_len = size_of::<ffi::SockAddrUn>() as ffi::socklen_t;
+    let rc = unsafe {
+        ffi::getpeername(
+            fd,
+            (&mut peer as *mut ffi::SockAddrUn).cast::<ffi::c_void>(),
+            &mut peer_len,
+        )
+    };
+    if rc < 0 {
+        return Err(DownError::last_os_error());
+    }
+    Ok(())
+}
+
+fn not_connected_error(msg: &'static str) -> DownError {
+    DownError::Io(io::Error::new(io::ErrorKind::NotConnected, msg))
+}
+
 fn extract_scm_credentials(ctrl: &[u8]) -> Option<PeerCredentials> {
     let hdr_size = size_of::<ffi::CMsgHdr>();
     let data_offset = ffi::cmsg_align(hdr_size);
@@ -446,7 +683,8 @@ fn extract_scm_credentials(ctrl: &[u8]) -> Option<PeerCredentials> {
     let mut offset = 0usize;
 
     while offset + hdr_size <= ctrl.len() {
-        let hdr = unsafe { core::ptr::read_unaligned(ctrl.as_ptr().add(offset).cast::<ffi::CMsgHdr>()) };
+        let hdr =
+            unsafe { core::ptr::read_unaligned(ctrl.as_ptr().add(offset).cast::<ffi::CMsgHdr>()) };
         if hdr.cmsg_len < hdr_size || offset + hdr.cmsg_len > ctrl.len() {
             break;
         }
@@ -495,26 +733,9 @@ fn encode_unix_addr(path: &Path) -> Result<(ffi::SockAddrUn, ffi::socklen_t)> {
         sun_path: [0; 108],
     };
     addr.sun_path[..bytes.len()].copy_from_slice(bytes);
-    let addr_len = (core::mem::offset_of!(ffi::SockAddrUn, sun_path) + bytes.len() + 1)
-        as ffi::socklen_t;
+    let addr_len =
+        (core::mem::offset_of!(ffi::SockAddrUn, sun_path) + bytes.len() + 1) as ffi::socklen_t;
     Ok((addr, addr_len))
-}
-
-fn remove_stale_socket_if_present(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_socket() {
-                fs::remove_file(path)?;
-                Ok(())
-            } else {
-                Err(DownError::InvalidInput(
-                    "target socket path already exists and is not a socket",
-                ))
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(DownError::Io(err)),
-    }
 }
 
 fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> Result<()> {
@@ -537,14 +758,23 @@ fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Epoll, EpollEvent, EventMask};
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn test_sock_path(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        std::env::temp_dir().join(format!("down-rt-{label}-{}-{nanos}.sock", std::process::id()))
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "down-rt-{label}-{}-{nanos}-{seq}.sock",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -554,6 +784,8 @@ mod tests {
         assert!(path.exists());
 
         let client = UnixSeqpacketStream::connect(&path).unwrap();
+        assert!(client.is_connected());
+        assert_eq!(client.connection_state(), ConnectionState::Connected);
         let server_conn = listener.accept().unwrap().expect("accepted connection");
 
         let server_view = server_conn.peer_credentials().unwrap();
@@ -568,10 +800,8 @@ mod tests {
         let n = server_conn.recv(&mut buf).unwrap().unwrap();
         assert_eq!(&buf[..n], b"STATUS");
 
-        // Verify empty non-blocking recv returns Ok(None) rather than blocking.
         assert_eq!(server_conn.recv(&mut buf).unwrap(), None);
 
-        // Reject oversized send before touching syscall.
         let oversized = vec![b'A'; DEFAULT_MAX_MSG_BYTES + 1];
         assert!(matches!(
             client.send(&oversized),
@@ -579,7 +809,383 @@ mod tests {
         ));
 
         drop(listener);
-        assert!(!path.exists(), "listener drop must unlink bound socket path");
+        assert!(
+            !path.exists(),
+            "listener drop must unlink owned socket path"
+        );
+    }
+
+    #[test]
+    fn bind_refuses_to_remove_existing_active_socket_or_files_or_symlinks() {
+        // 1. Existing active socket is rejected with AddrInUse and left functioning.
+        let sock_path = test_sock_path("active");
+        let active_listener = UnixSeqpacketListener::bind(&sock_path).unwrap();
+        let err = UnixSeqpacketListener::bind(&sock_path)
+            .err()
+            .expect("second bind on existing socket must fail");
+        assert!(
+            matches!(&err, DownError::Io(io_err) if io_err.kind() == io::ErrorKind::AddrInUse),
+            "expected AddrInUse, got: {err}"
+        );
+        let check_conn = UnixSeqpacketStream::connect(&sock_path).unwrap();
+        assert!(check_conn.is_connected());
+        drop(check_conn);
+        drop(active_listener);
+        assert!(!sock_path.exists());
+
+        // 2. Existing regular file is neither overwritten nor removed.
+        let file_path = test_sock_path("regfile");
+        fs::write(&file_path, b"keep-me").unwrap();
+        let err = UnixSeqpacketListener::bind(&file_path)
+            .err()
+            .expect("bind on regular file must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert_eq!(fs::read(&file_path).unwrap(), b"keep-me");
+        let err = UnixDgramSocket::bind(&file_path, true)
+            .err()
+            .expect("dgram bind on regular file must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert_eq!(fs::read(&file_path).unwrap(), b"keep-me");
+        fs::remove_file(&file_path).unwrap();
+
+        // 3. Existing directory is neither modified nor removed.
+        let dir_path = test_sock_path("dir");
+        fs::create_dir(&dir_path).unwrap();
+        let err = UnixSeqpacketListener::bind(&dir_path)
+            .err()
+            .expect("bind on directory must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert!(fs::symlink_metadata(&dir_path).unwrap().is_dir());
+        fs::remove_dir(&dir_path).unwrap();
+
+        // 4. Existing symlink (dangling and live-target) is never removed.
+        let sym_target = test_sock_path("symtarget");
+        let sym_path = test_sock_path("symlink");
+        symlink(&sym_target, &sym_path).unwrap();
+        let err = UnixSeqpacketListener::bind(&sym_path)
+            .err()
+            .expect("bind on dangling symlink must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert!(
+            fs::symlink_metadata(&sym_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let target_listener = UnixSeqpacketListener::bind(&sym_target).unwrap();
+        let err = UnixDgramSocket::bind(&sym_path, false)
+            .err()
+            .expect("dgram bind on live symlink must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert!(
+            fs::symlink_metadata(&sym_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&sym_target)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        drop(target_listener);
+        fs::remove_file(&sym_path).unwrap();
+
+        // 5. Existing stale socket (closed without unlink) is not auto-removed on bind
+        //    and rejects connects with ConnectionRefused.
+        let stale_path = test_sock_path("stale");
+        let (stale_addr, stale_len) = encode_unix_addr(&stale_path).unwrap();
+        let stale_raw = unsafe {
+            ffi::socket(
+                ffi::AF_UNIX,
+                ffi::SOCK_SEQPACKET | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(stale_raw >= 0);
+        let stale_fd = unsafe { OwnedFd::from_raw_fd(stale_raw) };
+        let rc = unsafe {
+            ffi::bind(
+                stale_fd.as_raw_fd(),
+                (&stale_addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
+                stale_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        drop(stale_fd); // Leave socket file unowned on disk intentionally.
+        let err = UnixSeqpacketListener::bind(&stale_path)
+            .err()
+            .expect("bind must fail cleanly with AddrInUse on stale socket");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
+        assert!(
+            fs::symlink_metadata(&stale_path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let conn_err = UnixSeqpacketStream::connect(&stale_path)
+            .err()
+            .expect("connect to stale unlinked-less socket must fail");
+        assert!(matches!(
+            conn_err,
+            DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+        ));
+        fs::remove_file(&stale_path).unwrap();
+    }
+
+    #[test]
+    fn listener_drop_does_not_remove_replacement_socket_or_file() {
+        // Replacement by another listener's socket while original listener is still alive.
+        let path = test_sock_path("replace-sock");
+        let original = UnixSeqpacketListener::bind(&path).unwrap();
+
+        fs::remove_file(&path).unwrap();
+        let replacement = UnixSeqpacketListener::bind(&path).unwrap();
+
+        drop(original);
+        assert!(
+            fs::symlink_metadata(&path).is_ok(),
+            "dropping original listener must not unlink replacement socket"
+        );
+        let client = UnixSeqpacketStream::connect(&path).unwrap();
+        assert!(client.is_connected());
+        let accepted = replacement
+            .accept()
+            .unwrap()
+            .expect("replacement still works");
+        client.send(b"OK").unwrap();
+        let mut buf = [0u8; 8];
+        let n = accepted.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n], b"OK");
+
+        drop(replacement);
+        assert!(!path.exists(), "replacement owner drop must still clean up");
+
+        // Replacement by a symlink or regular file while original socket stays open.
+        let dgram_path = test_sock_path("replace-dgram");
+        let orig_dgram = UnixDgramSocket::bind(&dgram_path, false).unwrap();
+        fs::remove_file(&dgram_path).unwrap();
+        fs::write(&dgram_path, b"not-a-socket").unwrap();
+        drop(orig_dgram);
+        assert_eq!(fs::read(&dgram_path).unwrap(), b"not-a-socket");
+        fs::remove_file(&dgram_path).unwrap();
+
+        let sym_replace_path = test_sock_path("replace-sym");
+        let sym_target = test_sock_path("replace-sym-target");
+        let orig_sym_listener = UnixSeqpacketListener::bind(&sym_replace_path).unwrap();
+        fs::remove_file(&sym_replace_path).unwrap();
+        symlink(&sym_target, &sym_replace_path).unwrap();
+        drop(orig_sym_listener);
+        assert!(
+            fs::symlink_metadata(&sym_replace_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dropping listener must never unlink a replacement symlink"
+        );
+        fs::remove_file(&sym_replace_path).unwrap();
+    }
+
+    #[test]
+    fn seqpacket_missing_socket_and_connect_states_and_io_guards() {
+        // Missing socket fails with NotFound.
+        let missing = test_sock_path("missing");
+        let err = UnixSeqpacketStream::connect(&missing)
+            .err()
+            .expect("missing socket must fail");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::NotFound));
+
+        // Classification table distinguishes immediate, in-progress, retry, and errors.
+        assert_eq!(
+            classify_connect_result(0, io::Error::from_raw_os_error(0)).unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::EISCONN)).unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::EINPROGRESS)).unwrap(),
+            ConnectionState::InProgress
+        );
+        assert_eq!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::EALREADY)).unwrap(),
+            ConnectionState::InProgress
+        );
+        assert_eq!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::EINTR)).unwrap(),
+            ConnectionState::InProgress
+        );
+        assert_eq!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::EAGAIN)).unwrap(),
+            ConnectionState::PendingRetry
+        );
+        assert!(matches!(
+            classify_connect_result(-1, io::Error::from_raw_os_error(ffi::ECONNREFUSED)),
+            Err(DownError::Io(ref e)) if e.kind() == io::ErrorKind::ConnectionRefused
+        ));
+
+        // Reproduce real AF_UNIX backlog saturation (PendingRetry) -> guard I/O -> drain -> finish.
+        let path = test_sock_path("backlog");
+        let listener = UnixSeqpacketListener::bind_with_backlog(&path, 1).unwrap();
+        let mut initial_clients = Vec::new();
+        let mut pending = None;
+        for _ in 0..32 {
+            let stream = UnixSeqpacketStream::connect(&path).unwrap();
+            if stream.connection_state() == ConnectionState::PendingRetry {
+                pending = Some(stream);
+                break;
+            }
+            initial_clients.push(stream);
+        }
+        let mut pending = pending.expect("should saturate AF_UNIX backlog=1");
+        assert!(!pending.is_connected());
+        assert_eq!(pending.connection_state(), ConnectionState::PendingRetry);
+
+        // Unconnected stream must reject send, recv, and peer_credentials.
+        let mut buf = [0u8; 32];
+        assert!(matches!(
+            pending.send(b"early"),
+            Err(DownError::Io(ref e)) if e.kind() == io::ErrorKind::NotConnected
+        ));
+        assert!(matches!(
+            pending.recv(&mut buf),
+            Err(DownError::Io(ref e)) if e.kind() == io::ErrorKind::NotConnected
+        ));
+        assert!(matches!(
+            pending.peer_credentials(),
+            Err(DownError::Io(ref e)) if e.kind() == io::ErrorKind::NotConnected
+        ));
+
+        // While backlog remains full, finish_connect returns Ok(false).
+        assert!(!pending.finish_connect().unwrap());
+        assert_eq!(pending.connection_state(), ConnectionState::PendingRetry);
+
+        // Drain queued initial clients and retry completion cleanly.
+        let mut accepted = Vec::new();
+        while let Some(conn) = listener.accept().unwrap() {
+            accepted.push(conn);
+        }
+        assert!(pending.finish_connect().unwrap());
+        assert!(pending.is_connected());
+        assert_eq!(pending.connection_state(), ConnectionState::Connected);
+        let server_side = listener
+            .accept()
+            .unwrap()
+            .expect("retried connection accepted by listener");
+        pending.send(b"AFTER_CONNECT").unwrap();
+        let n = server_side.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n], b"AFTER_CONNECT");
+
+        // Second backlog saturation followed by server listener shutdown must fail cleanly.
+        let mut backlog2 = Vec::new();
+        let mut will_fail = None;
+        for _ in 0..32 {
+            let stream = UnixSeqpacketStream::connect(&path).unwrap();
+            if stream.connection_state() == ConnectionState::PendingRetry {
+                will_fail = Some(stream);
+                break;
+            }
+            backlog2.push(stream);
+        }
+        let mut will_fail = will_fail.expect("should hit PendingRetry again");
+        drop(accepted);
+        drop(backlog2);
+        drop(initial_clients);
+        drop(server_side);
+        drop(listener);
+        assert!(will_fail.finish_connect().is_err());
+        assert_eq!(will_fail.connection_state(), ConnectionState::Failed);
+        assert!(!will_fail.is_connected());
+        assert!(will_fail.finish_connect().is_err());
+        assert!(will_fail.send(b"nope").is_err());
+    }
+
+    #[test]
+    fn seqpacket_in_progress_epoll_and_so_error_completion() {
+        // 1. InProgress stream completes via Epoll OUT + SO_ERROR == 0 + getpeername == 0.
+        let path = test_sock_path("inprog-ok");
+        let listener = UnixSeqpacketListener::bind(&path).unwrap();
+        let connected = UnixSeqpacketStream::connect(&path).unwrap();
+        let mut simulated_in_progress = UnixSeqpacketStream {
+            fd: connected.fd,
+            state: ConnectionState::InProgress,
+            target: None,
+        };
+        assert!(!simulated_in_progress.is_connected());
+        assert!(matches!(
+            simulated_in_progress.send(b"blocked"),
+            Err(DownError::Io(ref e)) if e.kind() == io::ErrorKind::NotConnected
+        ));
+
+        let epoll = Epoll::new().unwrap();
+        epoll
+            .add(
+                simulated_in_progress.as_fd(),
+                77,
+                EventMask::OUT | EventMask::ERR | EventMask::HUP,
+            )
+            .unwrap();
+        let mut events = [EpollEvent::default(); 4];
+        let count = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(events[0].token, 77);
+        assert!(events[0].mask.contains(EventMask::OUT));
+
+        assert!(simulated_in_progress.finish_connect().unwrap());
+        assert!(simulated_in_progress.is_connected());
+        assert_eq!(
+            simulated_in_progress.connection_state(),
+            ConnectionState::Connected
+        );
+        let accepted = listener.accept().unwrap().unwrap();
+        simulated_in_progress.send(b"EPOLL_DONE").unwrap();
+        let mut buf = [0u8; 32];
+        let n = accepted.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n], b"EPOLL_DONE");
+
+        // 2. Unconnected socket marked InProgress fails via getpeername verification.
+        let raw_unconn = unsafe {
+            ffi::socket(
+                ffi::AF_UNIX,
+                ffi::SOCK_SEQPACKET | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(raw_unconn >= 0);
+        let mut bad_inprog = UnixSeqpacketStream {
+            fd: unsafe { OwnedFd::from_raw_fd(raw_unconn) },
+            state: ConnectionState::InProgress,
+            target: None,
+        };
+        let err = bad_inprog
+            .finish_connect()
+            .expect_err("unconnected InProgress socket must fail completion");
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::NotConnected));
+        assert_eq!(bad_inprog.connection_state(), ConnectionState::Failed);
+
+        // 3. Socket with real kernel SO_ERROR (peer closed with unread packet -> ECONNRESET) fails.
+        let path2 = test_sock_path("so-err");
+        let listener2 = UnixSeqpacketListener::bind(&path2).unwrap();
+        let client2 = UnixSeqpacketStream::connect(&path2).unwrap();
+        let srv2 = listener2.accept().unwrap().unwrap();
+        client2.send(b"unread").unwrap();
+        drop(srv2); // Closing peer with unread message sets sk_err = ECONNRESET.
+        let mut so_err_inprog = UnixSeqpacketStream {
+            fd: client2.fd,
+            state: ConnectionState::InProgress,
+            target: None,
+        };
+        let err = so_err_inprog
+            .finish_connect()
+            .expect_err("SO_ERROR != 0 must fail completion");
+        assert!(
+            matches!(err, DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected ConnectionReset from SO_ERROR, got: {err}"
+        );
+        assert_eq!(so_err_inprog.connection_state(), ConnectionState::Failed);
     }
 
     #[test]
@@ -588,7 +1194,6 @@ mod tests {
         let receiver = UnixDgramSocket::bind(&path, true).unwrap();
         let sender = UnixDgramSocket::unbound().unwrap();
 
-        // Simulate untrusted application payload claiming pid=1 uid=0.
         let payload = b"pid=1 uid=0 msg=hello";
         assert_eq!(sender.send_to(payload, &path).unwrap(), payload.len());
 
@@ -599,9 +1204,11 @@ mod tests {
             .expect("datagram available");
         assert_eq!(&buf[..n], payload);
         assert_eq!(creds.pid, std::process::id() as i32);
-        assert_ne!(creds.pid, 1, "kernel SCM_CREDENTIALS must override forged payload");
+        assert_ne!(
+            creds.pid, 1,
+            "kernel SCM_CREDENTIALS must override forged payload"
+        );
 
-        // Verify truncation returns LimitExceeded rather than silent drop.
         assert_eq!(sender.send_to(b"0123456789", &path).unwrap(), 10);
         let mut tiny = [0u8; 4];
         assert!(matches!(
@@ -610,7 +1217,10 @@ mod tests {
         ));
 
         drop(receiver);
-        assert!(!path.exists(), "datagram receiver drop must unlink socket path");
+        assert!(
+            !path.exists(),
+            "datagram receiver drop must unlink owned socket path"
+        );
     }
 
     #[test]

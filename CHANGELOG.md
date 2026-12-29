@@ -2,6 +2,22 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.1A Corrections] - 2026-12-29
+
+### Fixed
+- **Unix socket lifecycle & ownership safety (`system/down-runtime/src/ipc.rs`)**:
+  - Removed pre-bind `remove_stale_socket_if_present()` auto-unlinking from `UnixSeqpacketListener::bind` / `bind_with_backlog` and `UnixDgramSocket::bind`; existing sockets (active or stale), regular files, directories, and symlinks now fail `bind(2)` with `ErrorKind::AddrInUse` without modification.
+  - Added `(dev, ino)` ownership tracking (`OwnedSocketPath`, dropped before `OwnedFd` while the kernel still pins the filesystem inode) so `Drop` only unlinks paths still matching the original bound socket inode and never removes replacement sockets, regular files, or symlinks.
+- **Nonblocking `SOCK_SEQPACKET` connection lifecycle (`system/down-runtime/src/ipc.rs`, `src/ffi.rs`)**:
+  - Added explicit `ConnectionState` (`Connected`, `InProgress`, `PendingRetry`, `Failed`), `connection_state()`, `is_connected()`, and `finish_connect(&mut self) -> Result<bool>`.
+  - Handled `EINPROGRESS`, `EALREADY`, `EINTR`, `EAGAIN`, and `EISCONN` explicitly on `connect(2)`, verified async completion via nonblocking `poll()`, `getsockopt(SOL_SOCKET, SO_ERROR)`, `POLLERR`, and `getpeername(2)`, and gated `send()`, `send_bounded()`, `recv()`, and `peer_credentials()` on `ConnectionState::Connected` (`ErrorKind::NotConnected` otherwise).
+  - Updated `src/ffi.rs` with `SOL_SOCKET`/`SO_ERROR`, `POLLOUT`/`POLLERR`/`POLLHUP`, `EISCONN`/`ENOTCONN`/`EALREADY`/`EINPROGRESS`, `PollFd` (compile-time asserted on both `x86_64` and `aarch64`), `poll()`, and `getpeername()`.
+
+### Documentation & Testing
+- Updated [`system/down-runtime/README.md`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md), [`docs/architecture/service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), [`docs/architecture/core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`docs/architecture/resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md), [`README.md`](file:///D:/DOWN/PROJECT/README.md), [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md), and [`down-system/README.md`](file:///D:/DOWN/PROJECT/down-system/README.md).
+- Added unit tests for active/stale socket `AddrInUse` non-removal, regular file/directory/symlink protection, replacement socket/file/symlink `Drop` ownership checks, missing/`ECONNREFUSED` sockets, saturated-backlog `PendingRetry` + recovery + listener-close failure, `NotConnected` I/O guards, `InProgress` `Epoll` + `SO_ERROR` + `getpeername` completion, and real kernel `SO_ERROR != 0` failure (`ECONNRESET`).
+- Verified `cargo fmt --all -- --check`, `26/26` host tests (`24` `down-runtime` + `2` `down-info`), ARM64 release cross-build (`libdown_runtime.rlib` `539,762` B; `down-info` `320,136` B), `build-down.sh`, `5/5` `tests/verify-milestone-3.2.sh` checks, `24/24` ARM64 `down-runtime` tests in QEMU (`0.11s`), and live QEMU `down-info` execution. (`down-logd` remains unimplemented pending engineering review.)
+
 ## [Milestone 3.3.1A] - 2026-12-29
 
 ### Added

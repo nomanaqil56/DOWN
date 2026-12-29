@@ -22,9 +22,14 @@ pub const SOCK_NONBLOCK: c_int = 2048;
 pub const SOCK_CLOEXEC: c_int = 524_288;
 
 pub const SOL_SOCKET: c_int = 1;
+pub const SO_ERROR: c_int = 4;
 pub const SO_PASSCRED: c_int = 16;
 pub const SO_PEERCRED: c_int = 17;
 pub const SCM_CREDENTIALS: c_int = 2;
+
+pub const POLLOUT: i16 = 0x004;
+pub const POLLERR: i16 = 0x008;
+pub const POLLHUP: i16 = 0x010;
 
 pub const MSG_CTRUNC: c_int = 8;
 pub const MSG_TRUNC: c_int = 32;
@@ -59,6 +64,14 @@ pub const O_NONBLOCK: c_int = 2048;
 
 pub const EAGAIN: i32 = 11;
 pub const EINTR: i32 = 4;
+pub const EISCONN: i32 = 106;
+pub const ENOTCONN: i32 = 107;
+pub const EALREADY: i32 = 114;
+pub const EINPROGRESS: i32 = 115;
+#[cfg(test)]
+pub const ECONNREFUSED: i32 = 111;
+
+pub type nfds_t = usize;
 
 pub const SIGINT: c_int = 2;
 pub const SIGTERM: c_int = 15;
@@ -133,6 +146,14 @@ pub struct SignalfdSiginfo {
     pub ssi_call_addr: u64,
     pub ssi_arch: u32,
     pub _pad: [u8; 28],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollFd {
+    pub fd: RawFd,
+    pub events: i16,
+    pub revents: i16,
 }
 
 #[repr(C)]
@@ -224,6 +245,11 @@ const _: () = {
     assert!(size_of::<SockAddrUn>() == 110);
     assert!(offset_of!(SockAddrUn, sun_family) == 0);
     assert!(offset_of!(SockAddrUn, sun_path) == 2);
+    assert!(size_of::<PollFd>() == 8);
+    assert!(align_of::<PollFd>() == 4);
+    assert!(offset_of!(PollFd, fd) == 0);
+    assert!(offset_of!(PollFd, events) == 4);
+    assert!(offset_of!(PollFd, revents) == 6);
     assert!(size_of::<UCred>() == 12);
     assert!(size_of::<Iovec>() == 16);
     assert!(size_of::<MsgHdr>() == 56);
@@ -243,6 +269,7 @@ const _: () = {
 unsafe extern "C" {
     pub fn read(fd: RawFd, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn fcntl(fd: RawFd, cmd: c_int, ...) -> c_int;
+    pub fn poll(fds: *mut PollFd, nfds: nfds_t, timeout: c_int) -> c_int;
 
     pub fn epoll_create1(flags: c_int) -> RawFd;
     pub fn epoll_ctl(epfd: RawFd, op: c_int, fd: RawFd, event: *mut EpollEvent) -> c_int;
@@ -278,6 +305,7 @@ unsafe extern "C" {
         flags: c_int,
     ) -> RawFd;
     pub fn connect(sockfd: RawFd, addr: *const c_void, addrlen: socklen_t) -> c_int;
+    pub fn getpeername(sockfd: RawFd, addr: *mut c_void, addrlen: *mut socklen_t) -> c_int;
     pub fn send(sockfd: RawFd, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t;
     pub fn sendto(
         sockfd: RawFd,

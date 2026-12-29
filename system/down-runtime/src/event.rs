@@ -107,7 +107,9 @@ impl Epoll {
 
     pub fn wait(&self, out: &mut [EpollEvent], timeout_ms: i32) -> Result<usize> {
         if out.is_empty() {
-            return Err(DownError::InvalidInput("epoll event buffer cannot be empty"));
+            return Err(DownError::InvalidInput(
+                "epoll event buffer cannot be empty",
+            ));
         }
 
         // Stack scratch buffer for up to 64 events avoids heap allocation on every wait call.
@@ -146,7 +148,13 @@ impl Epoll {
         self.fd.as_fd()
     }
 
-    fn ctl(&self, op: ffi::c_int, target_fd: RawFd, token: u64, interests: EventMask) -> Result<()> {
+    fn ctl(
+        &self,
+        op: ffi::c_int,
+        target_fd: RawFd,
+        token: u64,
+        interests: EventMask,
+    ) -> Result<()> {
         let mut ev = ffi::EpollEvent {
             events: interests.bits(),
             data: token,
@@ -229,9 +237,8 @@ impl TimerFd {
             it_interval: duration_to_timespec(interval)?,
             it_value: duration_to_timespec(initial)?,
         };
-        let rc = unsafe {
-            ffi::timerfd_settime(self.fd.as_raw_fd(), 0, &spec, core::ptr::null_mut())
-        };
+        let rc =
+            unsafe { ffi::timerfd_settime(self.fd.as_raw_fd(), 0, &spec, core::ptr::null_mut()) };
         if rc < 0 {
             return Err(DownError::last_os_error());
         }
@@ -288,7 +295,8 @@ pub struct SignalMaskGuard {
 
 impl Drop for SignalMaskGuard {
     fn drop(&mut self) {
-        let _ = unsafe { ffi::pthread_sigmask(ffi::SIG_SETMASK, &self.prev, core::ptr::null_mut()) };
+        let _ =
+            unsafe { ffi::pthread_sigmask(ffi::SIG_SETMASK, &self.prev, core::ptr::null_mut()) };
     }
 }
 
@@ -305,9 +313,7 @@ pub struct SignalFd {
 
 impl SignalFd {
     pub fn new(mask: &SignalSet) -> Result<Self> {
-        let raw = unsafe {
-            ffi::signalfd(-1, &mask.raw, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC)
-        };
+        let raw = unsafe { ffi::signalfd(-1, &mask.raw, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC) };
         if raw < 0 {
             return Err(DownError::last_os_error());
         }
@@ -384,7 +390,11 @@ mod tests {
         let n = epoll.wait(&mut events, 1000).unwrap();
         assert_eq!(n, 1);
         assert_eq!(events[0].token, TOKEN + 1);
-        assert!(events[0].mask.intersects(EventMask::IN | EventMask::HUP | EventMask::RDHUP));
+        assert!(
+            events[0]
+                .mask
+                .intersects(EventMask::IN | EventMask::HUP | EventMask::RDHUP)
+        );
 
         epoll.delete(reader.as_fd()).expect("epoll delete");
     }
@@ -395,7 +405,9 @@ mod tests {
         let timer = TimerFd::new().unwrap();
         const TIMER_TOKEN: u64 = 42;
 
-        epoll.add(timer.as_fd(), TIMER_TOKEN, EventMask::IN).unwrap();
+        epoll
+            .add(timer.as_fd(), TIMER_TOKEN, EventMask::IN)
+            .unwrap();
         timer.arm_one_shot(Duration::from_millis(15)).unwrap();
 
         let mut events = [EpollEvent::default(); 4];
@@ -413,7 +425,9 @@ mod tests {
             Err(DownError::InvalidInput(_))
         ));
 
-        timer.arm_periodic(Duration::from_millis(10), Duration::from_millis(10)).unwrap();
+        timer
+            .arm_periodic(Duration::from_millis(10), Duration::from_millis(10))
+            .unwrap();
         let n = epoll.wait(&mut events, 1000).unwrap();
         assert_eq!(n, 1);
         assert!(timer.read_expirations().unwrap() >= 1);

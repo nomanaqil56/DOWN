@@ -86,7 +86,10 @@ impl NotifyReceiver {
         })
     }
 
-    pub fn recv(&self, buf: &mut [u8]) -> Result<Option<(Option<NotifyState>, Vec<u8>, PeerCredentials)>> {
+    pub fn recv(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<Option<(Option<NotifyState>, Vec<u8>, PeerCredentials)>> {
         let Some((n, creds)) = self.socket.recv_authenticated(buf)? else {
             return Ok(None);
         };
@@ -121,7 +124,11 @@ mod tests {
         let path = test_notify_path("ok");
         let receiver = NotifyReceiver::bind(&path).unwrap();
 
-        for expected in [NotifyState::Ready, NotifyState::Watchdog, NotifyState::Stopping] {
+        for expected in [
+            NotifyState::Ready,
+            NotifyState::Watchdog,
+            NotifyState::Stopping,
+        ] {
             assert!(send_notify(Some(&path), expected).unwrap());
             let mut buf = [0u8; 128];
             let (parsed, raw, creds) = receiver
