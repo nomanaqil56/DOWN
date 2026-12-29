@@ -37,7 +37,7 @@ DOWN OS is an independent, lightweight, Linux-based operating system designed pr
 - **OS Release Identity**: `buildroot/down-external/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release` replaces Buildroot's default `/usr/lib/os-release` while keeping `/etc/os-release -> ../usr/lib/os-release`. `board/qemu-aarch64/post-build.sh` normalizes `0644` permissions on `os-release` and `0755` permissions on `/usr/bin/down-info` and `/usr/bin/down-logd` (for WSL DrvFs compatibility).
 - **Dynamic Linking & Measured Sizes**:
   - `/usr/bin/down-info`: `320,136` bytes stripped ARM64 PIE ELF (`text=305265, data=10328, bss=200`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
-  - `/usr/bin/down-logd`: `299,656` bytes stripped ARM64 PIE ELF (`text=283885, data=9896, bss=232`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
+  - `/usr/bin/down-logd`: `299,656` bytes stripped ARM64 PIE ELF (`text=284077, data=9896, bss=232`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
   - Workspace `libdown_runtime.rlib`: `528,524` bytes (`0` external crates in `cargo tree --workspace --offline`).
 
 ## Build Instructions
@@ -84,10 +84,10 @@ make -C /home/down/DOWN-BUILDS/qemu-aarch64-clean -j6 BR2_JLEVEL=6
 
 ### Automated & Workspace Verification (Milestone 3.3.1B)
 
-- **Formatting & Workspace Unit/Integration Tests (Host)**: `cargo fmt --all -- --check` passed; `35/35` tests passed (`24` in `down-runtime`, `7` unit + `2` integration tests in `down-logd`, `2` in `down-info`), with `RUSTFLAGS="-D warnings"`.
+- **Formatting & Workspace Unit/Integration Tests (Host)**: `cargo fmt --all -- --check` passed; `38/38` tests passed (`24` in `down-runtime`, `7` lib + `1` bin + `4` subprocess/daemon integration tests in `down-logd`, `2` in `down-info`), with `RUSTFLAGS="-D warnings"`.
 - **QEMU ARM64 Runtime Verification (`Linux 6.18.7`, glibc `2.44`)**:
   - Booted rebuilt rootfs (`start-qemu.sh -- -snapshot`), logged in as `root`, verified `down-info`, ran `/usr/bin/down-logd` (`Threads: 1`, `Pss: 588 KiB`, `VmRSS: 1,604 KiB`, `Private_Dirty: 104 KiB`), verified `/run/down/log.sock` (`srwxr-xr-x`) and `/var/log/down.log` (`0640`), verified clean `SIGTERM` exit (`0`), socket preservation across exit, and `AddrInUse` refusal on duplicate launch.
-  - Executed cross-compiled ARM64 test binaries inside QEMU (`--test-threads=1`): `24/24` `down-runtime` (`0.11s`), `7/7` `down-logd` lib (`0.03s`), and `2/2` `logd_integration` (`0.03s`) passed.
+  - Executed cross-compiled ARM64 test binaries inside QEMU (`--test-threads=1`): `38/38` passed (`24` `down-runtime` in `0.11s`, `2` `down-info` in `0.01s`, `7` `down-logd` lib in `0.03s`, `1` `down-logd` bin in `0.01s`, and `4` `logd_integration` exercising `/usr/bin/down-logd` in `0.12s`).
 - **Buildroot & RootFS Verification ([`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh))**: All `5/5` non-interactive checks pass alongside `build-down.sh` rootfs verification for both `/usr/bin/down-info` (`320,136` B, `0755`) and `/usr/bin/down-logd` (`299,656` B, `0755`).
 
 ## Known Limitations

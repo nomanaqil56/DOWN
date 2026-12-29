@@ -31,7 +31,7 @@
 ### Milestone 3.3.1B: Centralized Logging Daemon (`down-logd`) (Completed 2026-12-29)
 - Implemented zero-dependency centralized logging daemon [`system/down-logd/`](file:///D:/DOWN/PROJECT/system/down-logd/README.md) on `down-runtime` (`epoll` + `signalfd` + `AF_UNIX` `SOCK_DGRAM` `SO_PASSCRED`/`SCM_CREDENTIALS`), configurable via bounded `KEY=VALUE` `/etc/down/logd.conf` (`--config`), writing append-only `O_NOFOLLOW` logs to `/var/log/down.log` (`0640`, `512 KiB` default cap), and emitting `READY=1`/`STOPPING=1` lifecycle notifications.
 - Packaged `down-logd` in Buildroot `BR2_EXTERNAL` (`package/down-logd/`, `BR2_PACKAGE_DOWN_LOGD=y` in `down_qemu_aarch64_defconfig`, installed to `/usr/bin/down-logd`), sharing `DOWN_BUILD_RUST_PACKAGE` in `external.mk` and `build-down.sh` rootfs verification.
-- Verified `35/35` host tests, Buildroot stripped ARM64 binary (`299,656` bytes), `33/33` ARM64 tests inside QEMU Linux `6.18.7` (`24` `down-runtime` + `7` `down-logd` lib + `2` `logd_integration`), and live `/usr/bin/down-logd` execution (`Threads: 1`, `Pss: 588 KiB`, `VmRSS: 1,604 KiB`, clean `SIGTERM` exit, and non-destructive `/run/down/log.sock` preservation).
+- Verified `38/38` host tests, Buildroot stripped ARM64 binary (`299,656` bytes), `38/38` ARM64 tests inside QEMU Linux `6.18.7` (`24` `down-runtime` + `2` `down-info` + `7` `down-logd` lib + `1` `down-logd` bin + `4` `logd_integration`), and live `/usr/bin/down-logd` execution (`Threads: 1`, `Pss: 588 KiB`, `VmRSS: 1,604 KiB`, clean `SIGTERM` exit, and non-destructive `/run/down/log.sock` preservation).
 
 ---
 

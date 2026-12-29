@@ -2,6 +2,19 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.1B Correction] - 2026-12-29
+
+### Fixed
+- **Wired `NOTIFY_SOCKET` in `down-logd` production startup ([`system/down-logd/src/main.rs`](file:///D:/DOWN/PROJECT/system/down-logd/src/main.rs))**:
+  - Added `resolve_notify_socket()` reading `down_runtime::notify::NOTIFY_ENV_VAR` at executable startup and passing the resolved `Option<&Path>` explicitly into `DownLogd::bind(&config, notify_socket.as_deref())`, keeping behavior safe when `NOTIFY_SOCKET` is unset, empty, or unreachable while reusing `down_runtime::notify`.
+  - Added isolated production-executable subprocess tests in [`system/down-logd/tests/logd_integration.rs`](file:///D:/DOWN/PROJECT/system/down-logd/tests/logd_integration.rs) verifying `READY=1` after socket/log initialization and `STOPPING=1` on both `SIGTERM` and `SIGINT`, unset `NOTIFY_SOCKET`, and unavailable notification socket paths without mutating parent environment variables.
+  - Added unit test `tests::resolves_notify_socket_from_env_safely` in `main.rs`.
+
+### Verified
+- `cargo fmt --all -- --check`: passed; `RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked`: `38/38` host tests passed (`24` `down-runtime`, `7` `down-logd` lib, `1` `down-logd` bin, `4` `logd_integration` including subprocess tests, `2` `down-info`).
+- Buildroot ARM64 stripped `/usr/bin/down-logd`: `299,656` bytes (`text=284077, data=9896, bss=232`); `build-down.sh` & `tests/verify-milestone-3.2.sh` (`5/5`) passed.
+- QEMU ARM64 (`Linux 6.18.7`, glibc `2.44`): all `38/38` cross-compiled ARM64 tests passed natively inside QEMU (`24` `down-runtime`, `2` `down-info`, `7` `down-logd` lib, `1` `down-logd` bin, `4` `logd_integration` executing `/usr/bin/down-logd`).
+
 ## [Milestone 3.3.1B] - 2026-12-29
 
 ### Added

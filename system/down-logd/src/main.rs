@@ -1,10 +1,16 @@
 //! Binary entry point for `down-logd`.
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use down_logd::{DownLogd, LogdConfig};
+use down_runtime::notify::NOTIFY_ENV_VAR;
+
+fn resolve_notify_socket(raw: Option<&OsStr>) -> Option<PathBuf> {
+    raw.filter(|val| !val.is_empty()).map(PathBuf::from)
+}
 
 fn print_usage() {
     println!(
@@ -65,7 +71,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let daemon = match DownLogd::bind(&config, None) {
+    let notify_env = env::var_os(NOTIFY_ENV_VAR);
+    let notify_socket = resolve_notify_socket(notify_env.as_deref());
+
+    let daemon = match DownLogd::bind(&config, notify_socket.as_deref()) {
         Ok(d) => d,
         Err(err) => {
             eprintln!(
@@ -83,5 +92,21 @@ fn main() -> ExitCode {
             eprintln!("down-logd: runtime error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_notify_socket_from_env_safely() {
+        assert_eq!(resolve_notify_socket(None), None);
+        assert_eq!(resolve_notify_socket(Some(OsStr::new(""))), None);
+        assert_eq!(
+            resolve_notify_socket(Some(OsStr::new("/run/down/notify.sock"))).as_deref(),
+            Some(Path::new("/run/down/notify.sock"))
+        );
     }
 }

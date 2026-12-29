@@ -14,7 +14,7 @@
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
 | **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A/B) |
 | **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `528,524` bytes (`516 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
-| **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=283885, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
+| **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=284077, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
 | **`down-logd` Idle QEMU Memory (`smaps_rollup` / `status`)** | `588 KiB` `Pss` (`1,604 KiB` `VmRSS`, `104 KiB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 4,056 kB`, `VmStk: 132 kB`); note `down-logd` CPU usage and ring/rotation footprint are not measured yet |
 
 ## 2. Proposed Resource Budgets (Not Measured)

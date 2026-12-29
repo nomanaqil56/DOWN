@@ -71,7 +71,7 @@ Unknown configuration keys and insecure permissions (such as `0644` or `0755`) a
 ## Measured Artifacts & Resource Limits (Milestone 3.3.1B)
 
 - **Workspace dependency graph (`cargo tree --workspace --offline`)**: `down-logd v0.1.0 -> down-runtime v0.1.0` (`0` external dependencies, `0` worker threads).
-- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `299,656` bytes (`text=283885, data=9896, bss=232`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
+- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `299,656` bytes (`text=284077, data=9896, bss=232`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
 - **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup`)**:
   - `Threads`: `1`
   - `VmSize`: `4,056 kB` (`VmStk`: `132 kB`)

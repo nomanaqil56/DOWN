@@ -1,20 +1,23 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use down_logd::protocol::MAX_DATAGRAM_BYTES;
 use down_logd::storage::file_mode_bits;
 use down_logd::{DownLogd, LogdConfig, Severity};
 use down_runtime::error::DownError;
-use down_runtime::event::signals;
-use down_runtime::ipc::{UnixDgramSocket, UnixSeqpacketListener};
-use down_runtime::notify::{NotifyReceiver, NotifyState};
+use down_runtime::event::{Epoll, EpollEvent, EventMask, signals};
+use down_runtime::ipc::{PeerCredentials, UnixDgramSocket, UnixSeqpacketListener};
+use down_runtime::notify::{NOTIFY_ENV_VAR, NotifyReceiver, NotifyState};
 
 unsafe extern "C" {
     fn raise(sig: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn getuid() -> u32;
 }
 
@@ -244,4 +247,225 @@ fn handles_sigint_write_bounds_and_bind_conflict_safely() {
     fs::remove_file(&sock_path).unwrap();
     fs::remove_file(&log_path).unwrap();
     fs::remove_dir_all(&dir).unwrap();
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn down_logd_bin() -> PathBuf {
+    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_down-logd"));
+    if compiled.exists() {
+        return compiled;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("down-logd");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/down-logd")
+}
+
+fn write_test_conf(dir: &Path, sock_path: &Path, log_path: &Path) -> PathBuf {
+    let conf_path = dir.join("logd.conf");
+    let body = format!(
+        "socket_path={}\nlog_file={}\nlog_file_mode=0640\nmax_file_bytes=65536\n",
+        sock_path.display(),
+        log_path.display()
+    );
+    fs::write(&conf_path, body).unwrap();
+    conf_path
+}
+
+fn wait_for_notify(rx: &NotifyReceiver, timeout_ms: i32) -> (Option<NotifyState>, PeerCredentials) {
+    let epoll = Epoll::new().unwrap();
+    epoll.add(rx.as_fd(), 1, EventMask::IN).unwrap();
+    let mut events = [EpollEvent::default(); 2];
+    let n = epoll.wait(&mut events, timeout_ms).unwrap();
+    assert_eq!(n, 1, "timed out waiting for NOTIFY_SOCKET datagram");
+
+    let mut buf = [0u8; 64];
+    let (state, _, creds) = rx
+        .recv(&mut buf)
+        .unwrap()
+        .expect("epoll readable notify socket must contain datagram");
+    (state, creds)
+}
+
+fn wait_for_sock_and_log(child: &mut Child, sock_path: &Path, log_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("down-logd exited unexpectedly before readiness: {status}");
+        }
+        if fs::symlink_metadata(sock_path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+            && fs::symlink_metadata(log_path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for down-logd socket and log file creation");
+}
+
+fn send_log_and_wait_persisted(sock_path: &Path, log_path: &Path, wire: &[u8], marker: &str) {
+    let sender = UnixDgramSocket::unbound().unwrap();
+    sender.send_to(wire, sock_path).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(log_path) {
+            if content.contains(marker) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for '{marker}' in {}", log_path.display());
+}
+
+fn signal_and_wait(mut guard: ChildGuard, signo: i32) -> ExitStatus {
+    let mut child = guard.0.take().expect("child still active");
+    let rc = unsafe { kill(child.id() as i32, signo) };
+    assert_eq!(rc, 0, "failed sending signal {signo} to down-logd");
+    child.wait().unwrap()
+}
+
+fn verify_executable_with_signal(label: &str, signo: i32) {
+    let dir = test_workspace(label);
+    let sock_path = dir.join("log.sock");
+    let notify_path = dir.join("notify.sock");
+    let log_path = dir.join("down.log");
+    let conf_path = write_test_conf(&dir, &sock_path, &log_path);
+
+    let notify_rx = NotifyReceiver::bind(&notify_path).unwrap();
+    let child = Command::new(down_logd_bin())
+        .arg("--config")
+        .arg(&conf_path)
+        .env(NOTIFY_ENV_VAR, &notify_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id() as i32;
+    let guard = ChildGuard(Some(child));
+
+    let (ready_state, ready_creds) = wait_for_notify(&notify_rx, 3000);
+    assert_eq!(ready_state, Some(NotifyState::Ready));
+    assert_eq!(ready_creds.pid, child_pid);
+
+    // READY=1 must only arrive after both log socket and log output file exist and operate.
+    assert!(
+        fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    assert!(
+        fs::symlink_metadata(&log_path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+
+    send_log_and_wait_persisted(
+        &sock_path,
+        &log_path,
+        b"INFO\0bin-e2e\0live-executable-ok",
+        "live-executable-ok",
+    );
+
+    let status = signal_and_wait(guard, signo);
+    assert!(status.success(), "expected clean exit, got {status}");
+
+    let (stop_state, stop_creds) = wait_for_notify(&notify_rx, 3000);
+    assert_eq!(stop_state, Some(NotifyState::Stopping));
+    assert_eq!(stop_creds.pid, child_pid);
+
+    let content = fs::read_to_string(&log_path).unwrap();
+    assert!(content.contains(&format!("INFO [bin-e2e pid={}", std::process::id())));
+    assert!(
+        fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+
+    drop(notify_rx);
+    fs::remove_file(&notify_path).unwrap();
+    fs::remove_file(&sock_path).unwrap();
+    fs::remove_file(&log_path).unwrap();
+    fs::remove_file(&conf_path).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn executable_notifies_ready_and_stopping_for_sigterm_and_sigint() {
+    verify_executable_with_signal("bin-sigterm", signals::SIGTERM);
+    verify_executable_with_signal("bin-sigint", signals::SIGINT);
+}
+
+#[test]
+fn executable_handles_unset_and_unavailable_notify_socket_safely() {
+    for (label, use_absent_path) in [("bin-no-notify", false), ("bin-bad-notify", true)] {
+        let dir = test_workspace(label);
+        let sock_path = dir.join("log.sock");
+        let log_path = dir.join("down.log");
+        let conf_path = write_test_conf(&dir, &sock_path, &log_path);
+
+        let mut cmd = Command::new(down_logd_bin());
+        cmd.arg("--config")
+            .arg(&conf_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if use_absent_path {
+            cmd.env(NOTIFY_ENV_VAR, dir.join("missing-notify.sock"));
+        } else {
+            cmd.env_remove(NOTIFY_ENV_VAR);
+        }
+
+        let child = cmd.spawn().unwrap();
+        let mut guard = ChildGuard(Some(child));
+        let child_ref = guard.0.as_mut().unwrap();
+        wait_for_sock_and_log(child_ref, &sock_path, &log_path);
+
+        send_log_and_wait_persisted(
+            &sock_path,
+            &log_path,
+            b"NOTICE\0no-notify\0still-operational",
+            "still-operational",
+        );
+
+        let status = signal_and_wait(guard, signals::SIGTERM);
+        assert!(
+            status.success(),
+            "{label}: expected clean exit, got {status}"
+        );
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("NOTICE [no-notify pid="));
+        assert!(content.contains("still-operational"));
+
+        fs::remove_file(&sock_path).unwrap();
+        fs::remove_file(&log_path).unwrap();
+        fs::remove_file(&conf_path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
