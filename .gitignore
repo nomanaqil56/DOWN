@@ -1,6 +1,9 @@
 # Upstream Buildroot checkout (managed separately in buildroot/source)
 buildroot/source/
 
+# Local Buildroot build artifacts
+artifacts/buildroot-qemu-aarch64/
+
 # Rust / Cargo build outputs
 **/target/
 **/*.rs.bk

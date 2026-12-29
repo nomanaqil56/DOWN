@@ -16,6 +16,9 @@ try {
     if ($payload.terminationReason -ne 'NO_TOOL_CALL') {
         Write-AllowAndExit
     }
+    if ($payload.PSObject.Properties['fullyIdle'] -and $payload.fullyIdle -eq $false) {
+        Write-AllowAndExit
+    }
     if ($payload.continuationActive -eq $true) {
         Write-AllowAndExit
     }
