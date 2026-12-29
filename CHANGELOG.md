@@ -2,6 +2,19 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.1A — Socket Cleanup Hardening] - 2026-12-29
+
+### Fixed
+- **Removed racy destructor path unlinking (`system/down-runtime/src/ipc.rs`)**:
+  - Removed `OwnedSocketPath` and automatic filesystem `remove_file()` from `Drop` on `UnixSeqpacketListener` and `UnixDgramSocket` (eliminating the non-atomic `symlink_metadata()`-then-`remove_file()` TOCTOU window).
+  - Dropping or closing a bound socket now closes only its kernel `OwnedFd` while leaving its filesystem path untouched; `/run/down` socket path creation/cleanup is explicitly assigned to `down-svcmgr` lifecycle control under dedicated directory permissions.
+  - Preserved non-unlinking `bind()` safety (`AddrInUse` / `EADDRINUSE` on any existing active socket, stale socket, regular file, directory, or symlink).
+
+### Documentation & Verification
+- Updated `ipc.rs` docstrings, [`system/down-runtime/README.md`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md), [`service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md), [`README.md`](file:///D:/DOWN/PROJECT/README.md), [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md), and `CHANGELOG.md`.
+- Updated `ipc.rs` and `notify.rs` tests to assert socket paths remain on disk after `Drop` (and reject subsequent `connect`/`send_to` with `ConnectionRefused`), replacement paths stay untouched, and active `UnixSeqpacketListener`/`UnixDgramSocket` binds never remove existing entries.
+- Verified `cargo fmt --all -- --check`, `26/26` host tests (`24` `down-runtime` + `2` `down-info`), ARM64 release cross-build (`libdown_runtime.rlib` `528,524` B; `down-info` `320,136` B), `build-down.sh`, `5/5` `tests/verify-milestone-3.2.sh` checks, `24/24` ARM64 QEMU `down-runtime` tests (`0.11s`), and live QEMU `down-info` execution. (`down-logd` remains unimplemented.)
+
 ## [Milestone 3.3.1A Corrections] - 2026-12-29
 
 ### Fixed

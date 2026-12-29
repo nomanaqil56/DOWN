@@ -105,6 +105,7 @@ impl NotifyReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -139,6 +140,9 @@ mod tests {
             assert_eq!(raw, expected.as_str().as_bytes());
             assert_eq!(creds.pid, std::process::id() as i32);
         }
+        drop(receiver);
+        assert!(fs::symlink_metadata(&path).is_ok());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

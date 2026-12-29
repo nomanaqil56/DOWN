@@ -1,13 +1,10 @@
 //! Unix domain socket (`AF_UNIX`) IPC primitives with kernel peer authentication.
 
-use std::env;
-use std::fs;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{DownError, Result};
 use crate::ffi;
@@ -40,51 +37,13 @@ pub enum ConnectionState {
     Failed,
 }
 
-/// Tracks ownership of a filesystem socket path bound by this process.
+/// Bound `AF_UNIX` `SOCK_SEQPACKET` listener.
 ///
-/// Declared before `fd` in socket structs so `Drop` runs while `fd` is still open. While the
-/// kernel holds `fd` open on the bound `AF_UNIX` socket, that directory entry's inode cannot be
-/// freed/reused for a newly created socket, ensuring `(dev, ino)` uniquely verifies ownership.
-struct OwnedSocketPath {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-}
-
-impl OwnedSocketPath {
-    fn capture(path: &Path) -> Result<Self> {
-        let cleanup_path = if path.is_relative() {
-            env::current_dir()?.join(path)
-        } else {
-            path.to_path_buf()
-        };
-        let meta = fs::symlink_metadata(&cleanup_path)?;
-        if !meta.file_type().is_socket() {
-            return Err(DownError::InvalidInput(
-                "bound path metadata does not identify a Unix domain socket",
-            ));
-        }
-        Ok(Self {
-            path: cleanup_path,
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-}
-
-impl Drop for OwnedSocketPath {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
+/// Binding fails atomically with `AddrInUse` (`EADDRINUSE`) if `path` already exists.
+/// Dropping or closing the listener closes its kernel file descriptor without deleting
+/// `path` from the filesystem; socket path lifecycle/cleanup belongs explicitly to the
+/// controlling service manager (`down-svcmgr` under `/run/down`).
 pub struct UnixSeqpacketListener {
-    // Field order matters: unlink owned path before closing `fd` so kernel keeps inode pinned.
-    _bound_path: Option<OwnedSocketPath>,
     fd: OwnedFd,
 }
 
@@ -107,19 +66,14 @@ impl UnixSeqpacketListener {
             return Err(DownError::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let owner = bind_unix_socket(&fd, path, &addr, addr_len)?;
+        bind_unix_socket(&fd, &addr, addr_len)?;
 
-        let listener = Self {
-            _bound_path: Some(owner),
-            fd,
-        };
-
-        let rc = unsafe { ffi::listen(listener.fd.as_raw_fd(), backlog) };
+        let rc = unsafe { ffi::listen(fd.as_raw_fd(), backlog) };
         if rc < 0 {
             return Err(DownError::last_os_error());
         }
 
-        Ok(listener)
+        Ok(Self { fd })
     }
 
     pub fn accept(&self) -> Result<Option<UnixSeqpacketStream>> {
@@ -407,16 +361,17 @@ impl UnixSeqpacketStream {
     }
 }
 
+/// `AF_UNIX` `SOCK_DGRAM` socket supporting kernel `SO_PASSCRED` / `SCM_CREDENTIALS`.
+///
+/// Bound instances fail atomically with `AddrInUse` (`EADDRINUSE`) if `path` already exists.
+/// Dropping closes only the kernel file descriptor without deleting filesystem paths.
 pub struct UnixDgramSocket {
-    // Field order matters: unlink owned path before closing `fd` so kernel keeps inode pinned.
-    _bound_path: Option<OwnedSocketPath>,
     fd: OwnedFd,
 }
 
 impl UnixDgramSocket {
     pub fn unbound() -> Result<Self> {
         Ok(Self {
-            _bound_path: None,
             fd: create_dgram_fd()?,
         })
     }
@@ -424,12 +379,9 @@ impl UnixDgramSocket {
     pub fn bind(path: &Path, enable_passcred: bool) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
         let fd = create_dgram_fd()?;
-        let owner = bind_unix_socket(&fd, path, &addr, addr_len)?;
+        bind_unix_socket(&fd, &addr, addr_len)?;
 
-        let bound = Self {
-            _bound_path: Some(owner),
-            fd,
-        };
+        let bound = Self { fd };
 
         if enable_passcred {
             bound.enable_passcred()?;
@@ -581,12 +533,7 @@ fn create_dgram_fd() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn bind_unix_socket(
-    fd: &OwnedFd,
-    path: &Path,
-    addr: &ffi::SockAddrUn,
-    addr_len: ffi::socklen_t,
-) -> Result<OwnedSocketPath> {
+fn bind_unix_socket(fd: &OwnedFd, addr: &ffi::SockAddrUn, addr_len: ffi::socklen_t) -> Result<()> {
     // Let kernel bind(2) fail atomically with EADDRINUSE if any dirent exists at `path`.
     let rc = unsafe {
         ffi::bind(
@@ -598,7 +545,7 @@ fn bind_unix_socket(
     if rc < 0 {
         return Err(DownError::last_os_error());
     }
-    OwnedSocketPath::capture(path)
+    Ok(())
 }
 
 fn classify_connect_result(rc: ffi::c_int, err: io::Error) -> Result<ConnectionState> {
@@ -759,7 +706,9 @@ fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::event::{Epoll, EpollEvent, EventMask};
-    use std::os::unix::fs::symlink;
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, symlink};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -810,9 +759,17 @@ mod tests {
 
         drop(listener);
         assert!(
-            !path.exists(),
-            "listener drop must unlink owned socket path"
+            fs::symlink_metadata(&path).unwrap().file_type().is_socket(),
+            "dropping listener must close FD without deleting filesystem socket path"
         );
+        let after_drop = UnixSeqpacketStream::connect(&path)
+            .err()
+            .expect("connect after listener close must fail");
+        assert!(matches!(
+            after_drop,
+            DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+        ));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -831,7 +788,41 @@ mod tests {
         assert!(check_conn.is_connected());
         drop(check_conn);
         drop(active_listener);
-        assert!(!sock_path.exists());
+        assert!(
+            fs::symlink_metadata(&sock_path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        fs::remove_file(&sock_path).unwrap();
+
+        let dgram_active_path = test_sock_path("dgram-active");
+        let active_dgram = UnixDgramSocket::bind(&dgram_active_path, true).unwrap();
+        let dgram_dup_err = UnixDgramSocket::bind(&dgram_active_path, true)
+            .err()
+            .expect("second datagram bind on existing socket must fail");
+        assert!(
+            matches!(dgram_dup_err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        let dgram_sender = UnixDgramSocket::unbound().unwrap();
+        assert_eq!(
+            dgram_sender.send_to(b"alive", &dgram_active_path).unwrap(),
+            5
+        );
+        let mut dgram_buf = [0u8; 16];
+        let (dn, _) = active_dgram
+            .recv_authenticated(&mut dgram_buf)
+            .unwrap()
+            .expect("existing dgram socket remains functional");
+        assert_eq!(&dgram_buf[..dn], b"alive");
+        drop(active_dgram);
+        assert!(
+            fs::symlink_metadata(&dgram_active_path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        fs::remove_file(&dgram_active_path).unwrap();
 
         // 2. Existing regular file is neither overwritten nor removed.
         let file_path = test_sock_path("regfile");
@@ -891,6 +882,7 @@ mod tests {
                 .is_socket()
         );
         drop(target_listener);
+        fs::remove_file(&sym_target).unwrap();
         fs::remove_file(&sym_path).unwrap();
 
         // 5. Existing stale socket (closed without unlink) is not auto-removed on bind
@@ -961,7 +953,11 @@ mod tests {
         assert_eq!(&buf[..n], b"OK");
 
         drop(replacement);
-        assert!(!path.exists(), "replacement owner drop must still clean up");
+        assert!(
+            fs::symlink_metadata(&path).unwrap().file_type().is_socket(),
+            "replacement drop also leaves path removal to explicit lifecycle cleanup"
+        );
+        fs::remove_file(&path).unwrap();
 
         // Replacement by a symlink or regular file while original socket stays open.
         let dgram_path = test_sock_path("replace-dgram");
@@ -1101,6 +1097,7 @@ mod tests {
         assert!(!will_fail.is_connected());
         assert!(will_fail.finish_connect().is_err());
         assert!(will_fail.send(b"nope").is_err());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1186,6 +1183,10 @@ mod tests {
             "expected ConnectionReset from SO_ERROR, got: {err}"
         );
         assert_eq!(so_err_inprog.connection_state(), ConnectionState::Failed);
+        drop(listener2);
+        drop(listener);
+        fs::remove_file(&path2).unwrap();
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1218,9 +1219,15 @@ mod tests {
 
         drop(receiver);
         assert!(
-            !path.exists(),
-            "datagram receiver drop must unlink owned socket path"
+            fs::symlink_metadata(&path).unwrap().file_type().is_socket(),
+            "datagram receiver drop must close FD without deleting filesystem socket path"
         );
+        let send_after_drop = sender.send_to(b"after-close", &path).unwrap_err();
+        assert!(matches!(
+            send_after_drop,
+            DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+        ));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1233,5 +1240,7 @@ mod tests {
         let mut buf = [0u8; 32];
         let err = receiver.recv_authenticated(&mut buf).unwrap_err();
         assert!(matches!(err, DownError::MissingCredential(_)));
+        drop(receiver);
+        fs::remove_file(&path).unwrap();
     }
 }

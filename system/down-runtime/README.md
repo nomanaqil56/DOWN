@@ -16,7 +16,7 @@ Shared core Rust runtime foundation crate (`down-runtime v0.1.0`, `edition = "20
 | `error` | Common error type and `io::Error` conversion | `DownError`, `Result<T>` (`Display`, `std::error::Error`, `From<io::Error>`) |
 | `config` | Bounded strict `KEY=VALUE` configuration parsing | `DEFAULT_MAX_CONFIG_BYTES` (`65536`), `ConfigOptions`, `KeyValueConfig` (`parse_str`, `parse_file`, `get`, `get_u64`, `get_bool`, `len`, `iter`) |
 | `event` | Non-blocking `epoll`, `timerfd`, and `signalfd` event primitives | `EventMask`, `EpollEvent`, `Epoll`, `TimerFd`, `SignalSet`, `SignalMaskGuard`, `SignalFd`, `SignalInfo`, `signals` |
-| `ipc` | Bounded `AF_UNIX` `SOCK_SEQPACKET` & `SOCK_DGRAM` sockets + ownership & connection state | `MAX_UNIX_PATH_LEN` (`107`), `DEFAULT_MAX_MSG_BYTES` (`4096`), `PeerCredentials`, `ConnectionState`, `UnixSeqpacketListener`, `UnixSeqpacketStream` (`connect`, `connection_state`, `is_connected`, `finish_connect`, `peer_credentials`), `UnixDgramSocket` (`SO_PASSCRED` / `SCM_CREDENTIALS`), `(dev, ino)`-checked `Drop` unlink |
+| `ipc` | Bounded `AF_UNIX` `SOCK_SEQPACKET` & `SOCK_DGRAM` sockets + connection state | `MAX_UNIX_PATH_LEN` (`107`), `DEFAULT_MAX_MSG_BYTES` (`4096`), `PeerCredentials`, `ConnectionState`, `UnixSeqpacketListener`, `UnixSeqpacketStream` (`connect`, `connection_state`, `is_connected`, `finish_connect`, `peer_credentials`), `UnixDgramSocket` (`SO_PASSCRED` / `SCM_CREDENTIALS`) |
 | `notify` | Lifecycle readiness/watchdog datagram notifications (`NOTIFY_SOCKET`) | `NOTIFY_ENV_VAR`, `DEFAULT_NOTIFY_SOCKET`, `NotifyState` (`Ready`, `Stopping`, `Watchdog`), `send_notify`, `notify_ready`, `notify_stopping`, `notify_watchdog`, `NotifyReceiver` |
 | `sysinfo` | Reusable `/proc`, `/sys`, device-tree, and `/etc/os-release` parsers | `MemInfo`, `CpuStat`, `UptimeInfo`, `LoadAvg`, `ProcStatus`, `OsReleaseInfo`, `read_meminfo`, `read_cpu_stat`, `read_uptime`, `read_loadavg`, `read_proc_status`, `read_self_status`, `read_os_release`, `read_hostname`, `read_kernel_version`, `read_machine_model`, `read_cpu_summary` |
 | `ffi` (private) | Verified glibc `2.44` ABI types and syscalls | Compile-time `size_of` / `align_of` / `offset_of` checks covering `EpollEvent` (`aarch64` `#[repr(C)]` 16 B vs. `x86_64` `#[repr(C, packed)]` 12 B), `TimeSpec`, `ITimerSpec`, `SignalfdSiginfo`, `SockAddrUn`, `UCred`, `Iovec`, `MsgHdr`, `CMsgHdr`, `PollFd` |
@@ -24,8 +24,8 @@ Shared core Rust runtime foundation crate (`down-runtime v0.1.0`, `edition = "20
 ## Socket Ownership & Cleanup Rules
 
 - `UnixSeqpacketListener::bind` / `bind_with_backlog` and `UnixDgramSocket::bind` **never** unlink pre-existing filesystem entries before binding. Existing sockets (active or stale), regular files, directories, and symlinks cause `bind(2)` to fail atomically with `AddrInUse` (`EADDRINUSE`), leaving existing entries untouched.
-- Immediately after `bind(2)` succeeds, the socket records ownership metadata (`(st_dev, st_ino)` from `symlink_metadata()`).
-- In bound socket structs, the ownership guard field is dropped **before** the kernel `OwnedFd`. While the kernel holds the bound `AF_UNIX` `fd` open, it pins that filesystem inode so another process cannot steal the same `(dev, ino)` under the bound listener. On `Drop`, the guard removes the path only if `symlink_metadata()` still shows a socket matching `(dev, ino)`, never deleting replacement sockets, regular files, or symlinks.
+- **No automatic destructor unlinking**: Dropping or closing `UnixSeqpacketListener` or `UnixDgramSocket` closes **only** its kernel `OwnedFd` and intentionally leaves the bound socket path on disk. POSIX provides no race-free atomic "stat-and-unlink-if-inode-matches" syscall in userspace, so performing `symlink_metadata()` followed by `remove_file()` on `Drop` would introduce a TOCTOU race against path replacement.
+- **Controlled service-manager lifecycle**: Filesystem socket paths under `/run/down` are managed explicitly by the controlling supervisor (`down-svcmgr`, under dedicated `root`-owned `/run/down` lifecycle setup/teardown) rather than implicit per-object destructors.
 
 ## Nonblocking `SOCK_SEQPACKET` Connection Lifecycle
 
@@ -108,6 +108,6 @@ Cross-compilation uses workspace [`.cargo/config.toml`](file:///D:/DOWN/PROJECT/
 ## Measured Artifacts (Milestone 3.3.1A)
 
 - `cargo tree --workspace --offline`: `down-info v0.1.0 -> down-runtime v0.1.0` (0 external dependencies).
-- Workspace ARM64 release library (`target/aarch64-unknown-linux-gnu/release/libdown_runtime.rlib`): `539,762` bytes.
+- Workspace ARM64 release library (`target/aarch64-unknown-linux-gnu/release/libdown_runtime.rlib`): `528,524` bytes.
 - Buildroot target executable (`/usr/bin/down-info`, stripped ARM64 PIE ELF linking `down-runtime`): `320,136` bytes (`text=305265, data=10328, bss=200`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
 - QEMU ARM64 (`Linux 6.18.7`, glibc `2.44`) runtime test execution: `24/24` `down-runtime` tests passed (`--test-threads=1`, `0.11s`), plus `down-info` live execution passed.
