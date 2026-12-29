@@ -2,6 +2,17 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.0] - 2026-12-29
+
+### Added
+- Completed core userspace services architecture design (documentation-only milestone; no runtime services implemented or Buildroot/kernel configs changed):
+  - `docs/architecture/core-services.md` — process model, `down-runtime` library vs. daemon executables, `down-logd`, `down-svcmgr`, `down-healthd`, staged `down-init` migration, and future TV subsystem accommodation.
+  - `docs/architecture/service-lifecycle.md` — declarative `KEY=VALUE` unit manifests, DAG dependencies, `NOTIFY_SOCKET` readiness, `signalfd(SIGCHLD)` reaping, exponential backoff with burst quarantine, and reverse-order graceful shutdown.
+  - `docs/architecture/service-communication.md` — evaluation and selection of `AF_UNIX` (`SOCK_SEQPACKET` + `SOCK_DGRAM`), `SO_PEERCRED` auth, bounded wire framing, and future `SCM_RIGHTS` FD passing for zero-copy media/graphics.
+  - `docs/architecture/resource-budget.md` — measured Milestone 3.1/3.2 RAM/rootfs baseline, proposed (unmeasured) Milestone 3.3+ budgets, background CPU/RAM avoidance rules, and QEMU measurement methodology.
+  - `docs/decisions/0002-core-services-architecture.md` — Architecture Decision Record capturing alternatives, rationale, trade-offs, and open implementation questions.
+- Updated `ROADMAP.md` and `CHANGELOG.md`.
+
 ## [Milestone 3.2] - 2026-12-29
 
 ### Added

@@ -1,0 +1,58 @@
+# DOWN Inter-Service Communication Design
+
+- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
+- **Kernel Support Verified (`6.18.7`)**: `CONFIG_UNIX=y`, `CONFIG_EPOLL=y`, `CONFIG_SHMEM=y`, `CONFIG_TMPFS=y`
+
+## 1. Communication Requirements
+
+DOWN OS userspace communication serves three distinct traffic patterns:
+1. **Control & Status RPC** (low-volume, request/response): `downctl` -> `down-svcmgr`, `down-healthd` -> `down-svcmgr`, future `down-tv-ui` -> `down-settingsd` / `down-netd`.
+2. **Fire-and-Forget Telemetry / Events** (high-frequency, non-blocking): Services -> `down-logd`, readiness `NOTIFY_SOCKET`, future `down-inputd` -> `down-tv-ui`.
+3. **Bulk Media / Graphics Data** (future TV workloads): Decoded video/audio frames between `down-mediad`, `down-displayd`, `down-audiod`, and `down-tv-ui`.
+
+## 2. Mechanisms Evaluated
+
+| Mechanism | Strengths | Weaknesses for DOWN OS | Verdict |
+| :--- | :--- | :--- | :--- |
+| **Unix Domain Sockets (`AF_UNIX`)** (`SOCK_SEQPACKET` / `SOCK_STREAM` / `SOCK_DGRAM`) | Kernel built-in (`CONFIG_UNIX=y`), zero network stack overhead, works across unrelated/restarted processes, integrates natively with `epoll`, supports kernel peer identity (`SO_PEERCRED`) and FD passing (`SCM_RIGHTS`). | Requires `/run/down` `tmpfs` mount and simple wire framing. | **Selected** (Primary IPC) |
+| **D-Bus** | Standard Linux desktop service bus, introspection, activation. | Requires broker daemon (`dbus-daemon`/`dbus-broker`), XML/marshaling complexity, significant RAM overhead and Rust crate dependencies. | **Rejected** |
+| **HTTP / gRPC over Loopback TCP** | Language-agnostic, familiar tooling. | TCP/IP loopback + HTTP/2 + protobuf runtime adds unnecessary latency, allocations, binary size, and attack surface for local single-host IPC. | **Rejected** |
+| **Anonymous Pipes (`pipe2`)** | Extremely simple, zero filesystem path. | Only usable between parent and child; cannot survive daemon restart or serve arbitrary clients. | **Used only** for `down-svcmgr` capturing child `stdout`/`stderr` |
+| **POSIX Message Queues (`mqueue`)** | Priority-ordered kernel messages (`CONFIG_POSIX_MQUEUE=y`). | Lacks `SCM_RIGHTS` FD passing and `SO_PEERCRED`; awkward dynamic multi-client request/reply routing. | **Rejected** |
+| **Raw Shared Memory (`shm` / `memfd`)** | Zero-copy bulk data transfer. | Poor fit for request/response RPC; lacks kernel peer authentication and built-in framing without complex lock-free ring synchronization. | **Reserved strictly** for bulk media/frame buffers passed via `SCM_RIGHTS` |
+
+## 3. Selected Communication Model
+
+### 3.1 Socket Directory & Naming
+All runtime sockets reside on `/run/down/` (RAM-backed `tmpfs`, already mounted by `/etc/fstab` at `/run` with `nosuid,nodev`):
+- `/run/down/log.sock` — `AF_UNIX` `SOCK_DGRAM` (centralized log ingestion)
+- `/run/down/notify.sock` — `AF_UNIX` `SOCK_DGRAM` (service `READY=1` / `WATCHDOG=1` to `down-svcmgr`)
+- `/run/down/svcmgr.sock` — `AF_UNIX` `SOCK_SEQPACKET` (control and status queries)
+- `/run/down/healthd.sock` — `AF_UNIX` `SOCK_SEQPACKET` (system and service health snapshots)
+
+### 3.2 Transport Semantics
+- **Control & Status (`SOCK_SEQPACKET`)**: Preserves message boundaries natively in the Linux kernel without manual stream-rebuffering bugs, supports ordered reliable delivery per connected client, and cleanly signals `EOF` on client crash.
+- **Logging & Readiness (`SOCK_DGRAM`)**: Connectionless datagrams avoid `accept()` state tracking per client; clients send with `MSG_DONTWAIT` so a stalled logger never blocks service execution.
+
+### 3.3 Compact Wire Framing
+Avoid heavyweight serialization dependencies (`serde_json`, `protobuf`, XML) in core daemons:
+- **Requests / Responses (`SOCK_SEQPACKET`)**: Fixed `8`-byte binary header (`magic: [u8; 2]`, `version: u8`, `op: u8`, `flags: u16`, `payload_len: u16`) followed by compact UTF-8 `KEY=VALUE\n` lines or fixed binary records, capped at **`4,096` bytes** (`4 KiB`) per message.
+  - Readable with tiny pure-Rust parsing in `down-runtime` (`< 150` lines, zero external crates, zero heap-explosion vectors).
+- **Log Datagrams (`SOCK_DGRAM`)**: Compact binary or `LEVEL\0SERVICE\0MESSAGE` datagram capped at **`576` bytes** so a single `read`/`recv` into a stack `[u8; 576]` buffer requires **zero heap allocation** in `down-logd`!
+
+### 3.4 Zero-Copy Media / Graphics Path (Future TV Services)
+When `down-displayd`, `down-mediad`, `down-audiod`, and `down-tv-ui` are introduced:
+- Control messages (`AllocateBuffer`, `PresentFrame`, `PlayStream`) travel over `AF_UNIX` `SOCK_SEQPACKET`.
+- Backing buffers (`memfd_create` / DRM Prime DMA-BUF handles) are transferred once via **`SCM_RIGHTS`** ancillary file descriptor passing, avoiding copying 1080p/4K pixel buffers across sockets.
+
+## 4. Security & Performance Considerations
+
+- **Kernel Peer Authentication (`SO_PEERCRED`)**: Every `down-svcmgr` command and `down-logd` datagram inspects kernel-supplied `ucred` (`pid`, `uid`, `gid`) via `getsockopt(SO_PEERCRED)` / `SO_PASSCRED` (`SCM_CREDENTIALS`). Clients cannot spoof PIDs or elevate privilege via forged payload fields.
+- **Filesystem Permissions**:
+  - `/run/down/` owned by `root:root`, mode `0755` (discoverable).
+  - `/run/down/svcmgr.sock` mode `0600` (`root`-only control for start/stop/shutdown; future read-only status socket or UID checks can separate unprivileged UI status queries from privileged mutations).
+  - `/run/down/log.sock` mode `0666` (or `0660` with service group) so non-root sandboxed future services can still emit logs while `SO_PEERCRED` records their real UID/PID.
+- **Denial-of-Service & Bounded Queues**:
+  - Strict `4 KiB` max control message size and max simultaneous client connection cap (e.g., `16` concurrent `svcmgr.sock` connections in `epoll`).
+  - Non-blocking sockets (`O_NONBLOCK`) with immediate read timeout/drop on stalled slow clients so a buggy UI client never freezes `down-svcmgr`.
+- **Single-Allocation / Stack Buffers**: Fixed stack scratch buffers in `down-logd` and `down-svcmgr` prevent heap fragmentation over multi-month TV uptime.

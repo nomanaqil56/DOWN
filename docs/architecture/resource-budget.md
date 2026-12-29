@@ -1,0 +1,60 @@
+# DOWN Resource Budget & Measurement Strategy
+
+- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
+- **Important**: Every baseline figure below is directly measured from Milestone 3.1/3.2 artifacts; all Milestone 3.3+ budgets are **PROPOSED TARGETS (NOT MEASURED)** until services are implemented and benchmarked in QEMU.
+
+## 1. Measured Current Baseline (Milestones 3.1 & 3.2)
+
+| Metric | Observed Baseline | Source / Condition |
+| :--- | :--- | :--- |
+| **QEMU Total Usable RAM (`MemTotal`)** | `114,684 kB` (`112.0 MiB`) | `/proc/meminfo` in QEMU ARM64 `virt` (`1` CPU `cortex-a53`) |
+| **Available RAM After Boot (`MemAvailable`)** | `98,424–98,440 kB` (`96.1 MiB`) | `/proc/meminfo` at `1.02s–1.05s` uptime (Linux `6.18.7` + BusyBox init + `syslogd`/`klogd`/`udhcpc`/`crond`/`getty`) |
+| **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,244–16,260 kB` (`~15.9 MiB`) | Includes kernel image/slabs/buffers + BusyBox userspace |
+| **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2) |
+| **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
+| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` |
+
+## 2. Proposed Resource Budgets (Not Measured)
+
+All figures below are **design budgets (proposed, not measured)** to guide Milestone 3.3.1+ implementation. On our `112.0 MiB` QEMU baseline, the entire core userspace control plane must consume under `~6%` of total usable RAM while leaving `> 90 MiB` free for graphics, media, and applications.
+
+| Component | Proposed Binary Size | Proposed RSS (`VmRSS` / `Pss`) | Proposed Idle CPU | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **`down-init`** (future PID 1) | `<= 400 KiB` | `<= 1.0 MiB` (`Pss`) | `0.0%` (blocked in `wait`/`epoll_wait`) | **Proposed (Not Measured)** |
+| **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Proposed (Not Measured)** |
+| **`down-logd`** (incl. `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | **Proposed (Not Measured)** |
+| **`down-healthd`** (`10s` tick) | `<= 450 KiB` | `<= 1.2 MiB` (`Pss`) | `< 0.2%` averaged over 60s | **Proposed (Not Measured)** |
+| **Log Storage (`tmpfs` `/run/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Proposed (Not Measured)** |
+| **Total Core Services Overhead** | `<= 1.8 MiB` flash | **`<= 6.0 MiB` total RAM (`Pss` + `tmpfs` logs)** | **`< 0.5%` aggregate idle CPU** | **Proposed (Not Measured)** |
+
+### Proposed Boot Timing Budget (Not Measured)
+- **Additional Core Services Startup Overhead**: **Proposed `< 100 ms`** from `down-svcmgr` start until `down-logd` + `down-healthd` report `READY=1` in QEMU (`cortex-a53`).
+- **Critical Path Rule**: Slow I/O services (`down-netd`/DHCP) must NOT sit on the critical startup path of `down-tv-ui`.
+
+## 3. Strategies to Prevent Background CPU & RAM Bloat
+
+1. **No Async Runtime Thread Pools**: Using single-threaded `epoll` instead of `tokio`/`async-std` avoids spawning per-CPU worker threads (`2–8 MiB` stack allocations) and eliminates executor scheduler wakeups.
+2. **Zero Polling Loops**:
+   - Child exits use `signalfd(SIGCHLD)`.
+   - Service readiness uses `NOTIFY_SOCKET` datagrams.
+   - `down-healthd` wakes via a single `timerfd` (`10s` default) rather than busy loops or 100ms timers.
+3. **Hard `tmpfs` Caps**: Because `/run` and `/tmp` are RAM-backed `tmpfs` mounts (`/etc/fstab`), `down-logd` MUST enforce strict size-based log rotation (`<= 512 KiB`) so log storms cannot consume system RAM.
+4. **Shared `libc.so.6` + Size-Optimized Rust Compilation**: Keeping dynamic linking with `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) avoids duplicating `1.6 MiB` of static libc inside every binary and maximizes shared read-only page mappings in RAM.
+5. **Cgroup v2 Memory Ceilings (Future Enforcement)**: Kernel `6.18.7` has `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` compiled in; mounting cgroup v2 (`sys/fs/cgroup`) allows `down-svcmgr` to apply `memory.high` / `memory.max` limits on non-critical or media/app services so memory leaks are contained locally.
+6. **Zero Unnecessary Dependencies**: Core daemons restrict dependencies to Rust `std` (plus, if needed for `epoll`/`signalfd`/`SO_PEERCRED`, at most direct glibc `extern "C"` FFI or the single dependency-free `libc` crate).
+
+## 4. Measurement Methodology (Mandatory Before Optimization Claims)
+
+Per Section 5 of the DOWN OS Engineering Constitution, no efficiency claim may be reported without executing these measurements inside the target QEMU ARM64 VM:
+
+1. **Flash / RootFS Binary Footprint**:
+   - `ls -lh /usr/bin/down-*` and `aarch64-linux-size` (`.text`, `.data`, `.bss`).
+2. **Actual Per-Process RAM (`PSS` & `RSS`)**:
+   - Read `/proc/<pid>/smaps_rollup` (`Pss`, `Private_Dirty`, `Private_Clean`, `Shared_Clean`) and `/proc/<pid>/status` (`VmRSS`, `VmHWM`, `VmStk`, `Threads`) after startup and after 5 minutes of operation.
+   - Use **`Pss` (Proportional Set Size)** alongside `VmRSS` so shared glibc pages are accounted accurately without double-counting.
+3. **Whole-System RAM Delta**:
+   - Compare `/proc/meminfo` `MemAvailable` before launching core services vs. with `down-svcmgr` + `down-logd` + `down-healthd` running at idle and under a synthetic `1,000`-message log burst.
+4. **Idle CPU Overhead**:
+   - Measure `/proc/<pid>/stat` fields `utime + stime` (ticks) and `/proc/stat` total ticks over a `60s` completely idle window in QEMU.
+5. **Startup Latency**:
+   - Log `/proc/uptime` monotonic timestamps at `down-svcmgr` entry and when each daemon registers `READY=1`.

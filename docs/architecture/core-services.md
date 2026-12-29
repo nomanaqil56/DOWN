@@ -1,0 +1,137 @@
+# DOWN Core Services Architecture
+
+- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
+- **Status**: Design Specification (No runtime services implemented yet)
+- **Target Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` baseline and future embedded/TV SoCs), glibc `2.44`, Rust `1.101.0`
+
+## 1. Design Goals & Baseline Constraints
+
+DOWN OS targets resource-constrained television and embedded ARM64 hardware while currently booting a `4.9 MiB` root filesystem (`112.0 MiB` usable RAM in the QEMU baseline, with `~15.9 MiB` consumed after kernel + BusyBox boot). The core services layer must guarantee:
+
+1. **Minimal RAM consumption**: Single-threaded event-driven daemons, bounded buffers, shared dynamic `libc.so.6`/`libgcc_s.so.1`, and zero heavy async runtime worker pools.
+2. **Minimal CPU overhead**: Kernel `epoll_wait()` blocking (`0%` idle polling), coarse health timers, and zero background spin loops.
+3. **Fast boot and service startup**: Dependency-driven concurrent launch tiers and pre-bound IPC sockets so slow subsystems (e.g., DHCP networking) never stall UI or critical services.
+4. **Modularity and fault isolation**: Separate OS processes per trust/failure domain sharing a small internal Rust library crate (`down-runtime`).
+5. **Compatibility with embedded ARM64 and TV workloads**: Ready for `down-inputd`, `down-displayd`, `down-audiod`, `down-mediad`, `down-netd`, `down-devd`, `down-settingsd`, `down-appd`, and `down-tv-ui`.
+
+## 2. System Topology
+
+```text
++-------------------------------------------------------------------------+
+|  Phase 1 (Transition): BusyBox /sbin/init (PID 1) -> spawns down-svcmgr |
+|  Phase 2+ (Future):    down-init (PID 1, minimal early mounts & reaper) |
++------------------------------------+------------------------------------+
+                                     | supervises & restarts
+          +--------------------------+--------------------------+
+          v                          v                          v
++-------------------+     +---------------------+    +--------------------+
+|    down-logd      |     |    down-svcmgr      |    |    down-healthd    |
+|  (/run/down/      |     |  (/run/down/        |    |  (/proc & /sys     |
+|   log.sock DGRAM) |<----+   svcmgr.sock       |<---+   metrics + cgroup |
+|  ring + rotated   |     |   SEQPACKET)        |    |   + service health)|
++---------^---------+     +----------+----------+    +--------------------+
+          |                          | supervises
+          | logs (DGRAM)             +---> down-info (CLI diagnostic)
+          |                          +---> Future TV/Platform Daemons:
+          +-------------------------------   down-devd, down-netd,
+                                             down-inputd, down-displayd,
+                                             down-audiod, down-mediad,
+                                             down-settingsd, down-appd,
+                                             down-tv-ui
+```
+
+## 3. Libraries vs. Independent Executables
+
+| Component | Artifact Type | Rationale |
+| :--- | :--- | :--- |
+| **`down-runtime`** | Internal Rust library crate (`rlib`) | Compiled statically into each DOWN Rust binary (avoiding unstable Rust `.so` ABI issues while sharing system `libc.so.6`). Holds common lifecycle, config, error, logging client, `/proc` readers, and `epoll`/Unix-socket wrappers. |
+| **`down-init`** | Independent executable (future PID 1) | Isolated minimal PID 1 (early mounts, zombie reaping, spawning `down-svcmgr`, clean `poweroff`/`reboot`). Kept tiny so PID 1 never panics due to IPC or config parser bugs. |
+| **`down-svcmgr`** | Independent executable | Service supervisor, dependency DAG scheduler, crash/restart manager, and control socket server. |
+| **`down-logd`** | Independent executable | Single-writer centralized log collector, in-memory ring buffer, and bounded file rotator. Isolates log storage from supervisor and service crashes. |
+| **`down-healthd`** | Independent executable | Periodic `/proc`, `/sys`, storage, and service-health collector. Separated from `down-svcmgr` so metric collection/threshold evaluation cannot block supervisor `SIGCHLD` handling. |
+| **`down-info` / `downctl`** | Independent CLI utility | Existing system inspection tool (`down-info`), extended or paired with a small control client (`downctl`) over `/run/down/svcmgr.sock` and `/run/down/log.sock`. |
+| **Future TV Daemons** | Independent executables | Each major subsystem (`down-displayd`, `down-audiod`, `down-mediad`, `down-inputd`, `down-netd`, `down-devd`, `down-settingsd`, `down-appd`, `down-tv-ui`) runs as its own process so a media decoder or UI crash never brings down system supervision or other hardware services. |
+
+### Why Separate Processes Instead of a Single Monolith?
+- **Fault isolation**: Media decoding (`down-mediad`), third-party apps (`down-appd`), network DHCP/HTTP (`down-netd`), and input drivers (`down-inputd`) parse untrusted external bytes. Process boundaries prevent memory/panic propagation across services.
+- **Independent restarts & memory reclamation**: Restarting a crashed or leaky service immediately returns all of its heap/DMA mappings to the Linux kernel.
+- **Cgroup containment**: Kernel `6.18.7` has `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` enabled, allowing per-service RAM ceilings (`memory.max`) only when services reside in separate processes/cgroups.
+- **Shared library pages mitigate RAM cost**: Dynamic linking against `libc.so.6` (`1.6 MiB`) and `libgcc_s.so.1` (`123 KiB`) shares read-only code pages across all Rust binaries.
+
+## 4. Component Designs
+
+### 4.1 `down-runtime` (Shared Library)
+Provides minimal, deterministic building blocks without `tokio`, `serde`, or macro-heavy dependency trees:
+- **Execution Engine**: Synchronous, single-threaded `epoll` event loop wrapping Linux `epoll_create1`, `epoll_ctl`, `epoll_wait`, `timerfd_create`, and `signalfd` (all verified `=y` in kernel `6.18.7`). Eliminates worker thread-pool stacks and async runtime state machines.
+- **Lifecycle Hooks**:
+  - `notify_ready()` / `notify_stopping()` / `notify_watchdog()` over `NOTIFY_SOCKET` (`AF_UNIX` `SOCK_DGRAM`).
+  - Standard `SIGTERM` / `SIGINT` handling via `signalfd` for deterministic, panic-free cleanup.
+- **Configuration Handling**: Strict, zero-allocation-friendly `KEY=VALUE` / flat section parser (no YAML/JSON parser in core services). Rejects unknown critical keys or oversized files (`> 64 KiB`).
+- **Error Handling**: Lightweight `enum DownError` implementing `Display` + `std::error::Error` wrapping `io::Error` and explicit domain variants (no panic-driven control flow).
+- **Logging Interface**: Non-blocking `AF_UNIX` `SOCK_DGRAM` client writing structured records to `/run/down/log.sock` with seamless fallback to `stderr` if `down-logd` is not yet bound or busy.
+- **Resource & System Helpers**: Reusable `/proc` and `/sys` parsers (migrated from `down-info` in a future implementation step so `down-info` and `down-healthd` share one tested parser).
+
+### 4.2 `down-logd` (Centralized Logging)
+- **Transport**: Listens on `AF_UNIX` `SOCK_DGRAM` `/run/down/log.sock` (optionally pre-created by `down-svcmgr` so early boot logs never drop).
+- **Log Record Schema**: Fixed maximum message size (`512` bytes payload) containing:
+  - Monotonic kernel timestamp (`CLOCK_MONOTONIC` milliseconds)
+  - Severity (`ERROR`, `WARN`, `INFO`, `DEBUG`)
+  - Kernel-authenticated `pid` + `uid` via `SO_PEERCRED` (`SCM_CREDENTIALS`)
+  - Service tag (`<= 32` bytes)
+- **Memory & Storage Management**:
+  - Preallocated in-memory circular buffer (`64 KiB`–`128 KiB` default) serving fast tail queries (`downctl logs`).
+  - Bounded log rotation on `/run/log/down.log` (e.g., `256 KiB` x `2` rotated files = `512 KiB` hard cap on `tmpfs`, preventing `/run` `tmpfs` RAM exhaustion).
+  - Persistent flash sink is deferred and opt-in (to avoid wearing out embedded eMMC/NAND flash with routine `INFO` logs).
+- **Startup, Shutdown & Crash Reporting**:
+  - `down-svcmgr` captures child `stdout`/`stderr` pipes (non-blocking in `epoll`) and forwards lines into `down-logd`, preserving Rust panic messages.
+  - `down-svcmgr` emits structured lifecycle events (`STARTING`, `READY`, `STOPPING`, `EXITED`, `SIGNALED`, `CRASH_LOOP_QUARANTINED`) directly to `down-logd`.
+
+### 4.3 `down-svcmgr` (Service Manager)
+A focused, simple supervisor rather than a complex systemd clone:
+- **Service Registration**: Static declarative unit files under `/etc/down/services/*.service` (read once at startup and on explicit reload via `downctl reload`). No dynamic arbitrary code execution or DBus activation.
+- **Dependency Ordering**: Static Directed Acyclic Graph (DAG) expressed via `after=`, `requires=`, and `wants=` keys, validated for cycles at load time.
+- **Startup & Supervision**:
+  - Spawns independent services concurrently as soon as their `after`/`requires` targets reach `Running`/`Ready`.
+  - Tracks child exits asynchronously via `signalfd(SIGCHLD)` + `waitpid(-1, WNOHANG)` — zero periodic child-polling.
+- **Restart & Failure Policies**:
+  - Per-service `restart=never|on-failure|always`, exponential backoff, and crash burst quarantine (e.g., max 5 failures in 30s -> `Quarantined`) to avoid 100% CPU fork loops.
+- **Graceful Shutdown & Status**:
+  - Stops services in reverse topological order (`SIGTERM` -> bounded `timerfd` grace period -> `SIGKILL`), flushing `down-logd` last.
+  - Exposes live status (`state`, `pid`, `restarts`, `uptime_s`, `last_exit`) over `/run/down/svcmgr.sock`.
+
+### 4.4 `down-healthd` (Health Monitor)
+Runs single-threaded in `epoll_wait()` using one coarse `timerfd` (default `10s` interval, `0%` CPU between ticks):
+- **Direct `/proc` and `/sys` Metrics (Available on Linux `6.18.7`)**:
+  - **CPU usage**: Delta of `/proc/stat` aggregate CPU jiffies (`user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`).
+  - **RAM usage**: `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `Slab`) plus per-service `VmRSS`/`Pss` from `/proc/<pid>/statm` and `/proc/<pid>/smaps_rollup` (or cgroup v2 `memory.current` once mounted).
+  - **Available storage**: `statvfs()` on `/` and mounted data partitions discovered from `/proc/mounts`.
+  - **Uptime & load**: `/proc/uptime` and `/proc/loadavg`.
+  - **Thermals (future physical hardware)**: `/sys/class/thermal/thermal_zone*/temp` (optional; skipped gracefully if absent on QEMU).
+- **Service Health**: Polls `down-svcmgr` status socket at the same coarse tick (and optionally checks service watchdog timestamps) to flag crashed, quarantined, or memory-leaking services to `down-logd`.
+
+### 4.5 `down-init` (Future Init System & Safe Migration Strategy)
+BusyBox `/sbin/init` remains untouched in Milestones 3.2 and 3.3.0. `down-init` will be introduced incrementally across four reversible stages:
+
+1. **Stage 0 (Current)**: BusyBox `init` (`PID 1`) + `/etc/inittab` + `/etc/init.d/rcS`.
+2. **Stage 1 (Supervised Coexistence under BusyBox)**:
+   - Develop `down-logd`, `down-svcmgr`, and `down-healthd` running **under** BusyBox `init` (started via `inittab` `::respawn:` or `/etc/init.d/S10down-svcmgr`).
+   - Existing `getty`, `syslogd`, `network` remain operational while DOWN services are tested cleanly.
+3. **Stage 2 (Non-Destructive Kernel Boot Testing of `down-init`)**:
+   - Install `/usr/bin/down-init` without overwriting `/sbin/init`.
+   - Boot test in QEMU using `-append "... init=/usr/bin/down-init"`. Verify early mounts (`/proc`, `/sys`, `/dev/pts`, `/dev/shm`, `/run`, `/tmp`), `SIGCHLD` zombie reaping, launching `down-svcmgr`, spawning `getty`, and clean `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
+4. **Stage 3 (Opt-In Switch with Fallback)**:
+   - Only after `down-init` passes crash-recovery, shutdown unmount, and boot-latency checks in QEMU, switch a dedicated Buildroot config to `BR2_INIT_NONE` + `/sbin/init -> /usr/bin/down-init`, keeping the BusyBox init defconfig available as fallback.
+
+## 5. Accommodating Future TV & Platform Components
+
+| Future Component | Placement in Architecture | Key Kernel / IPC Interfaces |
+| :--- | :--- | :--- |
+| **`down-devd`** | Early platform daemon (`Tier 1`) | Kernel `uevent` netlink socket + `/sys` device discovery; notifies `down-svcmgr` / `down-displayd` / `down-netd`. |
+| **`down-netd`** | Background daemon (`Tier 1`, non-blocking) | Netlink + interface config; starts concurrently without blocking TV UI boot. |
+| **`down-inputd`** | Input daemon (`Tier 1`/`2`) | Reads `/dev/input/event*` (`CONFIG_INPUT_EVDEV=y`), HDMI-CEC / IR remotes; streams events via `AF_UNIX` `SOCK_SEQPACKET` to `down-tv-ui`. |
+| **`down-displayd`** | Graphics compositor / DRM owner (`Tier 2`) | Owns `/dev/dri/card*` (`CONFIG_DRM=y`), allocates/presents buffers, accepts DMA-BUF/DRM Prime FDs via `SCM_RIGHTS`. |
+| **`down-audiod`** | Audio service (`Tier 2`) | ALSA / audio kernel device owner (`CONFIG_SND*` to be enabled later); receives audio buffers via shared `memfd` + `SCM_RIGHTS`. |
+| **`down-mediad`** | Video/media decode & playback (`Tier 2`) | Isolated process with strict cgroup `memory.max`; passes decoded video frames via `SCM_RIGHTS` FD passing to `down-displayd` and audio to `down-audiod`. |
+| **`down-settingsd`** | Persistent settings store (`Tier 1`/`2`) | `AF_UNIX` `SOCK_SEQPACKET` request/response + atomic temp-file + `fsync` writes. |
+| **`down-appd`** | Application lifecycle launcher (`Tier 2`) | Launches sandboxed apps (`CONFIG_NAMESPACES=y`, `CONFIG_SECCOMP=y`, `CONFIG_MEMCG=y`) via `down-svcmgr` or sub-cgroups. |
+| **`down-tv-ui`** | Primary TV user interface (`Tier 2`) | Starts as soon as `down-displayd` and `down-inputd` signal `READY=1`; independent of slow network DHCP. |
