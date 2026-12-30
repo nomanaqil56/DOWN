@@ -66,10 +66,21 @@
 
 ---
 
+### Milestone 3.3.3C: Cgroup v2 Process Containment — Architecture & Engineering Specification (Design Submitted 2026-12-30; Implementation Deferred to 3.3.3D)
+- Audited actual Linux `6.18.7` kernel configuration (`board/qemu/aarch64-virt/linux.config`, `kernel/cgroup/cgroup.c`, `fs/kernfs/file.c`), Buildroot `.config` / `/etc/fstab` / `/etc/inittab`, and live QEMU runtime interfaces: confirmed compiled cgroup v2 support (`CONFIG_CGROUPS=y`, `CONFIG_MEMCG=y`, `CONFIG_CGROUP_SCHED=y`/`CONFIG_FAIR_GROUP_SCHED=y` weight-only, `cgroup.kill`, `cgroup.events` `EPOLLPRI`/`EPOLLERR`), while confirming `/sys/fs/cgroup` is unmounted (`# BR2_PACKAGE_CGROUPFS_V2_MOUNT is not set`), `# CONFIG_CFS_BANDWIDTH is not set` (no `cpu.max`), `# CONFIG_CGROUP_PIDS is not set` (no `pids.max`), and `# CONFIG_USER_NS is not set`.
+- Authored [`docs/architecture/cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md) and [ADR-0004](file:///D:/DOWN/PROJECT/docs/decisions/0004-cgroup-v2-containment.md), plus updated supervision/manager/budget specifications across [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), and [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md):
+  - Root-owned no-internal-process hierarchy `/sys/fs/cgroup/down/{manager,services/<SERVICE_ID>}` isolating `down-svcmgr`, pre-`'G'` `cgroup.procs` placement + 4-part readback verification, non-root anti-escape analysis (honestly bounding `USER=root`), `cgroup.kill` + `cgroup.events` `EPOLLPRI` + empty `cgroup.procs` + atomic `rmdir` termination gates, staged controller rollout (containment before limits), `down-svcmgr/src/cgroup.rs` module architecture, 20-case A–T host/QEMU test matrix, and BusyBox PID 1 fallback coexistence.
+- **Specification-only milestone**: No Rust code, Buildroot package, `/etc/fstab`, BusyBox init script, or kernel configuration was modified; existing Phase 1 quarantine safeguards remain untouched pending review and Milestone 3.3.3D implementation.
+
+---
+
 ## Next Up
 
-### Milestone 3.3.3C+: Cgroup v2 & `down-init` Coexistence
-- Implement verified cgroup v2 containment (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation), plus gated `init=/usr/bin/down-init` QEMU acceptance and BusyBox recovery tests before replacing `/sbin/init`.
+### Milestone 3.3.3D: Cgroup v2 Process Containment Implementation & QEMU Verification *(Pending M3.3.3C Approval)*
+- Implement [`cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md) (`system/down-svcmgr/src/cgroup.rs`, `EventMask::PRI` in `down-runtime`, `/sys/fs/cgroup` mount integration, Stage 1 containment-only hierarchy, 20-case A–T host fault-injection & live QEMU descendant-escape verification) before migrating non-root daemons and unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation under BusyBox PID 1.
+
+### Milestone 3.3.4: `down-init` PID 1 Coexistence & Staged Acceptance
+- Implement `down-init` and validate gated `init=/usr/bin/down-init` QEMU acceptance and BusyBox `/sbin/init` recovery tests before switching `/sbin/init`.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

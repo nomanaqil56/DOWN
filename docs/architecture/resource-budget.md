@@ -1,7 +1,7 @@
 # DOWN Resource Budget & Measurement Strategy
 
-- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B / 3.3.3A / 3.3.3B — Core Services Resource Baseline & Measurement Strategy
-- **Important**: Baseline figures below include directly measured target ARM64/QEMU data for `down-info`, `down-logd`, `down-svcmgr`, and `down-healthd`. Unimplemented components (`down-init`, `down-logd` in-memory ring buffer, cgroup v2 enforcement) and unmeasured future totals remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked in QEMU. See [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md), [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6, and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for bounded allocations across core daemons.
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B / 3.3.3A / 3.3.3B / 3.3.3C — Core Services Resource Baseline & Measurement Strategy
+- **Important**: Baseline figures below include directly measured target ARM64/QEMU data for `down-info`, `down-logd`, `down-svcmgr`, and `down-healthd`. Unimplemented components (`down-init`, `down-logd` in-memory ring buffer, cgroup v2 process containment and memory/CPU controllers specified in [`cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md)) and unmeasured future totals remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked in QEMU. See [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md), [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6, and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for bounded allocations across core daemons.
 
 ## 1. Measured Current Baseline (Milestones 3.1 – 3.3.3B)
 
@@ -48,14 +48,9 @@ All aggregate/future daemon budgets below remain **design budgets (proposed, not
    - `down-healthd` wakes via a single `timerfd` (`10s` default) rather than busy loops or 100ms timers.
 3. **Hard `tmpfs` Caps**: Because `/run` and `/tmp` are RAM-backed `tmpfs` mounts (`/etc/fstab`), `down-logd` MUST enforce strict size-based log rotation (`<= 512 KiB`) so log storms cannot consume system RAM.
 4. **Shared `libc.so.6` + Size-Optimized Rust Compilation**: Keeping dynamic linking with `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) avoids duplicating `1.6 MiB` of static libc inside every binary and maximizes shared read-only page mappings in RAM.
-5. **Cgroup v2 Memory Ceilings (Future Enforcement — Not Yet Active)**:
-   - While kernel `6.18.7` compiles in `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y`, kernel build flags alone do **not** provide usable cgroup v2 memory limits (currently `/sys/fs/cgroup` is not mounted in `/etc/fstab` or `/etc/inittab`).
-   - Enforcing per-service limits is a **future implementation task** requiring all of the following prerequisites:
-     1. Kernel cgroup v2 and memory controller support (`CONFIG_CGROUPS=y`, `CONFIG_MEMCG=y`).
-     2. Mounting the unified cgroup v2 filesystem (`mount -t cgroup2 none /sys/fs/cgroup`).
-     3. Confirming `+memory` availability in `/sys/fs/cgroup/cgroup.controllers` and activating `+memory` in `cgroup.subtree_control` along the parent hierarchy.
-     4. Granting `down-svcmgr` appropriate privileges (`root` or delegated subtree ownership) to create service cgroups, assign PIDs via `cgroup.procs`, and configure limits.
-     5. Runtime verification in QEMU that `memory.current`, `memory.high`, and `memory.max` are readable and actively enforce throttling/OOM containment.
+5. **Cgroup v2 Containment & Staged Controllers (Specified M3.3.3C — Deferred Implementation)**:
+   - Empirical Linux `6.18.7` kernel inspection (`board/qemu/aarch64-virt/linux.config`) shows `CONFIG_CGROUPS=y`, `CONFIG_MEMCG=y`, `CONFIG_CGROUP_SCHED=y`, and `CONFIG_FAIR_GROUP_SCHED=y` (`cpu.weight` only), while **`# CONFIG_CFS_BANDWIDTH is not set`** (`cpu.max` unavailable) and **`# CONFIG_CGROUP_PIDS is not set`** (`pids.max` / `pids.current` unavailable). Currently `/sys/fs/cgroup` is unmounted (`# BR2_PACKAGE_CGROUPFS_V2_MOUNT is not set`).
+   - Per [`cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md) and [ADR-0004](file:///D:/DOWN/PROJECT/docs/decisions/0004-cgroup-v2-containment.md), rollout separates **process containment** (Stage 1: `/sys/fs/cgroup/down/{manager,services/<id>}`, `cgroup.procs`, `cgroup.kill`, `cgroup.events`, needing zero `subtree_control` controllers), **resource accounting** (Stage 2: read-only `+memory`/`+cpu` observation), and **enforcement** (Stage 3: **PROPOSED / NOT MEASURED** limits such as `memory.high` = `4 MiB` for core non-root daemons and hard `memory.max` + `memory.oom.group=1` for `down-mediad`/`down-appd` after QEMU benchmarking). Future `cpu.max` or `pids.max` caps require enabling `CONFIG_CFS_BANDWIDTH=y` and `CONFIG_CGROUP_PIDS=y` in a future kernel configuration update.
 6. **Zero Unnecessary Dependencies**: Core crates restrict dependencies to Rust `std` and direct glibc `extern "C"` FFI (`down-runtime/src/ffi.rs`, zero third-party Cargo dependencies, verified offline in Milestone 3.3.1A).
 
 ## 4. Measurement Methodology (Mandatory Before Optimization Claims)
