@@ -64,7 +64,7 @@
 | **`Stopped`** | Clean terminal inactive state after requested stop (`Stopping`) or clean exit (`exit(0)`) under `never` / `on-failure`. No automatic timer running. | No | No |
 | **`Failed`** | Abnormal termination (spawn/`exec` error, non-zero exit, signal kill, startup timeout, watchdog miss, or unexpected `exit(0)` under `always` policy). Transient evaluation state before `Restarting`, `Quarantined`, or `Stopped`. | No | No |
 | **`Restarting`** | Eligible failure waiting for bounded exponential backoff (`RESTART_DELAY`) before returning to `Queued`. Cancelled immediately on `STOP` or shutdown. | No | No |
-| **`Quarantined`** | Burst limit exceeded (`> RESTART_LIMIT` failures inside `RESTART_WINDOW`). Automatic restarts halted (`0%` CPU). Requires explicit `RESET` / `START` RPC to clear. | No | No |
+| **`Quarantined`** | Halted cleanly (`0%` CPU): either burst limit exceeded (`> RESTART_LIMIT` failures inside `RESTART_WINDOW`) **or** crash recovery halted fail-closed on uncertain socket/descendant ownership (`[PID_RECYCLED_SOCKET_UNCERTAIN]`, `[STALE_SOCKET_OWNERSHIP_UNCERTAIN]`, `[CORRUPT_STATE_META]`, `[UNOWNED_MANAGED_SOCKET]`). Requires operator inspection & explicit `RESET` / `START` RPC to clear. | No | No |
 
 ### 4.2 State-Transition Diagram
 
@@ -106,7 +106,7 @@
 | From | Event / Trigger | To | Responsible Action | Invalid Transition Handling |
 | :--- | :--- | :--- | :--- | :--- |
 | `Inactive` | Boot auto-start / `START` RPC | `Queued` | Enqueue for dependency check | Ignore `STOP`/`RESET` (return idempotent `OK` or `InvalidState`) |
-| `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Confirm clean state/sockets (fail-closed on unowned `MANAGED_SOCKET`), persist `PHASE=launching`, `fork` + write `PHASE=forked` before `gate_pipe` release | Reject `READY=1` (no PID confirmed yet); abort fail-closed if `.meta` fails |
+| `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Confirm clean state/sockets (fail closed -> `Quarantined` if `MANAGED_SOCKET` ownership uncertain), persist `PHASE=launching`, `fork` + write `PHASE=forked` before `gate_pipe` release | Reject `READY=1` (no PID confirmed yet); abort fail-closed if `.meta` fails |
 | `Queued` | `STOP` / shutdown / hard dep `Quarantined` | `Stopped` / `Inactive` | Cancel queued launch cleanly | — |
 | `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, atomically upgrade `.meta` to `PHASE=running` (fail closed `Stopping -> Failed` on `.meta` error), arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
 | `Starting` | `exec_pipe` `errno` or premature `SIGCHLD` reap | `Failed` | Close `exec_rd`/pipes cleanly, log error, evaluate restart policy | Never leave descriptors or zombie PIDs behind |

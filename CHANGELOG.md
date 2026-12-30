@@ -2,6 +2,13 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Stale-Recovery Hardening] - 2026-12-30
+
+### Changed (Documentation-Only Fail-Closed Recovery Fix — `down-svcmgr` Not Yet Implemented)
+- **Fail-Closed Case G & Absent-PID Recovery**: Redesigned Case G (recycled PID / `starttime` mismatch) and absent-PID branches in Cases C/D/E across [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/decisions/0003-service-manager-design.md`](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md) so PID absence or `starttime` mismatch proves **only** that the original main PID is no longer present, never that `setsid()`/`setpgid()` descendants exited or `MANAGED_SOCKET` is unowned.
+- **Socket Retention & Quarantine on Uncertain Ownership**: When `MANAGED_SOCKET` exists on disk without a verified live `(PID, STARTTIME)` owner (absent PID, recycled PID, missing `.meta`, or corrupt `.meta`), `down-svcmgr` never signals mismatched PIDs, never guesses processes via `comm`/`cmdline`, retains both the socket path and `.meta`, reports an explicit error (`[PID_RECYCLED_SOCKET_UNCERTAIN]`, `[STALE_SOCKET_OWNERSHIP_UNCERTAIN]`, `[CORRUPT_STATE_META]`, or `[UNOWNED_MANAGED_SOCKET]`), transitions the unit to `Quarantined`, and refuses replacement launch.
+- **Explicit Phase 1 Proof Boundaries**: Distinguished all five recovery conditions (verified live PID, main PID absent, PID recycled, socket absent, socket present with unknown ownership), explained why live orphaned survivors reparented to PID 1 must be observed via `pidfd_open`/`/proc` rather than `waitpid`, and kept cgroup v2 process-tree containment deferred.
+
 ## [Milestone 3.3.2A Final Hardening] - 2026-12-30
 
 ### Changed (Documentation-Only Launch-Recovery Hardening — `down-svcmgr` Not Yet Implemented)

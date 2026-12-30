@@ -72,8 +72,8 @@ MANAGED_SOCKET=/run/down/healthd.sock
 
 ### 3.1 Startup & Boot Parallelism (Avoiding Boot Slowdowns)
 1. **Socket Pre-Creation & Lifecycle Ownership (Zero-Wait IPC)**: `down-svcmgr` (future Milestone 3.3.2+) will own the `root`-only `/run/down/` directory, pre-clean or reset stale entries under controlled supervisor lifecycle states (because `down-runtime` and `down-logd` never auto-unlink paths on bind or `Drop`), and pre-bind critical early sockets (such as `/run/down/log.sock` if configured, or spawn `down-logd` first in Tier 0) so services can open log/control channels without retry sleep loops. (`down-logd` itself creates missing parent directories when permitted and emits `READY=1` after bind + log open, and `STOPPING=1` after flushing/closing logs on `SIGTERM`/`SIGINT`.)
-2. **Parallel Tier Execution**: Once a dependency node enters `Running`, `down-svcmgr` immediately spawns **all** unblocked dependents in parallel rather than executing serial `rcS` shell scripts (`S01...`, `S40network`, `S50crond`).
-3. **Decoupling Critical Path from Slow I/O**: Long-running network setup (`udhcpc` / `down-netd`) uses `type=simple` or signals `READY=1` once interface monitoring starts rather than blocking `down-tv-ui` waiting for an upstream DHCP lease.
+2. **Parallel Tier Execution**: Once a dependency node enters `Ready` (or `READINESS_MODE=none` confirms `execve()`), `down-svcmgr` immediately queues **all** unblocked dependents concurrently rather than executing serial `rcS` shell scripts (`S01...`, `S40network`, `S50crond`).
+3. **Decoupling Critical Path from Slow I/O**: Long-running network setup (`udhcpc` / `down-netd`) uses `READINESS_MODE=none` or signals `READY=1` once interface monitoring starts rather than blocking `down-tv-ui` waiting for an upstream DHCP lease.
 
 ### 3.2 Initialization (`Starting` -> `Running`)
 1. `down-svcmgr` persists provisional `/run/down/state/<SERVICE_ID>.meta` (`PHASE=launching`) **before** `fork()`, fails closed if `MANAGED_SOCKET` exists unowned or `.meta` write fails, creates `stdout`, `stderr`, `exec_pipe`, and `gate_pipe` via `pipe2(..., O_CLOEXEC)` with `O_NONBLOCK` **only** on manager read ends, calls single-threaded `fork()` with pre-resolved UID/GIDs, atomically records `PHASE=forked` (`PID`, `PGID`, `STARTTIME`) **before** releasing `gate_pipe` (`'G'`) for `execve()`, monitors `exec_pipe` asynchronously in `Epoll` (`EXEC_CONFIRM_TIMEOUT`), and upgrades `.meta` -> `PHASE=running` upon `exec_pipe` `EOF` (see [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md)).
@@ -88,7 +88,8 @@ MANAGED_SOCKET=/run/down/healthd.sock
 - `down-svcmgr` monitors child liveness passively through `signalfd(SIGCHLD)` and forwards child `stdout`/`stderr` read ends (`O_NONBLOCK`, bounded `<= 4 KiB` read quantum per wake, fixed `512 B` stream buffers, nonblocking `MSG_DONTWAIT` to `/run/down/log.sock` with drop counters on saturation) — **zero polling**.
 
 ### 3.4 Failure & Crash Handling
-- **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes so Rust panic messages reach `down-logd`. Direct-child `PR_SET_PDEATHSIG` and `-pgid` containment apply only to cooperative non-`setsid()` children in Phase 1; grandchildren escaping via `setsid()`/`setpgid()` require future cgroup v2 containment.
+- **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes (with dropped-output counters exposed in `STATUS`) so Rust panic messages reach `down-logd`. Direct-child `PR_SET_PDEATHSIG` and `-pgid` containment apply only to cooperative non-`setsid()` children in Phase 1; grandchildren escaping via `setsid()`/`setpgid()` require future cgroup v2 containment.
+- **Fail-Closed Stale Recovery**: On manager crash/restart, PID absence or `starttime` mismatch proves only main-PID exit (never descendant termination); if `MANAGED_SOCKET` still exists on disk when the original PID is gone/recycled or `.meta` is missing/corrupt, `down-svcmgr` retains both socket and metadata, quarantines the unit (`Quarantined`), and never kills by `/proc` cmdline or starts duplicate instances.
 - **Event Emission**: Logs `SERVICE_FAILED name=<svc> pid=<pid> exit=<code|sig>` to `down-logd` and notifies `down-healthd` status queries.
 
 ### 3.5 Restart Policies & Crash-Loop Protection
@@ -96,14 +97,14 @@ MANAGED_SOCKET=/run/down/healthd.sock
 - **`on-failure`**: Restarts on non-zero exit code, signal termination, startup timeout, or watchdog expiry; does not restart on clean `exit(0)`.
 - **`always`**: Restarts on any exit except explicit administrator `stop`.
 - **Backoff & Burst Guard**:
-  - Backoff doubles each consecutive failure starting at `restart_delay_ms` (e.g., `250ms -> 500ms -> 1s -> 2s -> 4s`, capped at `5s`).
-  - If failures exceed `burst_limit` (default `5`) within `burst_window_s` (default `30s`), `down-svcmgr` halts automatic restarts, moves the unit to `Quarantined`, logs a `CRITICAL`/`ERROR` alert, and frees CPU from fork-bomb loops.
-  - A successful continuous run past `burst_window_s` resets the failure counter.
+  - Backoff doubles each consecutive failure starting at `RESTART_DELAY` (e.g., `250ms -> 500ms -> 1s -> 2s -> 4s`, capped at `5s`).
+  - If failures exceed `RESTART_LIMIT` (default `5`) within `RESTART_WINDOW` (default `30s`), `down-svcmgr` halts automatic restarts, moves the unit to `Quarantined`, logs a `CRITICAL`/`ERROR` alert, and frees CPU from fork-bomb loops.
+  - A successful continuous run past `RESTART_WINDOW` resets the failure counter.
 
 ### 3.6 Graceful Shutdown
-1. On `SIGTERM` / `SIGINT` (from BusyBox `rcK`, `down-init`, or `downctl shutdown`), `down-svcmgr` transitions to `StoppingSystem`.
+1. On `SIGTERM` / `SIGINT` (from BusyBox `rcK`, `down-init`, or `downctl shutdown`), `down-svcmgr` enters shutdown.
 2. Services are signaled (`SIGTERM`) in **reverse topological dependency order** (`down-tv-ui` / `down-mediad` before `down-displayd` / `down-healthd`; `down-logd` stopped last).
-3. Each stopping service gets `stop_timeout_ms` (default `2000ms`, tracked via `timerfd`).
+3. Each stopping service gets `STOP_TIMEOUT` (default `2000ms`, tracked via multiplexed `TimerFd`).
 4. Services failing to exit within `STOP_TIMEOUT` receive `SIGKILL` (`pidfd_send_signal` + `-pgid`) with a bounded reap window so uninterruptible or `setsid()`-escaped descendants cannot hang system shutdown forever.
 5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics (including dropped-log summaries) flush cleanly before `umount` / `poweroff`.
 
