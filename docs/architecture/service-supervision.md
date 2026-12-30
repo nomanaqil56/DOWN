@@ -14,33 +14,39 @@
 | **Process group isolation (`setpgid(0, 0)`)** | Explicit in child before `execve` (plus parent call to prevent races). *(Does not confine `setsid()` escapes; see Section 2.)* | Supported (`POSIX_SPAWN_SETPGROUP`). | Both capable |
 | **Direct-child parent-death signal (`PR_SET_PDEATHSIG`)** | Best-effort `SIGTERM` for the **direct** child process when manager exits; **does not propagate across `fork()` to descendants**. | Not available in `posix_spawnattr_t`. | **`fork` + `execve`** |
 | **FD sanitization & `stdout`/`stderr` pipes** | Created with `pipe2(..., O_CLOEXEC)`; parent marks **read ends only** `O_NONBLOCK` so child `stdout`/`stderr` stay normal blocking FDs after `dup2` (read ends remain `CLOEXEC`). | Supports `dup2`, but lacks privilege drop & `PDEATHSIG`. | **`fork` + `execve`** |
-| **Memory & safety constraints** | Zero heap allocations in child between `fork()` and `execve()` (paths/args/envs/UIDs pre-resolved in parent); `O_CLOEXEC` exec error pipe monitored asynchronously in `Epoll`. | Slightly lower peak VM reservation without `COW` page table duplicate (`vfork`). | **`fork` + `execve`** (safe because `down-svcmgr` is strictly single-threaded) |
+| **Memory & safety constraints** | Zero heap allocations in child between `fork()` and `execve()` (paths/args/envs/UIDs pre-resolved in parent); provisional `/run/down/state/<SERVICE_ID>.meta` + `gate_pipe` prevents `execve()` without tracked PID/starttime; `O_CLOEXEC` exec error pipe monitored asynchronously in `Epoll`. | Slightly lower peak VM reservation without `COW` page table duplicate (`vfork`). | **`fork` + `execve`** (safe because `down-svcmgr` is strictly single-threaded) |
 
-### 1.1 Exact Launch Sequence (`Queued -> Starting -> Running`, Nonblocking & Bounded)
+### 1.1 Exact Launch Sequence (`Queued -> Starting -> Running`, Two-Phase Registration)
 
-`down-svcmgr` **never blocks** its main event loop waiting for a child's `exec_pipe`.
+`down-svcmgr` **never blocks** its main event loop waiting for a child's `exec_pipe`, and never lets a managed binary call `execve()` before `(PID, PGID, STARTTIME)` is persisted under `/run/down/state/`. *(Note honestly: `fork()`, `execve()`, and `renameat()` across `/run/down/state/` cannot be made a single kernel transaction under POSIX; the `gate_pipe` handshake minimizes the untracked-child crash window rather than claiming multi-syscall atomicity.)*
 
 1. **Parent Pre-Launch Preparation (Zero post-fork allocations or NSS lookups)**:
-   - Pre-resolved UID/GID (`USER`/`GROUP` looked up at manifest load), `EXEC` canonical path, `ARGV` array, and sanitized minimal `ENVP` array (`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `DOWN_SERVICE=<id>`, `NOTIFY_SOCKET=/run/down/notify.sock`, `DOWN_LOG_SOCKET=/run/down/log.sock`).
-   - Verify no tracked surviving `(pid, starttime)` instance exists and clean declared `MANAGED_SOCKET` paths under `/run/down/` (see Section 2.1 and [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md)).
-   - Create `stdout`, `stderr`, and `exec_pipe` using **`pipe2(&mut fds, O_CLOEXEC)`** (default blocking mode). Apply `fcntl(fd, F_SETFL, flags | O_NONBLOCK)` **strictly to the parent's read ends** (`stdout_rd`, `stderr_rd`, `exec_rd`), leaving all child write ends **blocking**. Open `/dev/null` for `stdin`.
-2. **`fork()`**:
+   - Pre-resolve UID/GID (`USER`/`GROUP` loaded in parent), canonical `EXEC`, `ARGV`, and minimal `ENVP` (`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `DOWN_SERVICE=<id>`, `NOTIFY_SOCKET=/run/down/notify.sock`, `DOWN_LOG_SOCKET=/run/down/log.sock`).
+   - Run pre-launch state & socket gate (see Section 2.1): confirm no untracked `MANAGED_SOCKET` conflict exists (`[UNOWNED_MANAGED_SOCKET]` fails closed) and confirm any tracked `.meta` survivor has stopped and been cleaned cleanly.
+   - Persist provisional state **`PHASE=launching`** atomically to `/run/down/state/<SERVICE_ID>.meta` via `.tmp` + `renameat` (see Section 2.1). **Fail-closed**: if creating/renaming `PHASE=launching` fails, abort launch **before** `fork()`, transition `Starting -> Failed`, and spawn zero child processes.
+   - Clean declared `MANAGED_SOCKET` under `/run/down/` dirfd (`unlinkat`) if authorized by completed unit lifecycle (never on missing `.meta` conflict).
+   - Create `stdout`, `stderr`, `exec_pipe`, and `gate_pipe` using **`pipe2(&mut fds, O_CLOEXEC)`** (default blocking mode). Apply `fcntl(fd, F_SETFL, flags | O_NONBLOCK)` **strictly to the parent's read ends** (`stdout_rd`, `stderr_rd`, `exec_rd`), leaving all child write ends and `gate_pipe` blocking. Open `/dev/null` for `stdin`.
+2. **`fork()` & `gate_pipe` Barrier**:
    - **In Child (`pid == 0`, strict async-signal-safe syscalls only)**:
      - Reset signal mask (`pthread_sigmask(SIG_SETMASK, &empty, NULL)`) and default dispositions so manager-blocked `SIGTERM`/`SIGINT`/`SIGCHLD` never propagate blocked to services.
      - Isolate process group: `setpgid(0, 0)`.
      - Set best-effort direct-child parent-death signal: `prctl(PR_SET_PDEATHSIG, SIGTERM)` followed immediately by `if getppid() != mgr_pid { _exit(127); }` to close the pre-`prctl` parent-exit race (this applies only to this direct child, not its future descendants).
-     - Duplicate `/dev/null` -> `0`, blocking `stdout_wr` -> `1`, blocking `stderr_wr` -> `2` (clearing `FD_CLOEXEC` only on FDs `0`/`1`/`2`); close parent pipe ends and any extra FDs > `2` except `exec_wr` (`FD_CLOEXEC`).
+     - Wait on the `1`-byte launch gate: `read(gate_rd, &byte, 1)` **before** calling `execve()`. If `down-svcmgr` died before writing `'G'`, `gate_rd` returns `0` (`EOF`) or error -> child immediately calls `_exit(127)` **without executing the service binary or binding sockets**.
+     - Close `gate_rd` (`O_CLOEXEC`), duplicate `/dev/null` -> `0`, blocking `stdout_wr` -> `1`, blocking `stderr_wr` -> `2` (clearing `FD_CLOEXEC` only on FDs `0`/`1`/`2`); close parent pipe ends and any extra FDs > `2` except `exec_wr` (`FD_CLOEXEC`).
      - Apply pre-resolved supplementary groups + `gid` + `uid` **before** `execve` (`setgroups` -> `setgid` -> `setuid` when non-root; write `errno` to `exec_wr` and `_exit(127)` on failure).
      - Execute `execve(exec_ptr, argv_ptr, envp_ptr)`. On failure return, write 4-byte `errno` to `exec_wr` and `_exit(127)`.
-   - **In Parent (`pid > 0`, purely asynchronous completion)**:
-     - Close child-side write ends (`stdout_wr`, `stderr_wr`, `exec_wr`) immediately in parent.
+   - **In Parent (`pid > 0`, synchronous micro-registration + asynchronous exec wait)**:
+     - Close child-side write ends (`stdout_wr`, `stderr_wr`, `exec_wr`, and `gate_rd`) immediately in parent.
      - Call `setpgid(pid, pid)` (ignoring `EACCES`/`ESRCH` if child already `setpgid`/`execve`d) and optional `pidfd = pidfd_open(pid, PIDFD_NONBLOCK)` (`SYS_pidfd_open = 434` on ARM64 Linux `6.18.7`).
+     - Read `/proc/<pid>/stat` field 22 (`starttime` — assigned by Linux at `fork()` and **preserved unchanged across `execve()`**) and atomically upgrade `/run/down/state/<SERVICE_ID>.meta` -> **`PHASE=forked`** with `PID=<pid>`, `PGID=<pid>`, `STARTTIME=<starttime>`.
+     - **Fail-closed on `PHASE=forked` failure**: If reading `starttime` or renaming `.meta` fails, **do NOT send `'G'`** — close `gate_wr`, `SIGKILL pid`, wait/reap `pid`, clean `.meta`, and transition **`Starting -> Failed`**.
+     - Only after `PHASE=forked` succeeds on disk: write `1` byte `'G'` into `gate_wr` and close `gate_wr` (releases child toward `execve()`).
      - Register `exec_rd`, `stdout_rd`, and `stderr_rd` in `Epoll` (`EventMask::IN | EventMask::HUP | EventMask::ERR`), arm a bounded launch-confirmation deadline (`EXEC_CONFIRM_TIMEOUT_MS = 2000` default) on the single multiplexed `TimerFd`, and **return immediately to `epoll_wait()`** so all other services, timers, signals, and IPC clients remain responsive.
 3. **Four Asynchronous Exec-Confirmation Outcomes**:
-   - **Outcome A (`exec_rd` reaches `EOF`, `0` bytes read)**: Kernel closed `exec_wr` via `FD_CLOEXEC` on successful `execve()`. Unregister/close `exec_rd`, clear `exec_deadline`, record `/run/down/state/<SERVICE_ID>.meta` (`pid`, `/proc/<pid>/stat` field 22 `starttime`), and transition **`Starting -> Running`** (or straight to **`Ready`** when `READINESS_MODE=none`), arming `START_TIMEOUT` for `notify` units.
-   - **Outcome B (`exec_rd` returns 4-byte `errno`)**: Pre-exec setup or `execve()` failed. Log `errno`, unregister/close `exec_rd`, attempt nonblocking `waitpid(pid, &st, WNOHANG)` (if reaped, close `stdout_rd`/`stderr_rd` and clear `pidfd`/`pid`; otherwise wait for `SIGCHLD`), and transition **`Starting -> Failed`**.
-   - **Outcome C (Premature `SIGCHLD` arrives while `Starting` before `exec_rd` settles)**: `waitpid` reaps `pid`; parent unregisters/closes `exec_rd`, drains and closes `stdout_rd`/`stderr_rd`, closes `pidfd`, cancels `exec_deadline`, clears `unit.pid`, and moves **`Starting -> Failed`**.
-   - **Outcome D (`EXEC_CONFIRM_TIMEOUT_MS` expires while still `Starting`)**: Child stalled between `fork()` and `execve()`. Parent cancels `exec_deadline`, closes `exec_rd` after unregistering from `Epoll`, sends `SIGKILL` (`pidfd_send_signal` and `-pgid` fallback), and transitions **`Starting -> Stopping`** (retaining `unit.pid`, `pidfd`, and `stdout_rd`/`stderr_rd` until `SignalFd(SIGCHLD)` + `waitpid(-1, WNOHANG)` completes reaping -> **`Failed`**). No descriptor is leaked, and no replacement child can spawn before `unit.pid` is reaped.
+   - **Outcome A (`exec_rd` reaches `EOF`, `0` bytes read)**: Kernel closed `exec_wr` via `FD_CLOEXEC` on successful `execve()`. Unregister/close `exec_rd`, clear `exec_deadline`, and atomically upgrade `/run/down/state/<SERVICE_ID>.meta` -> **`PHASE=running`** (`GENERATION`, `PID`, `PGID`, `STARTTIME`). *(Fail-closed: if updating `PHASE=running` fails, stop `unit.pid` cleanly `Starting -> Stopping -> Failed` rather than running with broken state persistence.)* Otherwise transition **`Starting -> Running`** (or straight to **`Ready`** when `READINESS_MODE=none`), arming `START_TIMEOUT` for `notify` units.
+   - **Outcome B (`exec_rd` returns 4-byte `errno`)**: Pre-exec setup or `execve()` failed. Log `errno`, unregister/close `exec_rd`, attempt nonblocking `waitpid(pid, &st, WNOHANG)` (if reaped, close `stdout_rd`/`stderr_rd`, clear `pidfd`/`pid`, clean `MANAGED_SOCKET` + `.meta`; otherwise await `SIGCHLD`), and transition **`Starting -> Failed`**.
+   - **Outcome C (Premature `SIGCHLD` arrives while `Starting` before `exec_rd` settles)**: `waitpid` reaps `pid`; parent unregisters/closes `exec_rd`, drains and closes `stdout_rd`/`stderr_rd`, closes `pidfd`, cancels `exec_deadline`, cleans `MANAGED_SOCKET` then `.meta`, clears `unit.pid`, and moves **`Starting -> Failed`**.
+   - **Outcome D (`EXEC_CONFIRM_TIMEOUT_MS` expires while still `Starting`)**: Child stalled between `fork()` and `execve()`. Parent cancels `exec_deadline`, closes `exec_rd` after unregistering from `Epoll`, sends `SIGKILL` (`pidfd_send_signal` and `-pgid` fallback), and transitions **`Starting -> Stopping`** (retaining `PHASE=forked` `.meta`, `unit.pid`, `pidfd`, and `stdout_rd`/`stderr_rd` until `SignalFd(SIGCHLD)` + `waitpid(-1, WNOHANG)` completes reaping -> clean `MANAGED_SOCKET` + remove `.meta` -> **`Failed`**). No descriptor is leaked, and no replacement child can spawn before `unit.pid` is reaped.
 
 ### 1.2 Child `stdout`/`stderr` Forwarding, Saturation & Drop Accounting
 
@@ -63,7 +69,7 @@ Because child write ends remain **blocking** while parent `stdout_rd`/`stderr_rd
         lookup active service by pid (ignore untracked grandchildren reaped via subreaper)
         drain remaining bytes from stdout_rd/stderr_rd (up to bounded final cap) into down-logd
         unregister/close stdout_rd/stderr_rd/exec_rd and pidfd immediately AFTER waitpid reaps pid
-        clear /run/down/state/<SERVICE_ID>.meta if active PID matches
+        unlink declared MANAGED_SOCKET under /run/down/ FIRST, THEN remove /run/down/state/<SERVICE_ID>.meta
         handle_child_exit(unit, status)
     ```
 - **PID Reuse Protection**:
@@ -78,18 +84,39 @@ Because child write ends remain **blocking** while parent `stdout_rd`/`stderr_rd
     - Phase 1 relies purely on cooperative non-daemonizing services (`setpgid(0, 0)` + `PR_SET_CHILD_SUBREAPER` + `pidfd`), accepting explicitly that uncooperative daemons calling `setsid()` cannot be reliably contained or killed as a tree in Phase 1.
     - Reliable process-tree containment (`cgroup.procs`, atomic `cgroup.kill`, subtree accounting, and `memory.high`/`memory.max`) **requires cgroup v2**, which remains **explicitly deferred** until `/sys/fs/cgroup` cgroup2 mounting, controller activation (`+memory` in `cgroup.subtree_control`), manager delegation permissions, and QEMU runtime verification are completed (see [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md)).
 
-### 2.1 Manager Crash Recovery, BusyBox PID 1 Role & Surviving Process Detection
+### 2.1 Launch-Registration Protocol, Crash Recovery (Cases A–I) & Honest Windows
 
-- **What BusyBox PID 1 Recovers After `down-svcmgr` Crashes**:
-  - Because `down-svcmgr` runs under BusyBox `/sbin/init` (not as PID 1), a `down-svcmgr` crash never panics the kernel.
-  - BusyBox PID 1 immediately adopts orphaned descendants (preventing `<defunct>` zombies), preserves interactive root recovery via `getty` on `console`, and performs final system `SIGTERM`/`SIGKILL` across remaining userspace during `rcK`/reboot. BusyBox does **not**, however, interpret `/etc/down/services/` manifests or restart crashed services individually.
-- **How a Restarted `down-svcmgr` Detects Surviving Processes & Recovers Ownership**:
-  1. **Exclusive Lock**: Acquires `flock(LOCK_EX | LOCK_NB)` on `/run/down/svcmgr.lock` inside `root:root` `0755` `/run/down/`. Immediately unlinks stale manager sockets (`svcmgr.sock`, `notify.sock`) via `unlinkat` under `/run/down/` dirfd before binding fresh manager endpoints.
-  2. **PID + Starttime State Reconciliation (Preventing PID-Reuse Kill Hazards)**: During normal launch (`Starting -> Running`), `down-svcmgr` writes a small root-only (`0600`) metadata file `/run/down/state/<SERVICE_ID>.meta` recording `PID=<pid>\nSTARTTIME=<ticks>\nPGID=<pgid>\n`. Upon manager restart (before queueing units or unlinking any `MANAGED_SOCKET`):
-     - Reads each `/run/down/state/*.meta` file cleanly (`O_NOFOLLOW`, root-owned).
-     - Inspects live `/proc/<pid>/stat`: parses field 22 (`starttime`). Only if `/proc/<pid>/stat` exists **and** its `starttime` equals the recorded `STARTTIME` is that PID proven to be the **exact surviving process instance** (not a recycled PID!).
-     - Under conservative Phase 1 clean-recovery policy (since broken `stdout`/`stderr` pipes from the crashed manager cannot be re-attached cleanly without losing output/reap visibility), restarted `down-svcmgr` terminates that verified surviving instance (`SIGTERM` to `pid`/verified `-pgid` -> bounded `STOP_TIMEOUT` wait -> `SIGKILL` to verified `pid`), removes `<SERVICE_ID>.meta` once exited, and only **then** pre-cleans `MANAGED_SOCKET` via `unlinkat` before launching the clean DAG.
-     - If a surviving process changed session (`setsid()`) or spawned escaped grandchildren holding `MANAGED_SOCKET` *or* an untracked process already occupies a socket not matching any `.meta` file: if the path is not cleanable/safe or a subsequent bind triggers `AddrInUse` from an untracked live process, `down-svcmgr` reports `ERROR` and enters `Failed` rather than silently killing unverified PIDs.
+Because `/run` is RAM-backed `tmpfs` (`nosuid,nodev`), runtime state under `/run/down/state/` is **volatile by design and does not survive system reboot**; the recovery protocol protects against `down-svcmgr` crashes/restarts **within the same kernel boot**.
+
+#### Metadata Store & Atomic Update Rules
+- **Directory**: `/run/down/state/` owned by `root:root`, mode `0700`, opened via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` after acquiring `flock(LOCK_EX | LOCK_NB)` on `/run/down/svcmgr.lock`.
+- **Files**: `/run/down/state/<SERVICE_ID>.meta`, regular file (`mode 0600`), always opened with `O_NOFOLLOW`.
+- **Updates**: Written into `<SERVICE_ID>.meta.tmp` (`O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC`, mode `0600`) and swapped atomically onto `<SERVICE_ID>.meta` via `renameat(state_dirfd, tmp, state_dirfd, meta)`.
+- **Three Valid Phases**:
+  - `PHASE=launching`: Written **before** `fork()`. Fields: `SERVICE_ID`, `PHASE`, `GENERATION` (`u64`), `PARENT_MGR_PID`, `PARENT_MGR_STARTTIME`, `EXEC_PATH`, `MANAGED_SOCKET`, `STARTED_MONOTONIC_NS`. (Fail-closed before `fork()` on error.)
+  - `PHASE=forked`: Upgraded in parent immediately after `fork()` and **before writing `'G'` to `gate_pipe`**. Adds `PID=<pid>`, `PGID=<pgid>`, `STARTTIME=<proc_starttime>`.
+  - `PHASE=running`: Upgraded after `exec_pipe` `EOF`. Confirms live `execve()` tracking.
+- **Unlink Ordering Rule**: Upon child exit/reap, `down-svcmgr` cleans `MANAGED_SOCKET` (`unlinkat`) **first**, and removes `/run/down/state/<SERVICE_ID>.meta` **second**, so a manager crash during teardown preserves recovery evidence while the socket could still exist.
+
+#### What BusyBox PID 1 Recovers vs. What Restarted `down-svcmgr` Must Handle
+- BusyBox PID 1 adopts orphaned processes after `down-svcmgr` crashes, reaps zombies, preserves `getty` root console recovery, and handles full-system teardown during `rcK`, but does **not** manage unit DAGs or `/run/down/` sockets.
+- A restarted `down-svcmgr` acquires `flock(svcmgr.lock)`, cleans its own `svcmgr.sock` and `notify.sock`, and scans `/run/down/state/` + `/run/down/` applying **exact recovery rules** (never killing by executable name/`cmdline`, and never silently spawning duplicates when ownership is uncertain):
+
+| Case | Condition Observed on Restart or Runtime | Required Recovery / Failure Behavior |
+| :--- | :--- | :--- |
+| **A. Manager crashed before `fork()`** | `.meta` is `PHASE=launching` (no `PID`); `fork()` never ran. | Remove `PHASE=launching` `.meta`. Normal pre-start check runs: if `MANAGED_SOCKET` is absent, start cleanly; if an unexpected `MANAGED_SOCKET` already exists without tracked ownership, fail closed (**Case H**). |
+| **B. Manager crashed immediately after `fork()` (before `PHASE=forked`)** | `.meta` is still `PHASE=launching` (no `PID`). `gate_pipe` closed on manager death -> child sees `EOF` (plus best-effort `PR_SET_PDEATHSIG`) and exits `_exit(127)` **before `execve()`**, never binding service sockets. | Same as Case A: drop `PHASE=launching`, check `MANAGED_SOCKET` does not exist externally, launch cleanly. *(Honest window caveat: if restarted manager checks in `< 1 ms` while child hasn't yet finished returning from `read(gate_rd)`/`_exit`, child holds no sockets and exits immediately into BusyBox PID 1 reap.)* |
+| **C. Manager crashed during pre-exec setup (after `PHASE=forked` + `'G'`, before `execve()`)** | `.meta` is `PHASE=forked` with exact `(PID, PGID, STARTTIME)`. | Check `/proc/<PID>/stat` field 22: if dead/mismatched (**Case G**), clean stale socket/meta; if alive with matching `STARTTIME`, stop tracked instance (`SIGTERM` -> `SIGKILL`), unlink `MANAGED_SOCKET`, delete `.meta`, launch cleanly. |
+| **D. Manager crashed after `execve()` before `PHASE=running` update** | `.meta` already contains **`PHASE=forked`** with `(PID, PGID, STARTTIME)` (`starttime` assigned at `fork()` stays identical across `execve()`). | Treat identically to `PHASE=running`: verify `/proc/<PID>/stat` `starttime == STARTTIME`, stop tracked survivor cleanly, unlink `MANAGED_SOCKET`, delete `.meta`, launch cleanly. |
+| **E. Manager crashed after `PHASE=running` confirmation** | `.meta` contains `PHASE=running` + `(PID, PGID, STARTTIME)`. | Verify `starttime` in `/proc/<PID>/stat`, terminate verified survivor (`SIGTERM` -> `SIGKILL` to `PID`/`-PGID`), unlink `MANAGED_SOCKET`, delete `.meta`, relaunch cleanly. |
+| **F. Metadata is corrupt or incomplete** | Parse failure, truncation, bad `PHASE`, or missing `PID`/`STARTTIME` on `forked`/`running`. | **Fail closed**: log `ERROR "[CORRUPT_STATE_META]"`, move unit to `Failed`/`Quarantined`, **never** kill guessed processes or unlink `MANAGED_SOCKET`. Remove stray `.meta.tmp` only (`O_NOFOLLOW`) while retaining corrupt `.meta` until operator clears/resets. |
+| **G. `PID` exists in `/proc/<pid>/stat`, `starttime` does NOT match** | Kernel recycled `PID` to an unrelated process; tracked service already exited and was reaped by PID 1. | **Never signal that `PID`!** Log `NOTICE` (PID reused), unlink tracked unit's `MANAGED_SOCKET` (`unlinkat`), delete stale `.meta`, proceed safely with fresh start. |
+| **H. Surviving process exists without valid `.meta` record** | `.meta` absent, **or** `MANAGED_SOCKET` already exists externally without `.meta` (manual run, tampered `/run/down/state/`, or `setsid()`-escaped grandchild). | **Never scan `/proc` to kill by executable name or `cmdline`, and never silently launch a duplicate!** If `MANAGED_SOCKET` exists with no valid `.meta`, fail closed (`ERROR "[UNOWNED_MANAGED_SOCKET]"`, unit -> `Quarantined`/`Failed`), leaving the path untouched. *(Socketless untracked processes outside `.meta` remain an honest Phase 1 limitation until cgroup v2 per-unit subtrees exist.)* |
+| **I. Metadata creation or update fails (`ENOSPC`/`EROFS`/`EACCES`/symlink)** | Syscall fails during launch (`launching`, `forked`, or `running`). | **Fail closed**: before `fork()` -> abort (`Starting -> Failed`); after `fork()` before `'G'` -> close `gate_pipe`, `SIGKILL pid`, `waitpid` reap, clean, `Failed`; after `execve()` updating `running` -> stop `pid` cleanly (`Starting -> Stopping -> Failed`) so running services never outlive broken state tracking. |
+
+#### Honest Scope of Remaining Unavoidable Crash Windows
+- POSIX offers **no** single-transaction guarantee spanning `fork()`, child `execve()`, and `renameat()`.
+- `gate_pipe` + `PHASE=forked` ensures a newly spawned child never runs `execve()` without `(PID, STARTTIME)` recorded, leaving only the sub-millisecond pre-`execve()` trampoline exit window (Case B, holding zero service sockets) plus unverified external/socketless escapes (Case H, which require future verified cgroup v2 subtrees).
 
 ---
 
@@ -145,6 +172,6 @@ function schedule_restart(unit, now):
 4. Walk active services in **reverse topological dependency order** tier by tier (`Ready`/`Running`/`Starting` units whose dependents have all reached `Stopped`/`Failed`/`Quarantined`):
    - Signal `SIGTERM` to `-pgid` (`pidfd_send_signal` fallback) and arm `STOP_TIMEOUT` (`2000ms` default) on the multiplexed `TimerFd`.
    - Any unit still alive after `STOP_TIMEOUT` receives `SIGKILL` (`pidfd_send_signal` + `-pgid`) cleanly (logging `ERROR` timeout kill) and waits up to a bounded final reap window (`1000 ms`) for `waitpid`. Once `unit.pid` is reaped (or bounded reap timeout hits on D-state / `setsid()`-escaped descendants, logging explicit Phase 1 limitation), proceed without deadlocking shutdown.
-   - Remove `/run/down/state/<SERVICE_ID>.meta` cleanly and unlink declared `MANAGED_SOCKET` under `/run/down/`.
+   - Unlink declared `MANAGED_SOCKET` under `/run/down/` **first**, **then** remove `/run/down/state/<SERVICE_ID>.meta` cleanly.
 5. Stop **`down-logd` strictly last** so final crash, pipe-drain, drop-summary, and teardown diagnostics flush to `/var/log/down.log` cleanly.
 6. Close `/run/down/svcmgr.sock` and `/run/down/notify.sock` descriptors cleanly (removing managed `/run/down/` sockets under explicit manager shutdown procedure), flush remaining handles, and exit `0`.

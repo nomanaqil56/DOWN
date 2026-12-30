@@ -23,7 +23,7 @@
 
 | Component | Exclusive Responsibilities | Explicitly Out of Scope |
 | :--- | :--- | :--- |
-| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution with cycle/blocked classification; nonblocking `execve()` confirmation & read-end `O_NONBLOCK` `stdout`/`stderr` capture forwarding; non-PID-1 child supervision & `(pid, starttime)` stale recovery; readiness tracking; restart backoff & burst quarantine; reverse-order shutdown; `/run/down/` directory, state metadata, and `MANAGED_SOCKET` cleanup; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/global fallback reaping/system `reboot()` (BusyBox `init` / future `down-init`); cgroup v2 containment (deferred until mounted/delegated/tested); GUI/media rendering. |
+| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution with cycle/blocked classification; two-phase provisional-to-confirmed launch registration (`PHASE=launching|forked|running` + `gate_pipe`), nonblocking `execve()` confirmation & read-end `O_NONBLOCK` `stdout`/`stderr` capture forwarding; non-PID-1 child supervision & fail-closed `(pid, starttime)` crash recovery; readiness tracking; restart backoff & burst quarantine; reverse-order shutdown; `/run/down/` directory, state metadata, and `MANAGED_SOCKET` cleanup; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/global fallback reaping/system `reboot()` (BusyBox `init` / future `down-init`); cgroup v2 containment (deferred until mounted/delegated/tested); GUI/media rendering. |
 | **`down-logd`** | Binding `/run/down/log.sock` (`SO_PASSCRED`), validating `<LEVEL>\0<SERVICE>\0<MESSAGE>`, authenticating sender credentials via `SCM_CREDENTIALS`, writing bounded `/var/log/down.log`, and signaling `READY=1`/`STOPPING=1` via `NOTIFY_SOCKET`. | Starting/stopping processes; managing `/run/down/` cleanup or other services' sockets. |
 | **`down-healthd`** *(future)* | Periodic `/proc` & `/sys` system metrics collection (via `down_runtime::sysinfo`), threshold evaluation, and read-only status queries against `/run/down/svcmgr.sock`. | Forking, signaling, or restarting supervised daemons. |
 | **`down-init`** *(future)* | Minimal PID 1 early filesystem mounts, global PID 1 zombie reaping, launching/supervising `down-svcmgr`, and calling kernel `reboot()` after `down-svcmgr` drains. | Parsing service unit DAGs, socket control RPC, or log forwarding. |
@@ -38,8 +38,8 @@
 | `main.rs` | CLI (`--config`, `--services-dir`, `--help`, `--version`), privilege/directory check, startup & exit status. |
 | `manifest.rs` | Directory scan (`/etc/down/services/*.service`) and strict [`KeyValueConfig`](file:///D:/DOWN/PROJECT/system/down-runtime/src/config.rs) parsing/validation. |
 | `graph.rs` | Dependency DAG builder, Kahn's topological sort, `u64` transitive cycle vs. blocked-downstream classification, startup/shutdown ordering, cascade queries. |
-| `state.rs` | Fixed-capacity unit table, `(pid, starttime)` recovery state serialization, per-stream pipe line buffers & drop counters, and strict 10-state transition machine (separating `Running` from `Ready`). |
-| `process.rs` | Child `fork`/`execve` (pre-resolved UID/GID), `pipe2(O_CLOEXEC)` + read-end `O_NONBLOCK`, nonblocking `exec_pipe` state, `setpgid(0, 0)`, direct-child `PR_SET_PDEATHSIG`, sanitized env, `waitpid`/`pidfd`. |
+| `state.rs` | Fixed-capacity unit table, two-phase `/run/down/state/<id>.meta` atomic serialization (`launching`/`forked`/`running` + `starttime`), per-stream pipe line buffers & drop counters, and strict 10-state transition machine (separating `Running` from `Ready`). |
+| `process.rs` | Child `fork`/`execve` (pre-resolved UID/GID), `gate_pipe` barrier, `pipe2(O_CLOEXEC)` + read-end `O_NONBLOCK`, nonblocking `exec_pipe` state, `setpgid(0, 0)`, direct-child `PR_SET_PDEATHSIG`, sanitized env, `waitpid`/`pidfd`. |
 | `timer.rs` | Single multiplexed `TimerFd` scheduler managing `EXEC_CONFIRM_TIMEOUT`, `START_TIMEOUT`, `STOP_TIMEOUT`, `RESTART_DELAY`, and watchdog deadlines. |
 | `ipc.rs` | `/run/down/svcmgr.sock` (`SOCK_SEQPACKET` + `SO_PEERCRED`) server and client table (`<= 16` clients). |
 | `notify.rs` | `/run/down/notify.sock` (`NotifyReceiver`) validation (`SCM_CREDENTIALS.pid == unit.pid`) and bounded nonblocking `down-logd` forwarding client. |
@@ -106,9 +106,9 @@
 | From | Event / Trigger | To | Responsible Action | Invalid Transition Handling |
 | :--- | :--- | :--- | :--- | :--- |
 | `Inactive` | Boot auto-start / `START` RPC | `Queued` | Enqueue for dependency check | Ignore `STOP`/`RESET` (return idempotent `OK` or `InvalidState`) |
-| `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Prepare owned paths, pipes, `fork` | Reject `READY=1` (no PID exists yet) |
+| `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Confirm clean state/sockets (fail-closed on unowned `MANAGED_SOCKET`), persist `PHASE=launching`, `fork` + write `PHASE=forked` before `gate_pipe` release | Reject `READY=1` (no PID confirmed yet); abort fail-closed if `.meta` fails |
 | `Queued` | `STOP` / shutdown / hard dep `Quarantined` | `Stopped` / `Inactive` | Cancel queued launch cleanly | — |
-| `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, persist `/run/down/state/<id>.meta`, arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
+| `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, atomically upgrade `.meta` to `PHASE=running` (fail closed `Stopping -> Failed` on `.meta` error), arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
 | `Starting` | `exec_pipe` `errno` or premature `SIGCHLD` reap | `Failed` | Close `exec_rd`/pipes cleanly, log error, evaluate restart policy | Never leave descriptors or zombie PIDs behind |
 | `Starting` | `EXEC_CONFIRM_TIMEOUT` expires before `EOF`/reap | `Stopping` | Close `exec_rd`, send `SIGKILL` (`pidfd`/`-pgid`), mark exec-timeout failure, await `SIGCHLD` reap -> `Failed` | Never spawn replacement child before stalled PID is reaped |
 | `Running` | Authenticated `READY=1` (`SCM_CREDENTIALS.pid == pid`) | `Ready` | Cancel `START_TIMEOUT`; notify dependents to advance from `Queued` | Untrusted PID `READY=1` ignored and logged |
@@ -118,7 +118,7 @@
 | `Ready` | `STOP` / shutdown / hard dep lost | `Stopping` | `SIGTERM -pgid`; arm `STOP_TIMEOUT`; stop dependents first | Cannot `fork` duplicate PID while `Ready` |
 | `Ready` | Unexpected `SIGCHLD` exit | `Stopped` / `Failed` | `exit(0)` cleanly stops (`never`/`on-failure`); error or `always` -> `Failed` | — |
 | `Stopping` | `STOP_TIMEOUT` expires before reap | `Stopping` | Escalate to `SIGKILL -pgid` (keep bounded kill-wait timer) | Never return to `Ready` during active `Stopping` |
-| `Stopping` | `SIGCHLD` reaped (`waitpid`) | `Stopped` (if admin/shutdown) or `Failed` (if timeout kill during health/start failure) | Explicitly unlink unit's `MANAGED_SOCKET` under `/run/down/` | Duplicate `STOPPING=1` logged once cleanly |
+| `Stopping` | `SIGCHLD` reaped (`waitpid`) | `Stopped` (if admin/shutdown) or `Failed` (if timeout kill during health/start failure) | Unlink unit's `MANAGED_SOCKET` under `/run/down/` **first**, **then** delete `.meta` | Duplicate `STOPPING=1` logged once cleanly |
 | `Failed` | Policy allows restart & burst within limit | `Restarting` | Compute exponential delay; arm multiplexed backoff `TimerFd` | Never spawn directly inside `SIGCHLD` handler without backoff check |
 | `Failed` | Failures in `RESTART_WINDOW` exceed `RESTART_LIMIT` | `Quarantined` | Emit `CRITICAL` log; stop hard dependents | Cannot auto-restart from `Quarantined` |
 | `Failed` | `RESTART_POLICY=never` | `Stopped` | Stop hard dependents; remain inactive | — |

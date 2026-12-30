@@ -2,6 +2,12 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Final Hardening] - 2026-12-30
+
+### Changed (Documentation-Only Launch-Recovery Hardening — `down-svcmgr` Not Yet Implemented)
+- **Two-Phase Provisional-to-Confirmed Launch Registration**: Updated [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/decisions/0003-service-manager-design.md`](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md) to persist `/run/down/state/<SERVICE_ID>.meta` (`O_NOFOLLOW`, `0600` in `0700` `root:root` dir via atomic `.tmp` + `renameat`) in three explicit stages: `PHASE=launching` pre-`fork()`, `PHASE=forked` (`PID`, `PGID`, `STARTTIME` from `/proc/<pid>/stat` field 22) **before** releasing the child via `gate_pipe`, and `PHASE=running` upon `exec_pipe` `EOF`, with `MANAGED_SOCKET` always unlinked **before** deleting `.meta`.
+- **Exhaustive Fail-Closed Crash Recovery (Cases A–I) & Honest POSIX Scope**: Defined exact intra-boot (`tmpfs`) recovery rules covering crashes before/after `fork()`, during pre-exec setup, post-`execve()`, post-`running`, corrupt/incomplete `.meta` (`[CORRUPT_STATE_META]`), recycled PID mismatch (`starttime` guard), unowned survivors/sockets without valid `.meta` (`[UNOWNED_MANAGED_SOCKET]`, refusing `/proc` cmdline guesses and duplicate launches), and fail-closed `.meta` write failures, while explicitly stating non-atomicity across `fork()`/`execve()`/`renameat()`.
+
 ## [Milestone 3.3.2A Corrections] - 2026-12-30
 
 ### Changed (Documentation-Only Engineering Hardening — `down-svcmgr` Not Yet Implemented)
