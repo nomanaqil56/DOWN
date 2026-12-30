@@ -21,11 +21,13 @@ Milestone 3.3.2A establishes the complete architectural decisions for `down-svcm
 **Alternatives Rejected**:
 - *Treating `fork`/`exec` return `0` as operational readiness (`6`-state collapsed model)*: Race conditions occur immediately when dependents try connecting to `/run/down/*.sock` before the dependency has finished binding sockets and opening files (`down-logd` binds `log.sock` and opens `/var/log/down.log` *before* emitting `READY=1`).
 
-### 2. Single-Threaded `fork()` + Clean Child + `execve()` Over `posix_spawn()`
-- Spawn managed services from single-threaded `down-svcmgr` via pre-allocated argument/env vectors, `pipe2(..., O_CLOEXEC)` exec-error reporting, `fork()`, async-signal-safe child setup (`setpgid(0, 0)`, `PR_SET_PDEATHSIG`, signal mask reset, `dup2` pipes, `setgroups`/`setgid`/`setuid`), and `execve()`.
+### 2. Single-Threaded `fork()` + Clean Child + `execve()` with Nonblocking Confirmation
+- Pre-resolve paths, args, env, and UID/GIDs in the parent before `fork()`. Create `stdout`, `stderr`, and `exec_pipe` with `pipe2(O_CLOEXEC)`, setting `O_NONBLOCK` **only** on parent read ends so child `stdout`/`stderr` remain standard blocking descriptors. Monitor `exec_pipe` asynchronously in `Epoll` under a bounded `EXEC_CONFIRM_TIMEOUT` (`SIGTERM`/`SIGKILL` + `waitpid` cleanup if stalled), preventing slow pre-exec hangs from blocking the manager loop.
+- Use fixed `512 B` per-stream pipe buffers, `<= 4 KiB` per-turn read quanta, and nonblocking `MSG_DONTWAIT` log forwarding with dropped-line/byte counters when `log.sock` saturates.
 
 **Alternatives Rejected**:
 - *`posix_spawn()`*: Standard POSIX `posix_spawn` does not provide `setgroups`/`setgid`/`setuid` privilege dropping or `prctl(PR_SET_PDEATHSIG, SIGTERM)` without complex non-portable workarounds, whereas a single-threaded manager performs `fork()` safely without multi-threaded `malloc` lock hazards.
+- *Blocking parent reads on `exec_pipe` or setting `O_NONBLOCK` on child `stdout`/`stderr`*: Blocking `exec_pipe` reads risk hanging the whole event loop on a wedged child, while `O_NONBLOCK` on child write ends breaks normal blocking `stdout`/`stderr` assumptions in services.
 - *Launching commands through `/bin/sh -c`*: Adds unnecessary shell startup RAM/latency and command-injection surface; `EXEC` + `ARGUMENTS` executes binaries directly.
 
 ### 3. Single Multiplexed `TimerFd` Instead of Per-Unit Timer FDs
@@ -35,9 +37,9 @@ Milestone 3.3.2A establishes the complete architectural decisions for `down-svcm
 - *Dedicated `TimerFd` per unit (`4` timers x `N` services)*: Consumes dozens of unnecessary kernel file descriptors and `epoll` slots on minimal `RLIMIT_NOFILE = 1024` embedded systems.
 - *Fixed `100ms` polling tick*: Violates DOWN OS's `0%` idle polling rule; a single dynamic `TimerFd` consumes zero wakeups when all services are healthy in steady state.
 
-### 4. Process Groups (`-pgid`) + Subreaper + Explicit `down-svcmgr` `/run/down/` Ownership
-- Isolate each managed service into its own process group (`setpgid(0, 0)`), enable `PR_SET_CHILD_SUBREAPER` on `down-svcmgr`, signal `-pgid` during `Stopping` escalation (`SIGTERM` -> `SIGKILL`), and use `pidfd` (`SYS_pidfd_open`) where available alongside `waitpid(-1, WNOHANG)` inside `signalfd(SIGCHLD)` to eliminate PID-reuse races.
-- Preserve `down-runtime`'s strict non-auto-unlinking socket design: `down-svcmgr` holds an exclusive lock (`/run/down/svcmgr.lock` via `flock(LOCK_NB)`), owns root-only `0755` `/run/down/`, and explicitly cleans stale `svcmgr.sock`, `notify.sock`, and declared unit `MANAGED_SOCKET` paths under `/run/down/` dirfd (`unlinkat`) before launch and after full process-group reap.
+### 4. Process Groups (`-pgid`) + Subreaper + Explicit `(pid, starttime)` `/run/down/` Ownership (Honest Containment Scope)
+- Isolate each cooperative child into its own process group (`setpgid(0, 0)`), set direct-child `PR_SET_PDEATHSIG`, enable `PR_SET_CHILD_SUBREAPER` while alive, track `pidfd` (`SYS_pidfd_open`) + `/run/down/state/<SERVICE_ID>.meta` (`(pid, starttime)` verified against `/proc/<pid>/stat`), and signal `-pgid` during `Stopping` escalation (`SIGTERM` -> `SIGKILL`). Explicitly document that process groups and `PR_SET_PDEATHSIG` do **not** stop `setsid()`/`setpgid()` escapes or grandchildren after a manager crash; full process-tree containment (`cgroup.kill`/`memory.max`) stays strictly deferred to cgroup v2 verification.
+- Preserve `down-runtime`'s strict non-auto-unlinking socket design: `down-svcmgr` holds `/run/down/svcmgr.lock` (`flock`), owns root-only `0755` `/run/down/`, verifies/terminates tracked `(pid, starttime)` crash survivors before cleaning `MANAGED_SOCKET` paths under dirfd (`unlinkat`), and falls back safely to `AddrInUse` rather than blindly killing unverified PIDs.
 
 **Alternatives Rejected**:
 - *Re-introducing `Drop` check-then-unlink inside `down-runtime`*: Already rejected due to unavoidable userspace `lstat`/`unlink` TOCTOU races.

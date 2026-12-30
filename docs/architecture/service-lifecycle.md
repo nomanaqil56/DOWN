@@ -29,7 +29,7 @@ MANAGED_SOCKET=/run/down/healthd.sock
 ### Dependency Semantics
 - **`DEPENDS_ON` (Hard dependency & ordering edge)**: Listed units must exist and reach **`Ready`** (`READY=1` authenticated via `SCM_CREDENTIALS`, or `READINESS_MODE=none` after `execve` succeeds) before this service leaves `Queued`. If a hard dependency enters `Quarantined` or `Stopped`, `down-svcmgr` stops dependent services cleanly in reverse topological order.
 - **`WANTS` (Soft ordering edge)**: If listed target exists, start waits only until target settles (`Ready`, `Failed`, `Stopped`, `Quarantined`, or missing), and target failure does not tear down the dependent unit (e.g., `down-tv-ui` sets `WANTS=down-netd`).
-- **Cycle Validation**: `down-svcmgr` runs Kahn's topological sort at manifest load/reload. Missing hard dependencies and cycles reject the affected units immediately (`ERROR` to `down-logd`) without hanging boot.
+- **Cycle Validation & Classification**: `down-svcmgr` runs Kahn's topological sort + bounded bitmask reachability deterministically at manifest load/reload. It distinguishes missing `DEPENDS_ON` targets, actual cycle participants (`CYCLE_MEMBER`), and downstream hard dependents (`BLOCKED_BY_INVALID`), detaches rejected `WANTS` with a `WARNING`, and allows valid independent subgraphs to start normally.
 
 ## 2. Lifecycle State Machine
 
@@ -43,26 +43,29 @@ MANAGED_SOCKET=/run/down/healthd.sock
                          | (all DEPENDS_ON == Ready          | (backoff timer
                          |  & WANTS settled)                 |  expires)
                          v                                   |
-                      Starting -----(fork/exec error)----> Failed
-                         |                                   ^  |
-       (exec ok)         |         (unexpected exit / crash) |  | (burst <= limit &
-         +---------------+--------------------+              |  |  policy allows)
-         v                                    |              |  v
-      Running --(READY=1 or mode=none)--> Ready              | Restarting
-       |   ^                               |                 |   |
-       |   +-------(WATCHDOG=1)------------+                 |   | (STOP /
-       |                                                     |   |  shutdown)
-       +---(START_TIMEOUT / crash)---+     (STOP / shutdown /|   |
-                                     |      dep lost /       |   |
-                                     v      WATCHDOG expiry) |   |
-                                  Stopping <-----------------+   |
-                                     |                           |
-                    (reaped after    | (timeout -> SIGKILL)      |
-                     requested stop) +-----> Stopped <-----------+
-                                               ^
-      Failed ---(RESTART_LIMIT exceeded)---> Quarantined
-        |                                       |
-        +---(policy=never)-----> Stopped        +--(manual RESET / START)--> Inactive / Queued
+                      Starting -----(exec errno / exit)---> Failed
+                       |   |                                 ^  |
+       (exec EOF ok)   |   +--(exec timeout / STOP)---+      |  | (burst <= limit &
+         +-------------+                              |      |  |  policy allows)
+         v                                            |      |  v
+      Running --(READY=1 or mode=none)--> Ready ------+------+  Restarting
+       |   ^                               |   |      |             |
+       |   +-------(WATCHDOG=1)------------+   |      | (STOP /     | (STOP /
+       |                                       |      |  shutdown / |  shutdown)
+       +---(crash)---> Failed <---(crash)------+      |  dep lost / |
+       |                                              |  WATCHDOG)  |
+       +---(START_TIMEOUT / STOP)-------------------->+             |
+                                                      v             |
+                                                   Stopping <-------+
+                                                      |
+                                     +----------------+----------------+
+                                     | (failure / timeout reap)        | (admin STOP /
+                                     v                                 |  shutdown reap)
+                                   Failed                           Stopped
+                                     |
+        +---(RESTART_LIMIT)----------+----------(policy=never)---------+
+        v                                                              v
+   Quarantined --(manual RESET / START)--> Inactive / Queued        Stopped
 ```
 
 ## 3. Lifecycle Phases
@@ -73,20 +76,19 @@ MANAGED_SOCKET=/run/down/healthd.sock
 3. **Decoupling Critical Path from Slow I/O**: Long-running network setup (`udhcpc` / `down-netd`) uses `type=simple` or signals `READY=1` once interface monitoring starts rather than blocking `down-tv-ui` waiting for an upstream DHCP lease.
 
 ### 3.2 Initialization (`Starting` -> `Running`)
-1. `down-svcmgr` prepares non-blocking `stdout`/`stderr` capture pipes (`O_NONBLOCK`, `FD_CLOEXEC`) and spawns the child (`fork`/`exec` or `posix_spawn` in future implementation), clearing inherited unnecessary FDs.
+1. `down-svcmgr` creates `stdout`, `stderr`, and `exec_pipe` via `pipe2(..., O_CLOEXEC)` and applies `O_NONBLOCK` **only** to the parent's read ends (keeping child write ends blocking after `dup2`), then calls single-threaded `fork()` with pre-resolved UID/GIDs and watches `exec_pipe` asynchronously in `Epoll` under a bounded `EXEC_CONFIRM_TIMEOUT` (`SIGKILL` + `waitpid` cleanup if stalled; see [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md)).
 2. Environment passed to child stays minimal: `PATH`, `DOWN_SERVICE=<name>`, `NOTIFY_SOCKET=/run/down/notify.sock`, `DOWN_LOG_SOCKET=/run/down/log.sock`.
 3. **Readiness Handshake**:
-   - `type=notify`: Child opens config, binds its own `/run/down/<svc>.sock`, installs `signalfd`, and sends `READY=1` via `NOTIFY_SOCKET` (`/run/down/notify.sock`, `AF_UNIX` `SOCK_DGRAM`). `down-svcmgr` enables `SO_PASSCRED` on `/run/down/notify.sock`, receives datagrams with `recvmsg()`, and verifies that the kernel-supplied `SCM_CREDENTIALS` ancillary `pid` matches the tracked child PID (never trusting PID/UID/GID strings in the datagram payload).
-   - Startup timeout (`startup_timeout_ms`, e.g., `5000ms` via `timerfd`) prevents a wedged service from stalling dependents forever.
-   - `type=simple`: Enters `Running` as soon as child spawn succeeds (used for one-shot helpers or services without socket readiness).
+   - `READINESS_MODE=notify`: Child opens config, binds its own `/run/down/<svc>.sock`, installs `signalfd`, and sends `READY=1` via `NOTIFY_SOCKET` (`/run/down/notify.sock`, `AF_UNIX` `SOCK_DGRAM`). `down-svcmgr` enables `SO_PASSCRED` on `/run/down/notify.sock`, receives datagrams with `recvmsg()`, and verifies that the kernel-supplied `SCM_CREDENTIALS` ancillary `pid` matches the tracked child PID (never trusting PID/UID/GID strings in the datagram payload).
+   - Startup timeout (`START_TIMEOUT`, default `5000ms` on the multiplexed `TimerFd`) prevents a wedged service from stalling dependents forever.
+   - `READINESS_MODE=none`: Transitions straight through `Running` to `Ready` as soon as `exec_pipe` `EOF` confirms `execve()` succeeded (used for simple services without `NOTIFY_SOCKET` readiness).
 
-### 3.3 Running
+### 3.3 Ready & Running
 - Child spends idle time blocked in `epoll_wait()`, handling requests over `/run/down/<svc>.sock` or periodic `timerfd` events.
-- `down-svcmgr` monitors child liveness passively through `signalfd(SIGCHLD)` — **zero polling**.
-- Optional watchdog heartbeat: if `watchdog_ms > 0` is configured on a critical service, the service sends `WATCHDOG=1` at half-period via `NOTIFY_SOCKET`; missed deadlines trigger controlled restart.
+- `down-svcmgr` monitors child liveness passively through `signalfd(SIGCHLD)` and forwards child `stdout`/`stderr` read ends (`O_NONBLOCK`, bounded `<= 4 KiB` read quantum per wake, fixed `512 B` stream buffers, nonblocking `MSG_DONTWAIT` to `/run/down/log.sock` with drop counters on saturation) — **zero polling**.
 
 ### 3.4 Failure & Crash Handling
-- **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes so Rust panic messages reach `down-logd`.
+- **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes so Rust panic messages reach `down-logd`. Direct-child `PR_SET_PDEATHSIG` and `-pgid` containment apply only to cooperative non-`setsid()` children in Phase 1; grandchildren escaping via `setsid()`/`setpgid()` require future cgroup v2 containment.
 - **Event Emission**: Logs `SERVICE_FAILED name=<svc> pid=<pid> exit=<code|sig>` to `down-logd` and notifies `down-healthd` status queries.
 
 ### 3.5 Restart Policies & Crash-Loop Protection
@@ -102,8 +104,8 @@ MANAGED_SOCKET=/run/down/healthd.sock
 1. On `SIGTERM` / `SIGINT` (from BusyBox `rcK`, `down-init`, or `downctl shutdown`), `down-svcmgr` transitions to `StoppingSystem`.
 2. Services are signaled (`SIGTERM`) in **reverse topological dependency order** (`down-tv-ui` / `down-mediad` before `down-displayd` / `down-healthd`; `down-logd` stopped last).
 3. Each stopping service gets `stop_timeout_ms` (default `2000ms`, tracked via `timerfd`).
-4. Services failing to exit within `stop_timeout_ms` receive `SIGKILL` and are reaped immediately.
-5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics are rotated/flushed before `umount` / `poweroff`.
+4. Services failing to exit within `STOP_TIMEOUT` receive `SIGKILL` (`pidfd_send_signal` + `-pgid`) with a bounded reap window so uninterruptible or `setsid()`-escaped descendants cannot hang system shutdown forever.
+5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics (including dropped-log summaries) flush cleanly before `umount` / `poweroff`.
 
 ### 3.7 Future `down-init` PID 1 Failure Handling, Acceptance Gate & Rollback
 BusyBox `/sbin/init` remains the default PID 1 until `down-init` satisfies all lifecycle and failure-recovery tests via a separate QEMU boot profile or `init=/usr/bin/down-init` kernel override:

@@ -23,7 +23,7 @@
 
 | Component | Exclusive Responsibilities | Explicitly Out of Scope |
 | :--- | :--- | :--- |
-| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution & cycle detection; `stdout`/`stderr` capture forwarding; non-PID-1 child process launch & supervision; readiness tracking; restart backoff & burst quarantine; reverse-order shutdown; `/run/down/` directory and `MANAGED_SOCKET` lifecycle cleanup; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/system `reboot()` (BusyBox `init` / future `down-init`); GUI/media rendering. |
+| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution with cycle/blocked classification; nonblocking `execve()` confirmation & read-end `O_NONBLOCK` `stdout`/`stderr` capture forwarding; non-PID-1 child supervision & `(pid, starttime)` stale recovery; readiness tracking; restart backoff & burst quarantine; reverse-order shutdown; `/run/down/` directory, state metadata, and `MANAGED_SOCKET` cleanup; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/global fallback reaping/system `reboot()` (BusyBox `init` / future `down-init`); cgroup v2 containment (deferred until mounted/delegated/tested); GUI/media rendering. |
 | **`down-logd`** | Binding `/run/down/log.sock` (`SO_PASSCRED`), validating `<LEVEL>\0<SERVICE>\0<MESSAGE>`, authenticating sender credentials via `SCM_CREDENTIALS`, writing bounded `/var/log/down.log`, and signaling `READY=1`/`STOPPING=1` via `NOTIFY_SOCKET`. | Starting/stopping processes; managing `/run/down/` cleanup or other services' sockets. |
 | **`down-healthd`** *(future)* | Periodic `/proc` & `/sys` system metrics collection (via `down_runtime::sysinfo`), threshold evaluation, and read-only status queries against `/run/down/svcmgr.sock`. | Forking, signaling, or restarting supervised daemons. |
 | **`down-init`** *(future)* | Minimal PID 1 early filesystem mounts, global PID 1 zombie reaping, launching/supervising `down-svcmgr`, and calling kernel `reboot()` after `down-svcmgr` drains. | Parsing service unit DAGs, socket control RPC, or log forwarding. |
@@ -37,13 +37,13 @@
 | :--- | :--- |
 | `main.rs` | CLI (`--config`, `--services-dir`, `--help`, `--version`), privilege/directory check, startup & exit status. |
 | `manifest.rs` | Directory scan (`/etc/down/services/*.service`) and strict [`KeyValueConfig`](file:///D:/DOWN/PROJECT/system/down-runtime/src/config.rs) parsing/validation. |
-| `graph.rs` | Dependency DAG builder, Kahn's topological sort, cycle tracing, startup/shutdown ordering, cascade queries. |
-| `state.rs` | Fixed-capacity unit table and strict 10-state transition machine (separating `Running` from `Ready`). |
-| `process.rs` | Child `fork`/`execve`, `setpgid(0, 0)`, UID/GID drop, sanitized env, `stdout`/`stderr` non-blocking pipes, `waitpid`/`pidfd`. |
-| `timer.rs` | Single multiplexed `TimerFd` scheduler managing `START_TIMEOUT`, `STOP_TIMEOUT`, `RESTART_DELAY`, and watchdog deadlines. |
+| `graph.rs` | Dependency DAG builder, Kahn's topological sort, `u64` transitive cycle vs. blocked-downstream classification, startup/shutdown ordering, cascade queries. |
+| `state.rs` | Fixed-capacity unit table, `(pid, starttime)` recovery state serialization, per-stream pipe line buffers & drop counters, and strict 10-state transition machine (separating `Running` from `Ready`). |
+| `process.rs` | Child `fork`/`execve` (pre-resolved UID/GID), `pipe2(O_CLOEXEC)` + read-end `O_NONBLOCK`, nonblocking `exec_pipe` state, `setpgid(0, 0)`, direct-child `PR_SET_PDEATHSIG`, sanitized env, `waitpid`/`pidfd`. |
+| `timer.rs` | Single multiplexed `TimerFd` scheduler managing `EXEC_CONFIRM_TIMEOUT`, `START_TIMEOUT`, `STOP_TIMEOUT`, `RESTART_DELAY`, and watchdog deadlines. |
 | `ipc.rs` | `/run/down/svcmgr.sock` (`SOCK_SEQPACKET` + `SO_PEERCRED`) server and client table (`<= 16` clients). |
-| `notify.rs` | `/run/down/notify.sock` (`NotifyReceiver`) validation (`SCM_CREDENTIALS.pid == unit.pid`) and `down-logd` forwarding client. |
-| `manager.rs` | Central single-threaded `Epoll` event loop integrating signal, pipe, IPC, notification, and timer callbacks. |
+| `notify.rs` | `/run/down/notify.sock` (`NotifyReceiver`) validation (`SCM_CREDENTIALS.pid == unit.pid`) and bounded nonblocking `down-logd` forwarding client. |
+| `manager.rs` | Central single-threaded `Epoll` event loop integrating signal, nonblocking `exec_pipe`, `stdout`/`stderr` read quantum, IPC, notification, and timer callbacks. |
 
 ---
 
@@ -57,7 +57,7 @@
 | :--- | :--- | :--- | :--- |
 | **`Inactive`** | Valid manifest loaded; unit disabled or idle before activation. | No | No |
 | **`Queued`** | Start requested; waiting for all `DEPENDS_ON` targets to reach `Ready` and optional `WANTS` to settle. | No | No |
-| **`Starting`** | `down-svcmgr` is executing pre-launch socket cleanup, pipe creation, `fork()`, and child `execve()` verification. | No | Forking |
+| **`Starting`** | `down-svcmgr` prepared sockets/pipes (`O_CLOEXEC`, read-end `O_NONBLOCK`), called `fork()`, and is waiting **asynchronously** in `Epoll` for `exec_pipe` `EOF`/`errno` within `EXEC_CONFIRM_TIMEOUT`. | No | Forking |
 | **`Running`** | `execve()` succeeded and child PID is tracked; waiting for `READY=1` (when `READINESS_MODE=notify`) within `START_TIMEOUT`. *(For `READINESS_MODE=none`, advances immediately to `Ready` once `execve()` succeeds.)* | **No** | Yes |
 | **`Ready`** | Operational readiness confirmed (`READY=1` authenticated by `SCM_CREDENTIALS`, or `READINESS_MODE=none`). Watchdog tracking (if any) active. | **Yes** | Yes |
 | **`Stopping`** | Teardown requested (`STOP`, system shutdown, `START_TIMEOUT`, `WATCHDOG`, or hard dependency loss). `SIGTERM` sent to `-pgid`; `STOP_TIMEOUT` armed before `SIGKILL`. | **No** | Terminating |
@@ -76,26 +76,29 @@
                          | (all DEPENDS_ON == Ready          | (backoff timer
                          |  & WANTS settled)                 |  expires)
                          v                                   |
-                      Starting -----(fork/exec error)----> Failed
-                         |                                   ^  |
-       (exec ok)         |         (unexpected exit / crash) |  | (burst <= limit &
-         +---------------+--------------------+              |  |  policy allows)
-         v                                    |              |  v
-      Running --(READY=1 or mode=none)--> Ready              | Restarting
-       |   ^                               |                 |   |
-       |   +-------(WATCHDOG=1)------------+                 |   | (STOP /
-       |                                                     |   |  shutdown)
-       +---(START_TIMEOUT / crash)---+     (STOP / shutdown /|   |
-                                     |      dep lost /       |   |
-                                     v      WATCHDOG expiry) |   |
-                                  Stopping <-----------------+   |
-                                     |                           |
-                    (reaped after    | (timeout -> SIGKILL)      |
-                     requested stop) +-----> Stopped <-----------+
-                                               ^
-      Failed ---(RESTART_LIMIT exceeded)---> Quarantined
-        |                                       |
-        +---(policy=never)-----> Stopped        +--(manual RESET / START)--> Inactive / Queued
+                      Starting -----(exec errno / exit)---> Failed
+                       |   |                                 ^  |
+       (exec EOF ok)   |   +--(exec timeout / STOP)---+      |  | (burst <= limit &
+         +-------------+                              |      |  |  policy allows)
+         v                                            |      |  v
+      Running --(READY=1 or mode=none)--> Ready ------+------+  Restarting
+       |   ^                               |   |      |             |
+       |   +-------(WATCHDOG=1)------------+   |      | (STOP /     | (STOP /
+       |                                       |      |  shutdown / |  shutdown)
+       +---(crash)---> Failed <---(crash)------+      |  dep lost / |
+       |                                              |  WATCHDOG)  |
+       +---(START_TIMEOUT / STOP)-------------------->+             |
+                                                      v             |
+                                                   Stopping <-------+
+                                                      |
+                                     +----------------+----------------+
+                                     | (failure / timeout reap)        | (admin STOP /
+                                     v                                 |  shutdown reap)
+                                   Failed                           Stopped
+                                     |
+        +---(RESTART_LIMIT)----------+----------(policy=never)---------+
+        v                                                              v
+   Quarantined --(manual RESET / START)--> Inactive / Queued        Stopped
 ```
 
 ### 4.3 Permitted Transitions, Triggers & Invalid Transitions
@@ -105,8 +108,9 @@
 | `Inactive` | Boot auto-start / `START` RPC | `Queued` | Enqueue for dependency check | Ignore `STOP`/`RESET` (return idempotent `OK` or `InvalidState`) |
 | `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Prepare owned paths, pipes, `fork` | Reject `READY=1` (no PID exists yet) |
 | `Queued` | `STOP` / shutdown / hard dep `Quarantined` | `Stopped` / `Inactive` | Cancel queued launch cleanly | — |
-| `Starting` | `execve` confirmed via `CLOEXEC` pipe | `Running` | Track PID/pgid; arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
-| `Starting` | `fork`/`exec` or pre-exec failure | `Failed` | Log error; enter restart evaluation | — |
+| `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, persist `/run/down/state/<id>.meta`, arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
+| `Starting` | `exec_pipe` `errno` or premature `SIGCHLD` reap | `Failed` | Close `exec_rd`/pipes cleanly, log error, evaluate restart policy | Never leave descriptors or zombie PIDs behind |
+| `Starting` | `EXEC_CONFIRM_TIMEOUT` expires before `EOF`/reap | `Stopping` | Close `exec_rd`, send `SIGKILL` (`pidfd`/`-pgid`), mark exec-timeout failure, await `SIGCHLD` reap -> `Failed` | Never spawn replacement child before stalled PID is reaped |
 | `Running` | Authenticated `READY=1` (`SCM_CREDENTIALS.pid == pid`) | `Ready` | Cancel `START_TIMEOUT`; notify dependents to advance from `Queued` | Untrusted PID `READY=1` ignored and logged |
 | `Running` | `START_TIMEOUT` expired or `STOP` | `Stopping` | `SIGTERM -pgid`; arm `STOP_TIMEOUT` | Cannot stay in `Running` past `START_TIMEOUT` |
 | `Running` | Unexpected exit (`SIGCHLD`) | `Failed` | `waitpid`, drain pipes, update burst window | — |
@@ -125,49 +129,76 @@
 
 ## 5. Dependency Resolution Strategy (DAG)
 
-`down-svcmgr` models units as a static Directed Acyclic Graph resolved at manifest load/reload before spawning any service:
+`down-svcmgr` models manifests as a static Directed Acyclic Graph resolved deterministically at load/reload **before** launching any process:
 
-- **Hard Dependencies (`DEPENDS_ON`)**: Imply startup ordering (`dep` must reach **`Ready`** before `unit` transitions `Queued -> Starting`), runtime liveness binding (if `dep` transitions to `Quarantined`, `Stopped`, or unrecoverable `Failed`, `down-svcmgr` stops `unit` in reverse order), and validation failure if `dep` does not exist in `/etc/down/services/`.
-- **Optional Dependencies (`WANTS`)**: Imply startup ordering *only if present* and never stall boot permanently or tear down dependents if the wanted service fails or enters `Quarantined`. Unblocked once `wanted` reaches a settled state (`Ready`, `Failed`, `Stopped`, `Quarantined`, or missing).
-- **Multiple Independent Services**: Any subset of `Queued` units whose dependencies are satisfied in the same scheduling pass transitions to `Starting` sequentially without blocking on one another's `START_TIMEOUT` (concurrent readiness convergence in `epoll`).
-- **Shutdown Ordering**: Computed via reverse topological order of the DAG so high-level consumers (`down-tv-ui`, `down-mediad`, `down-healthd`) receive `SIGTERM` cleanly before mid-tier services, and `down-logd` shuts down **last**.
+- **Hard Dependencies (`DEPENDS_ON`)**: Enforce strict startup ordering (`dep` must reach **`Ready`** before `unit` leaves `Queued`), runtime liveness binding (`Quarantined`/`Stopped`/unrecoverable `Failed` triggers reverse-order teardown of dependents), and forward invalidity propagation (a valid unit with a direct or transitive `DEPENDS_ON` path to an invalid, missing-dependency, or cyclic unit is marked **`BlockedByInvalidDependency`** and stays `Inactive`).
+- **Optional Dependencies (`WANTS`)**: Enforce startup ordering only when valid and present; invalidity, cycle rejection, missing manifest, or permanent failure of a `WANTS` target emits a `WARNING` and resolves immediately as settled-unavailable without blocking or tearing down the dependent unit. *(Ordering cycles involving `DEPENDS_ON union WANTS` are still detected deterministically before boot so `Queued` units cannot deadlock waiting on one another.)*
+- **Independent Subgraphs**: Any subgraph of units whose transitive `DEPENDS_ON` closure has zero invalid or cyclic nodes completes topological sorting and **starts normally** regardless of unrelated broken or cyclic units elsewhere in `/etc/down/services/`.
+- **Shutdown Ordering**: Reverse topological order ensures consumers (`down-tv-ui`, `down-mediad`, `down-healthd`) stop cleanly before providers, with `down-logd` strictly last.
 
-### 5.1 Cycle Detection & Scheduling Pseudocode (Kahn's Algorithm)
+### 5.1 Deterministic Cycle, Missing-Dep & Downstream Classification
+
+Using fixed `MAX_UNITS = 64` unit indices sorted lexicographically by `SERVICE_ID`, `down-svcmgr` runs Kahn's topological sort combined with a non-recursive `u64` transitive reachability pass (`O(V^2)` bit operations, zero recursion or heap allocation) to distinguish four exact classes:
 
 ```text
-function resolve_dag(units):
-    for each unit in units:
-        for each dep in unit.depends_on:
-            if dep not in units:
-                mark_invalid_manifest(unit, "missing hard dependency: " + dep)
-        for each opt in unit.wants:
-            if opt not in units:
-                log_warning("missing optional dependency " + opt + " for " + unit.id)
+function resolve_dag(units_sorted_by_id):
+    // Step 1: Identify missing hard dependencies directly (deterministic sorted check)
+    for each u in units_sorted_by_id:
+        for each dep in u.depends_on (sorted):
+            if dep not in units_sorted_by_id:
+                classify(u, InvalidMissingDep(dep))   // ERROR "[MISSING_DEP] ..."
 
-    // Compute in-degrees over valid dependency edges (edge: dep -> dependent)
-    in_degree = map(unit -> 0)
-    adj = map(unit -> [])
-    for each unit in valid_units:
-        for each edge in (unit.depends_on union existing(unit.wants)):
-            adj[edge].push(unit)
-            in_degree[unit] += 1
+    // Step 2: Build adjacency & transitive closure over present ordering edges (DEPENDS_ON union WANTS)
+    // Edge direction: u -> dep ("u waits for dep")
+    reach: [u64; 64] = [0; 64]   // Bit k in reach[u] means u depends transitively on k
+    in_degree = map(v -> 0)      // Upstream prerequisites count (dep -> dependent)
+    for each u in present_valid_manifests:
+        for each dep in (u.depends_on union existing_wants(u)):
+            if dep is present:
+                reach[u] |= (1 << idx(dep))
+                adj[dep].push(u)
+                in_degree[u] += 1
 
-    queue = FIFO of units where in_degree[unit] == 0 (sorted by SERVICE_ID for determinism)
+    // Bit-parallel Floyd/Warshall closure over <= 64 slots
+    for k in 0..N:
+        for i in 0..N:
+            if (reach[i] & (1 << k)) != 0:
+                reach[i] |= reach[k]
+
+    // Step 3: Kahn topological pass over nodes whose ordering edges stay acyclic
+    queue = FIFO of nodes where in_degree[v] == 0 (sorted by SERVICE_ID)
     topo_order = []
     while queue not empty:
-        u = queue.pop_front()
-        topo_order.push(u)
-        for each v in adj[u]:
-            in_degree[v] -= 1
-            if in_degree[v] == 0:
-                queue.push_back(v)
+        d = queue.pop_front()
+        topo_order.push(d)
+        for each u in adj[d] (sorted):
+            in_degree[u] -= 1
+            if in_degree[u] == 0:
+                queue.push_back(u)
 
-    // Any node with remaining in_degree > 0 belongs to or depends on a cycle
-    if len(topo_order) < len(valid_units):
-        for each u in valid_units where in_degree[u] > 0:
-            mark_cycle_rejected(u)    // Never launched; log ERROR to down-logd
+    // Step 4: Classify nodes that did not complete Kahn pass 1 (in_degree > 0)
+    // A node with self-reachability is an actual CycleMember; otherwise check if blocked via DEPENDS_ON vs WANTS.
+    for each u in units_sorted_by_id where in_degree[u] > 0:
+        if (reach[u] & (1 << idx(u))) != 0:
+            classify(u, InvalidCycleMember)              // ERROR "[CYCLE_MEMBER] ..."
 
-    return topo_order, reverse(topo_order)
+    // Propagate InvalidMissingDep and InvalidCycleMember transitively forward across DEPENDS_ON edges
+    changed = true
+    while changed:
+        changed = false
+        for each u in units_sorted_by_id where u not already invalid/cycle:
+            for each dep in u.depends_on (sorted):
+                if dep is InvalidMissingDep or InvalidCycleMember or BlockedByInvalidDependency:
+                    classify(u, BlockedByInvalidDependency) // ERROR "[BLOCKED_BY_INVALID] ..."
+                    changed = true
+                    break
+
+    // Step 5: Re-run Kahn cleanly on the valid independent subgraph (detaching WANTS to rejected/missing units)
+    valid_units = [u for u in units_sorted_by_id if u not classified invalid/cycle/blocked]
+    log WARNING "[WANTS_SKIPPED]" for any u in valid_units whose WANTS target was rejected or missing
+    valid_launch_topo = kahn_topo_sort_sorted_by_id(valid_units, edges = DEPENDS_ON union valid_WANTS)
+
+    return valid_launch_topo, reverse(valid_launch_topo)
 ```
 
 ---
@@ -180,8 +211,8 @@ Per Section 5 of the DOWN OS Engineering Constitution and [`resource-budget.md`]
   - Stripped ARM64 [`down-info`](file:///D:/DOWN/PROJECT/down-system/README.md): `320,136` bytes ELF.
   - Stripped ARM64 [`down-logd`](file:///D:/DOWN/PROJECT/system/down-logd/README.md): `299,656` bytes ELF; live QEMU idle footprint **`588 KiB` `Pss`**, **`1,604 KiB` `VmRSS`**, **`104 KiB` `Private_Dirty`**, **`Threads: 1`**.
 - **Proposed `down-svcmgr` Resource Targets (`NOT MEASURED`)**:
-  - Fixed-capacity unit array (e.g. `MAX_UNITS = 64` static/pre-sized slots) instead of dynamic hash maps resizing during runtime.
-  - One `Epoll` FD, one `SignalFd` (`SIGCHLD`, `SIGTERM`, `SIGINT`), one **single multiplexed `TimerFd`** (for all `START_TIMEOUT`/`STOP_TIMEOUT`/`RESTART_DELAY`/watchdog deadlines), two socket FDs (`svcmgr.sock`, `notify.sock`), and at most `2` capture pipes per active child.
+  - Fixed-capacity unit array (`MAX_UNITS = 64` static slots) plus fixed `2 x 512 B` per-unit `stdout`/`stderr` line buffers (`1 KiB`/unit) and nonblocking `log.sock` drop accounting.
+  - One `Epoll` FD, one `SignalFd` (`SIGCHLD`, `SIGTERM`, `SIGINT`), one **single multiplexed `TimerFd`** (for `EXEC_CONFIRM_TIMEOUT`, `START_TIMEOUT`, `STOP_TIMEOUT`, `RESTART_DELAY`, watchdog deadlines, and IPC idle drops), two socket FDs (`svcmgr.sock`, `notify.sock`), transient nonblocking `exec_rd` FDs during `Starting`, and `2` capture pipe read ends per active child.
   - Zero worker threads; zero heap growth during steady-state `epoll_wait()` using reusable stack `[u8; 4096]` (`svcmgr.sock`) and `[u8; 576]` (`notify.sock`) buffers.
   - Proposed budgets (**not measured**): binary `<= 500 KiB`, idle `Pss <= 1.5 MiB`, idle CPU `< 0.1%`, core startup overhead `< 100 ms`.
 

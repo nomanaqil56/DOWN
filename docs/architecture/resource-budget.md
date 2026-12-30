@@ -1,7 +1,7 @@
 # DOWN Resource Budget & Measurement Strategy
 
 - **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2A — Core Services Resource Baseline & Measurement Strategy
-- **Important**: Baseline figures below are directly measured on target ARM64/QEMU artifacts (including Milestone 3.3.1B `down-logd`); unimplemented components (`down-init`, `down-svcmgr`, `down-healthd`) and aggregate system idle deltas remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked together in QEMU. See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6 for `down-svcmgr`'s bounded fixed-slot, single multiplexed `TimerFd`, and stack-buffer budget design.
+- **Important**: Baseline figures below are directly measured on target ARM64/QEMU artifacts (including Milestone 3.3.1B `down-logd`); unimplemented components (`down-init`, `down-svcmgr`, `down-healthd`) and aggregate system idle deltas remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked together in QEMU. See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6 and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for `down-svcmgr`'s bounded `MAX_UNITS = 64` fixed-slot array, fixed `2 x 512 B` per-unit `stdout`/`stderr` line buffers (`<= 4 KiB` epoll read quantum + drop counters under `log.sock` saturation), single multiplexed `TimerFd` (including bounded nonblocking `exec_pipe` deadlines), and stack IPC buffers.
 
 ## 1. Measured Current Baseline (Milestones 3.1 – 3.3.1B)
 
