@@ -1,0 +1,101 @@
+#!/bin/sh
+
+DAEMON="down-healthd"
+BIN="/usr/bin/$DAEMON"
+CONF="/etc/down/healthd.conf"
+PIDFILE="/var/run/$DAEMON.pid"
+SVCMGR_CTL="/usr/bin/down-svcmgr"
+SVCMGR_SOCK="/run/down/svcmgr.sock"
+LOG_SOCK="/run/down/log.sock"
+HEALTHD_SOCK="/run/down/healthd.sock"
+
+wait_for_dependencies() {
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if [ -S "$SVCMGR_SOCK" ] && [ -S "$LOG_SOCK" ]; then
+			if "$SVCMGR_CTL" ctl status down-logd 2>/dev/null | grep -q '^STATE=Ready$'; then
+				return 0
+			fi
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+start() {
+	printf 'Starting %s: ' "$DAEMON"
+	if ! wait_for_dependencies; then
+		printf '(deps pending) '
+	fi
+
+	start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$PIDFILE" --exec "$BIN" -- --config "$CONF"
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "FAIL"
+		return "$status"
+	fi
+
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if [ -S "$HEALTHD_SOCK" ]; then
+			echo "OK"
+			return 0
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	echo "OK (async)"
+	return 0
+}
+
+stop() {
+	printf 'Stopping %s: ' "$DAEMON"
+	if [ ! -f "$PIDFILE" ]; then
+		echo "NOT RUNNING"
+		return 0
+	fi
+	start-stop-daemon --stop --pidfile "$PIDFILE" --exec "$BIN"
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		rm -f "$PIDFILE"
+		echo "FAIL"
+		return "$status"
+	fi
+	i=0
+	while start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN"; do
+		sleep 0.1
+		i=$((i + 1))
+		if [ "$i" -ge 50 ]; then
+			start-stop-daemon --stop --signal KILL --pidfile "$PIDFILE" --exec "$BIN" >/dev/null 2>&1 || true
+			sleep 0.1
+			break
+		fi
+	done
+	DEAD=0
+	if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+		DEAD=1
+	fi
+	rm -f "$PIDFILE"
+	if [ "$DEAD" = "1" ] && [ -S "$HEALTHD_SOCK" ]; then
+		rm -f "$HEALTHD_SOCK"
+	fi
+	echo "OK"
+	return 0
+}
+
+restart() {
+	stop
+	start
+}
+
+case "$1" in
+	start|stop|restart)
+		"$1"
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac

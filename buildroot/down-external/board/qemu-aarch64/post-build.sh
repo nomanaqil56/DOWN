@@ -21,8 +21,16 @@ if [ -f "${TARGET_DIR}/usr/bin/down-svcmgr" ]; then
 	chmod 0755 "${TARGET_DIR}/usr/bin/down-svcmgr"
 fi
 
+if [ -f "${TARGET_DIR}/usr/bin/down-healthd" ]; then
+	chmod 0755 "${TARGET_DIR}/usr/bin/down-healthd"
+fi
+
 if [ -f "${TARGET_DIR}/etc/init.d/S15down-svcmgr" ]; then
 	chmod 0755 "${TARGET_DIR}/etc/init.d/S15down-svcmgr"
+fi
+
+if [ -f "${TARGET_DIR}/etc/init.d/S20down-healthd" ]; then
+	chmod 0755 "${TARGET_DIR}/etc/init.d/S20down-healthd"
 fi
 
 if [ -d "${TARGET_DIR}/etc/down" ]; then
@@ -31,6 +39,10 @@ fi
 
 if [ -f "${TARGET_DIR}/etc/down/logd.conf" ]; then
 	chmod 0644 "${TARGET_DIR}/etc/down/logd.conf"
+fi
+
+if [ -f "${TARGET_DIR}/etc/down/healthd.conf" ]; then
+	chmod 0644 "${TARGET_DIR}/etc/down/healthd.conf"
 fi
 
 if [ -d "${TARGET_DIR}/etc/down/services" ]; then

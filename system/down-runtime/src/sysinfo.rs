@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{DownError, Result};
+use crate::ffi;
 
 pub const UNAVAILABLE: &str = "Unavailable";
 
@@ -25,6 +26,8 @@ pub struct MemInfo {
     pub buffers_kb: Option<u64>,
     pub cached_kb: Option<u64>,
     pub slab_kb: Option<u64>,
+    pub swap_total_kb: Option<u64>,
+    pub swap_free_kb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -274,6 +277,8 @@ pub fn parse_meminfo(content: &str) -> MemInfo {
             "Buffers" => info.buffers_kb = value_kb,
             "Cached" => info.cached_kb = value_kb,
             "Slab" => info.slab_kb = value_kb,
+            "SwapTotal" => info.swap_total_kb = value_kb,
+            "SwapFree" => info.swap_free_kb = value_kb,
             _ => {}
         }
     }
@@ -479,33 +484,108 @@ pub fn read_self_status() -> Result<ProcStatus> {
     Ok(parse_proc_status(&raw))
 }
 
-pub fn parse_proc_stat_starttime(content: &str) -> Result<u64> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcStatTimes {
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub starttime_ticks: u64,
+}
+
+impl ProcStatTimes {
+    pub const fn total_cpu_ticks(&self) -> u64 {
+        self.utime_ticks.saturating_add(self.stime_ticks)
+    }
+}
+
+pub fn parse_proc_stat_times(content: &str) -> Result<ProcStatTimes> {
     let rparen = content.rfind(')').ok_or_else(|| DownError::Parse {
         source: "/proc/<pid>/stat",
         detail: "missing closing ')' in comm field".to_string(),
     })?;
     let after_comm = &content[rparen + 1..];
-    let raw = after_comm
-        .split_ascii_whitespace()
-        .nth(19)
-        .ok_or_else(|| DownError::Parse {
-            source: "/proc/<pid>/stat",
-            detail: "missing starttime field (22)".to_string(),
-        })?;
-    raw.parse::<u64>().map_err(|_| DownError::Parse {
+    let mut fields = after_comm.split_ascii_whitespace();
+    let utime_str = fields.nth(11).ok_or_else(|| DownError::Parse {
         source: "/proc/<pid>/stat",
-        detail: format!("invalid starttime '{raw}'"),
+        detail: "missing utime field (14)".to_string(),
+    })?;
+    let stime_str = fields.next().ok_or_else(|| DownError::Parse {
+        source: "/proc/<pid>/stat",
+        detail: "missing stime field (15)".to_string(),
+    })?;
+    let starttime_str = fields.nth(6).ok_or_else(|| DownError::Parse {
+        source: "/proc/<pid>/stat",
+        detail: "missing starttime field (22)".to_string(),
+    })?;
+
+    let parse_field = |raw: &str, name: &str| -> Result<u64> {
+        raw.parse::<u64>().map_err(|_| DownError::Parse {
+            source: "/proc/<pid>/stat",
+            detail: format!("invalid {name} '{raw}'"),
+        })
+    };
+
+    Ok(ProcStatTimes {
+        utime_ticks: parse_field(utime_str, "utime")?,
+        stime_ticks: parse_field(stime_str, "stime")?,
+        starttime_ticks: parse_field(starttime_str, "starttime")?,
     })
 }
 
-pub fn read_proc_starttime(pid: i32) -> Result<u64> {
+pub fn read_proc_stat_times(pid: i32) -> Result<ProcStatTimes> {
     if pid <= 0 {
         return Err(DownError::InvalidInput(
             "PID for /proc/<pid>/stat must be positive",
         ));
     }
     let raw = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    parse_proc_stat_starttime(&raw)
+    parse_proc_stat_times(&raw)
+}
+
+pub fn parse_proc_stat_starttime(content: &str) -> Result<u64> {
+    parse_proc_stat_times(content).map(|times| times.starttime_ticks)
+}
+
+pub fn read_proc_starttime(pid: i32) -> Result<u64> {
+    read_proc_stat_times(pid).map(|times| times.starttime_ticks)
+}
+
+pub fn parse_smaps_rollup_pss_kb(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "Pss" {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|num| num.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+pub fn read_proc_pss_kb(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_smaps_rollup_pss_kb(&raw)
+}
+
+pub fn monotonic_millis() -> u64 {
+    let mut ts = ffi::TimeSpec::default();
+    let rc = unsafe { ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut ts) };
+    if rc < 0 || ts.tv_sec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000)
+        .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+}
+
+pub fn cpu_ticks_per_second() -> u64 {
+    let raw = unsafe { ffi::sysconf(ffi::_SC_CLK_TCK) };
+    if raw > 0 { raw as u64 } else { 100 }
 }
 
 pub fn parse_cpuinfo(content: &str, dt_cpu_compat: Option<&str>) -> (Option<String>, usize) {
@@ -636,6 +716,8 @@ MemAvailable:      98424 kB
 Buffers:             356 kB
 Cached:             2852 kB
 Slab:               4120 kB
+SwapTotal:         65536 kB
+SwapFree:          49152 kB
 ";
         let mem = parse_meminfo(sample);
         assert_eq!(mem.total_kb, Some(114_684));
@@ -644,6 +726,8 @@ Slab:               4120 kB
         assert_eq!(mem.buffers_kb, Some(356));
         assert_eq!(mem.cached_kb, Some(2852));
         assert_eq!(mem.slab_kb, Some(4120));
+        assert_eq!(mem.swap_total_kb, Some(65_536));
+        assert_eq!(mem.swap_free_kb, Some(49_152));
         assert_eq!(format_memory_kb(mem.total_kb), "112.0 MiB (114684 kB)");
         assert_eq!(format_memory_kb(None), "Unavailable");
     }
@@ -729,14 +813,34 @@ VmStk:\t     132 kB
 
     #[test]
     fn parses_proc_stat_starttime_even_with_parens_and_spaces_in_comm() {
-        let sample = "4242 (down (svc) 1) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 3481600 192 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
+        let sample = "4242 (down (svc) 1) S 1 4242 4242 0 -1 4194304 100 0 0 0 11 22 0 0 20 0 1 0 987654321 3481600 192 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
+        let times = parse_proc_stat_times(sample).unwrap();
+        assert_eq!(times.utime_ticks, 11);
+        assert_eq!(times.stime_ticks, 22);
+        assert_eq!(times.total_cpu_ticks(), 33);
+        assert_eq!(times.starttime_ticks, 987_654_321);
         assert_eq!(parse_proc_stat_starttime(sample).unwrap(), 987_654_321);
 
-        let self_start = read_proc_starttime(std::process::id() as i32).unwrap();
-        assert!(self_start > 0);
+        let self_times = read_proc_stat_times(std::process::id() as i32).unwrap();
+        assert_eq!(
+            self_times.starttime_ticks,
+            read_proc_starttime(std::process::id() as i32).unwrap()
+        );
+        assert!(self_times.starttime_ticks > 0);
         assert!(matches!(
             read_proc_starttime(0),
             Err(DownError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn parses_smaps_rollup_pss_and_clock_helpers() {
+        let smaps = "0001000-0002000 ---p 00000000 00:00 0 [rollup]\nRss: 2000 kB\nPss: 813 kB\n";
+        assert_eq!(parse_smaps_rollup_pss_kb(smaps), Some(813));
+        assert_eq!(parse_smaps_rollup_pss_kb("Rss: 2000 kB\n"), None);
+        assert!(read_proc_pss_kb(std::process::id() as i32).is_some());
+        assert_eq!(read_proc_pss_kb(0), None);
+        assert!(cpu_ticks_per_second() >= 1);
+        assert!(monotonic_millis() > 0);
     }
 }

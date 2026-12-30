@@ -51,10 +51,18 @@
 
 ---
 
+### Milestone 3.3.3A: `down-healthd` System Health Monitoring Daemon (Completed 2026-12-30)
+- Extended [`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md) with swap fields in `MemInfo` (`SwapTotal`/`SwapFree`), `ProcStatTimes` (`utime`/`stime`/`starttime`), `parse_smaps_rollup_pss_kb`/`read_proc_pss_kb`, monotonic millisecond clock & `_SC_CLK_TCK` helpers, and zero-datagram `UnixDgramSocket::probe_connect()`.
+- Implemented single-threaded zero-dependency health daemon [`system/down-healthd/`](file:///D:/DOWN/PROJECT/system/down-healthd/README.md) (`config`, `telemetry`, `eval`, `svcmgr_client`, `logger`, `ipc`, `daemon`, `sys`, `main`) with built-in `down-healthd ctl <ping|summary|metrics|procs>` client, `/etc/down/healthd.conf` (`<= 8 KiB` `O_NOFOLLOW`), consecutive-sample hysteresis (`HEALTHY`/`DEGRADED`/`CRITICAL`/`UNKNOWN`), rate-limited `down-logd` alerts, asynchronous `down-svcmgr` `PING`/`LIST`/`STATUS` probes, `NOTIFY_SOCKET` (`READY=1`/`STOPPING=1`), and documented architecture specification [`docs/architecture/health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md).
+- Packaged `down-healthd` in Buildroot `BR2_EXTERNAL` (`BR2_PACKAGE_DOWN_HEALTHD=y`) with BusyBox `/etc/init.d/S20down-healthd` ordering after `S15down-svcmgr` while preserving `/sbin/init` as PID 1 and keeping `down-svcmgr` supervision unchanged.
+- Verified `88/88` host unit/integration tests (`RUSTFLAGS="-D warnings"`, `0` external crates), `5/5` Milestone 3.2, `5/5` Milestone 3.3.2B, and `5/5` Milestone 3.3.3A checks ([`tests/verify-milestone-3.3.3A.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3A.sh)), plus live ARM64 QEMU execution (`389,784 B` stripped ELF, `706 kB Pss`, `1,932 kB VmRSS`, `168 kB Private_Dirty`, `Threads: 1`, `0` idle CPU ticks over 5s, `< 1` tick across sample+query, `QEMU_EXIT_CODE=0`).
+
+---
+
 ## Next Up
 
-### Milestone 3.3.3: `down-healthd`, Log Rotation, Cgroup v2 & `down-init` Coexistence
-- Implement `down-healthd`, `down-logd` ring/rotation, verified cgroup v2 containment (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation), and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
+### Milestone 3.3.3B+: Log Rotation, Cgroup v2 & `down-init` Coexistence
+- Implement `down-logd` ring/rotation, verified cgroup v2 containment (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation), and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

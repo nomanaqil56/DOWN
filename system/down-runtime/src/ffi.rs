@@ -6,6 +6,7 @@ use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::RawFd;
 
 pub type c_int = i32;
+pub type c_long = isize;
 pub type c_void = core::ffi::c_void;
 pub type size_t = usize;
 pub type ssize_t = isize;
@@ -49,6 +50,7 @@ pub const EPOLLRDHUP: u32 = 0x2000;
 pub const EPOLLET: u32 = 0x8000_0000;
 
 pub const CLOCK_MONOTONIC: c_int = 1;
+pub const _SC_CLK_TCK: c_int = 2;
 pub const TFD_NONBLOCK: c_int = 2048;
 pub const TFD_CLOEXEC: c_int = 524_288;
 
@@ -239,6 +241,7 @@ const _: () = {
 };
 
 const _: () = {
+    assert!(size_of::<c_long>() == 8);
     assert!(size_of::<TimeSpec>() == 16);
     assert!(size_of::<ITimerSpec>() == 32);
     assert!(size_of::<SigSet>() == 128);
@@ -335,4 +338,7 @@ unsafe extern "C" {
         optval: *mut c_void,
         optlen: *mut socklen_t,
     ) -> c_int;
+
+    pub fn clock_gettime(clk_id: c_int, tp: *mut TimeSpec) -> c_int;
+    pub fn sysconf(name: c_int) -> c_long;
 }

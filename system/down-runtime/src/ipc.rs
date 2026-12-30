@@ -409,6 +409,30 @@ impl UnixDgramSocket {
         Ok(())
     }
 
+    /// Probes whether an `AF_UNIX` `SOCK_DGRAM` socket currently has an active bound
+    /// receiver at `dest`, without transmitting any datagram payload.
+    pub fn probe_connect(dest: &Path) -> Result<()> {
+        let (addr, addr_len) = encode_unix_addr(dest)?;
+        let fd = create_dgram_fd()?;
+        loop {
+            let rc = unsafe {
+                ffi::connect(
+                    fd.as_raw_fd(),
+                    (&addr as *const ffi::SockAddrUn).cast::<ffi::c_void>(),
+                    addr_len,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ffi::EINTR) {
+                    continue;
+                }
+                return Err(DownError::Io(err));
+            }
+            return Ok(());
+        }
+    }
+
     pub fn send_to(&self, data: &[u8], dest: &Path) -> Result<usize> {
         self.send_to_bounded(data, dest, DEFAULT_MAX_MSG_BYTES)
     }
@@ -1241,6 +1265,34 @@ mod tests {
         let err = receiver.recv_authenticated(&mut buf).unwrap_err();
         assert!(matches!(err, DownError::MissingCredential(_)));
         drop(receiver);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn dgram_probe_connect_checks_listener_without_transmitting_data() {
+        let missing = test_sock_path("probe-missing");
+        let missing_err = UnixDgramSocket::probe_connect(&missing).unwrap_err();
+        assert!(matches!(
+            missing_err,
+            DownError::Io(ref e) if e.kind() == io::ErrorKind::NotFound
+        ));
+
+        let path = test_sock_path("probe-live");
+        let receiver = UnixDgramSocket::bind(&path, true).unwrap();
+        UnixDgramSocket::probe_connect(&path).unwrap();
+
+        let mut buf = [0u8; 32];
+        assert!(
+            receiver.recv_authenticated(&mut buf).unwrap().is_none(),
+            "probe_connect must not enqueue any datagrams"
+        );
+
+        drop(receiver);
+        let stale_err = UnixDgramSocket::probe_connect(&path).unwrap_err();
+        assert!(matches!(
+            stale_err,
+            DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+        ));
         fs::remove_file(&path).unwrap();
     }
 }

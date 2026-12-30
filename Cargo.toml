@@ -3,6 +3,7 @@ members = [
     "system/down-runtime",
     "system/down-logd",
     "system/down-svcmgr",
+    "system/down-healthd",
     "down-system",
 ]
 resolver = "3"

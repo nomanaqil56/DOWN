@@ -59,6 +59,7 @@ for ext_file in \
     "${PROJECT_ROOT}/system/down-runtime/Cargo.toml" \
     "${PROJECT_ROOT}/system/down-logd/Cargo.toml" \
     "${PROJECT_ROOT}/system/down-svcmgr/Cargo.toml" \
+    "${PROJECT_ROOT}/system/down-healthd/Cargo.toml" \
     "${BR2_EXTERNAL_DIR}/external.desc" \
     "${BR2_EXTERNAL_DIR}/Config.in" \
     "${BR2_EXTERNAL_DIR}/external.mk" \
@@ -69,18 +70,22 @@ for ext_file in \
     "${BR2_EXTERNAL_DIR}/package/down-logd/down-logd.mk" \
     "${BR2_EXTERNAL_DIR}/package/down-svcmgr/Config.in" \
     "${BR2_EXTERNAL_DIR}/package/down-svcmgr/down-svcmgr.mk" \
+    "${BR2_EXTERNAL_DIR}/package/down-healthd/Config.in" \
+    "${BR2_EXTERNAL_DIR}/package/down-healthd/down-healthd.mk" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/post-build.sh" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/down/logd.conf" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/down/healthd.conf" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service" \
-    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr"; do
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S20down-healthd"; do
     if [ ! -f "${ext_file}" ]; then
         echo "ERROR: Missing BR2_EXTERNAL file: ${ext_file}" >&2
         exit 1
     fi
 done
 
-for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD BR2_PACKAGE_DOWN_SVCMGR; do
+for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD BR2_PACKAGE_DOWN_SVCMGR BR2_PACKAGE_DOWN_HEALTHD; do
     if ! grep -q "^${req_pkg}=y$" "${BUILDROOT_OUT}/.config"; then
         echo "ERROR: ${req_pkg}=y is not enabled in ${BUILDROOT_OUT}/.config" >&2
         exit 1
@@ -141,15 +146,17 @@ validate_arm64_elf() {
     fi
 }
 
-echo "[6/9] Building down-system, down-logd, and down-svcmgr packages through Buildroot (-j${JOBS})..."
+echo "[6/9] Building down-system, down-logd, down-svcmgr, and down-healthd packages through Buildroot (-j${JOBS})..."
 build_or_rebuild_br_pkg "down-system"
 build_or_rebuild_br_pkg "down-logd"
 build_or_rebuild_br_pkg "down-svcmgr"
+build_or_rebuild_br_pkg "down-healthd"
 
 echo "[7/9] Validating installed ARM64 ELF executables..."
 validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-info"
 validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-logd"
 validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-svcmgr"
+validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-healthd"
 
 echo "[8/9] Building complete Buildroot root filesystem and images (-j${JOBS})..."
 make -C "${BUILDROOT_OUT}" \
@@ -190,9 +197,11 @@ verify_rootfs_executable() {
 verify_rootfs_executable "/usr/bin/down-info"
 verify_rootfs_executable "/usr/bin/down-logd"
 verify_rootfs_executable "/usr/bin/down-svcmgr"
+verify_rootfs_executable "/usr/bin/down-healthd"
 verify_rootfs_executable "/etc/init.d/S15down-svcmgr"
+verify_rootfs_executable "/etc/init.d/S20down-healthd"
 
-for cfg_file in "/etc/down/logd.conf" "/etc/down/services/down-logd.service"; do
+for cfg_file in "/etc/down/logd.conf" "/etc/down/healthd.conf" "/etc/down/services/down-logd.service"; do
     cfg_stat="$("${DEBUGFS_BIN}" -R "stat ${cfg_file}" "${ROOTFS_IMG}" 2>&1)"
     echo "  ${cfg_file}:"
     echo "${cfg_stat}" | grep -E "Type: regular|Mode:  0644|User:     0   Group:     0|Size:"
@@ -217,7 +226,7 @@ for expected in 'NAME="DOWN OS"' 'ID=down' 'PRETTY_NAME="DOWN OS"' 'VERSION_ID="
     fi
 done
 
-echo "SUCCESS: DOWN OS build and rootfs verification completed (Milestone 3.2 + 3.3.2B)."
+echo "SUCCESS: DOWN OS build and rootfs verification completed (Milestone 3.2 + 3.3.2B + 3.3.3A)."
 echo "  Kernel : ${KERNEL_IMG}"
 echo "  RootFS : ${ROOTFS_IMG}"
 echo "  QEMU   : ${QEMU_SCRIPT}"

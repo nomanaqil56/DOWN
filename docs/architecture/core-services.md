@@ -1,7 +1,7 @@
 # DOWN Core Services Architecture
 
-- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B — DOWN Core Services Architecture, `down-runtime`, `down-logd`, and `down-svcmgr`
-- **Status**: `down-runtime` (`system/down-runtime/`), `down-logd` (`system/down-logd/` append-only daemon), and `down-svcmgr` (`system/down-svcmgr/` Phase 1 supervisor) are implemented; `down-healthd`, `down-init`, cgroup v2 process-tree containment, and `down-logd` ring/rotation extensions remain deferred to Milestone 3.3.3 and are NOT yet implemented
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B / 3.3.3A — DOWN Core Services Architecture, `down-runtime`, `down-logd`, `down-svcmgr`, and `down-healthd`
+- **Status**: `down-runtime` (`system/down-runtime/`), `down-logd` (`system/down-logd/` append-only daemon), `down-svcmgr` (`system/down-svcmgr/` Phase 1 supervisor), and `down-healthd` (`system/down-healthd/` health monitoring daemon) are implemented; `down-init`, cgroup v2 process-tree containment, and `down-logd` ring/rotation extensions remain deferred to subsequent Milestone 3.3.3 stages and are NOT yet implemented
 - **Target Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` baseline and future embedded/TV SoCs), glibc `2.44`, Rust `1.101.0`
 
 ## 1. Design Goals & Baseline Constraints
@@ -95,15 +95,14 @@ A focused, single-threaded `down-runtime` supervisor rather than a complex syste
 - **Future Cgroup v2 Memory Enforcement (Prerequisites)**:
   - `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` alone do not make cgroup v2 limits usable. Before `down-svcmgr` can enforce per-service `memory.high` / `memory.max` limits, DOWN OS must mount cgroup v2 (`mount -t cgroup2 none /sys/fs/cgroup`), verify `+memory` in `cgroup.controllers` and activate `+memory` in `cgroup.subtree_control`, grant `down-svcmgr` write/delegation permissions to manage service subtrees and `cgroup.procs`, and verify `memory.current`, `memory.high`, and `memory.max` behavior at runtime in QEMU.
 
-### 4.4 `down-healthd` (Health Monitor)
-Runs single-threaded in `epoll_wait()` using one coarse `timerfd` (default `10s` interval, `0%` CPU between ticks):
-- **Direct `/proc` and `/sys` Metrics (Available on Linux `6.18.7`)**:
-  - **CPU usage**: Delta of `/proc/stat` aggregate CPU jiffies (`user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`).
-  - **RAM usage**: `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `Slab`) plus per-service `VmRSS`/`Pss` from `/proc/<pid>/statm` and `/proc/<pid>/smaps_rollup` (and, in a future milestone after cgroup v2 mounting and `+memory` controller activation are implemented and verified, `memory.current` / `memory.high` / `memory.max`).
-  - **Available storage**: `statvfs()` on `/` and mounted data partitions discovered from `/proc/mounts`.
-  - **Uptime & load**: `/proc/uptime` and `/proc/loadavg`.
-  - **Thermals (future physical hardware)**: `/sys/class/thermal/thermal_zone*/temp` (optional; skipped gracefully if absent on QEMU).
-- **Service Health**: Polls `down-svcmgr` status socket at the same coarse tick (and optionally checks service watchdog timestamps) to flag crashed, quarantined, or memory-leaking services to `down-logd`.
+### 4.4 `down-healthd` (Health Monitor — Implemented in Milestone 3.3.3A)
+Implemented in [`system/down-healthd/`](file:///D:/DOWN/PROJECT/system/down-healthd/README.md) (detailed specification in [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md)), running single-threaded in `epoll_wait()` using one `TimerFd` (`10s` default interval, `0` idle CPU ticks between ticks):
+- **Direct `/proc` Metrics (Verified on QEMU ARM64 Linux `6.18.7`)**:
+  - **CPU usage**: Interval delta of `/proc/stat` aggregate jiffies (`user+nice`, `system+irq+softirq+steal`, `idle+iowait`), measurement interval (`ms`), and safe counter-reset handling (`PendingBaseline`/`CounterReset` reported as `none` rather than fabricating `0%`).
+  - **RAM usage**: `/proc/meminfo` (`MemTotal`, strictly kernel `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `Slab`, plus optional swap via `SwapTotal`/`SwapFree` when present) and per-process `VmRSS`/`Pss`/`Threads`/CPU% from `/proc/<pid>/status`, `/proc/<pid>/smaps_rollup`, and `(pid, starttime)`-verified `/proc/<pid>/stat` (in a future milestone after cgroup v2 mounting and `+memory` controller activation are verified, `memory.current` / `memory.high` / `memory.max` can be added).
+  - **Uptime & load**: Separated `/proc/uptime` `SYSTEM_UPTIME_MS` and monotonic `MONITORING_UPTIME_MS`, alongside `/proc/loadavg`.
+  - **Hardware sensors (QEMU `virt` honest exclusion)**: `/sys/class/thermal` and `/sys/class/hwmon` are empty on QEMU `virt`, so synthetic hardware sensor readings are not fabricated; optional future platform thermal reading remains deferred.
+- **Core Daemon Availability & Rate-Limited Alerts**: Asynchronously probes `/run/down/svcmgr.sock` (`PING`, `LIST`, `STATUS`) via nonblocking `UnixSeqpacketStream` and checks `/run/down/log.sock` via zero-datagram `probe_connect()`, evaluating `HEALTHY`/`DEGRADED`/`CRITICAL`/`UNKNOWN` with consecutive-sample hysteresis and rate-limited `down-logd` reporting. Exposes `/run/down/healthd.sock` (`DH` v1 `SOCK_SEQPACKET` + `SO_PEERCRED`), starting cleanly via BusyBox `/etc/init.d/S20down-healthd` after `S15down-svcmgr`.
 
 ### 4.5 `down-init` (Future Init System, Safe Migration & Rollback)
 BusyBox `/sbin/init`, `/etc/inittab`, and `/etc/init.d/*` remain completely untouched and preserved as the active init system throughout Milestones 3.2, 3.3.0, and early implementation. `down-init` will be introduced across four reversible stages and must never replace default `/sbin/init` before passing every acceptance test:

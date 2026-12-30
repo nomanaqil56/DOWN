@@ -42,7 +42,7 @@ echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep chec
     done
     TREE_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo tree --workspace --offline)"
     echo "${TREE_OUT}"
-    ! echo "${TREE_OUT}" | grep -E ' v[0-9]' | grep -qvE 'down-(info|logd|runtime|svcmgr) ' || fail "Unexpected external crate found in cargo tree"
+    ! echo "${TREE_OUT}" | grep -E ' v[0-9]' | grep -qvE 'down-(healthd|info|logd|runtime|svcmgr) ' || fail "Unexpected external crate found in cargo tree"
 )
 pass "Workspace fmt, tests (-D warnings), review regression assertions, and zero external dependencies verified"
 
