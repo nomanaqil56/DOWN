@@ -78,18 +78,19 @@ Implemented in [`system/down-logd/`](file:///D:/DOWN/PROJECT/system/down-logd/RE
 - **Current Output & Bounds**: Uses append-only bounded regular-file output at `/var/log/down.log` (`O_NOFOLLOW`, default `0640`, default `524,288`-byte `max_file_bytes` cap so `tmpfs` `/var/log -> ../tmp` cannot exhaust RAM) with graceful I/O error handling (`write_errors` counter, no crashes). Formatted into a `768`-byte stack buffer with daemon `UNIX_EPOCH` timestamps (`<secs>.<millis:03>`) without heap allocation on the hot path.
 - **Deferred Enhancements (Milestone 3.3.2+)**: In-memory tail ring buffer (`64–128 KiB` for `downctl logs`), multi-file size rotation (`256 KiB x 2`), monotonic `CLOCK_MONOTONIC` timestamp export in `down-runtime`, and `down-svcmgr` `stdout`/`stderr` + lifecycle forwarding (`down-svcmgr` is not implemented yet).
 
-### 4.3 `down-svcmgr` (Service Manager)
-A focused, simple supervisor rather than a complex systemd clone:
-- **Service Registration**: Static declarative unit files under `/etc/down/services/*.service` (read once at startup and on explicit reload via `downctl reload`). No dynamic arbitrary code execution or DBus activation.
-- **Dependency Ordering**: Static Directed Acyclic Graph (DAG) expressed via `after=`, `requires=`, and `wants=` keys, validated for cycles at load time.
-- **Startup & Supervision**:
-  - Spawns independent services concurrently as soon as their `after`/`requires` targets reach `Running`/`Ready`.
-  - Tracks child exits asynchronously via `signalfd(SIGCHLD)` + `waitpid(-1, WNOHANG)` — zero periodic child-polling.
+### 4.3 `down-svcmgr` (Service Manager) *(Design Specified — Milestone 3.3.2A; Not Yet Implemented)*
+A focused, single-threaded `down-runtime` supervisor rather than a complex systemd clone (full blueprint in [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), and [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md)):
+- **Service Registration**: Static declarative `UPPER_SNAKE_CASE` `KEY=VALUE` unit files under `/etc/down/services/<service_id>.service` (`<= 8 KiB`, `O_NOFOLLOW`, `root:root`, parsed via `KeyValueConfig` with duplicate and unknown keys rejected).
+- **Dependency Ordering**: Static Directed Acyclic Graph (DAG) expressed via `DEPENDS_ON` (hard ordering & runtime liveness) and `WANTS` (soft startup ordering), validated with Kahn's topological sort at load time to reject missing deps and cycles before launch.
+- **Startup, Readiness & Supervision**:
+  - Uses a strict 10-state lifecycle (`Inactive`, `Queued`, `Starting`, `Running`, `Ready`, `Stopping`, `Stopped`, `Failed`, `Restarting`, `Quarantined`), explicitly distinguishing a live process (`Running`) from operational readiness (`Ready` via kernel-authenticated `READY=1` or `READINESS_MODE=none`).
+  - Launches children via single-threaded `fork()` + async-signal-safe setup (`setpgid(0, 0)`, `PR_SET_PDEATHSIG`, UID/GID drop, sanitized env, `stdout`/`stderr` capture pipes) + `execve()`, reaping asynchronously via `signalfd(SIGCHLD)` + `waitpid(-1, WNOHANG)` with `PR_SET_CHILD_SUBREAPER` and `pidfd` reuse protection.
 - **Restart & Failure Policies**:
-  - Per-service `restart=never|on-failure|always`, exponential backoff, and crash burst quarantine (e.g., max 5 failures in 30s -> `Quarantined`) to avoid 100% CPU fork loops.
-- **Graceful Shutdown & Status**:
-  - Stops services in reverse topological order (`SIGTERM` -> bounded `timerfd` grace period -> `SIGKILL`), flushing `down-logd` last.
-  - Exposes live status (`state`, `pid`, `restarts`, `uptime_s`, `last_exit`) over `/run/down/svcmgr.sock` (`SOCK_SEQPACKET`, authenticating connected peers via `SO_PEERCRED`).
+  - Per-unit `RESTART_POLICY=never|on-failure|always`, bounded exponential backoff scheduled on **one multiplexed `TimerFd`**, and burst-window quarantine (`RESTART_LIMIT` within `RESTART_WINDOW` -> `Quarantined`) to eliminate crash-loop CPU/RAM exhaustion.
+- **Graceful Shutdown, Resource Ownership & IPC**:
+  - Owns `/run/down/` (`0755`, `root:root`) under exclusive `svcmgr.lock` (`flock`) and explicitly manages `svcmgr.sock`, `notify.sock`, and unit `MANAGED_SOCKET` cleanup pre-start/post-reap without relying on racy `Drop` unlinks.
+  - Stops services in reverse topological order (`SIGTERM -pgid` -> `STOP_TIMEOUT` -> `SIGKILL -pgid`), keeping `down-logd` last.
+  - Exposes bounded `SOCK_SEQPACKET` RPC over `/run/down/svcmgr.sock` (`SO_PEERCRED` authenticated) and readiness correlation on `/run/down/notify.sock` (`SCM_CREDENTIALS.pid == unit.pid`), starting initially alongside BusyBox PID 1 via `/etc/init.d/S15down-svcmgr`.
 - **Future Cgroup v2 Memory Enforcement (Prerequisites)**:
   - `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` alone do not make cgroup v2 limits usable. Before `down-svcmgr` can enforce per-service `memory.high` / `memory.max` limits, DOWN OS must mount cgroup v2 (`mount -t cgroup2 none /sys/fs/cgroup`), verify `+memory` in `cgroup.controllers` and activate `+memory` in `cgroup.subtree_control`, grant `down-svcmgr` write/delegation permissions to manage service subtrees and `cgroup.procs`, and verify `memory.current`, `memory.high`, and `memory.max` behavior at runtime in QEMU.
 

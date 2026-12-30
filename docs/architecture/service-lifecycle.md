@@ -1,59 +1,68 @@
 # DOWN Service Lifecycle Specification
 
-- **Milestone**: 3.3.0 — DOWN Core Services Architecture Design
-- **Scope**: State machine, dependency orchestration, crash handling, and shutdown semantics for `down-svcmgr`, `down-runtime`, and `down-init`.
+- **Milestone**: 3.3.0 / 3.3.2A — DOWN Core Services Architecture & Service Manager Blueprint
+- **Scope**: State machine, dependency orchestration, crash handling, and shutdown semantics for `down-svcmgr`, `down-runtime`, and future `down-init`.
+- **Detailed Blueprints**: See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), and [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) (design specifications; `down-svcmgr` and `down-init` are **not yet implemented**).
 
 ## 1. Service Configuration & Dependency Representation
 
-Services are declared in flat, human-auditable `KEY=VALUE` unit files under `/etc/down/services/<name>.service`:
+Services are declared in flat, human-auditable `UPPER_SNAKE_CASE` `KEY=VALUE` unit files under `/etc/down/services/<service_id>.service` (bounded to `8 KiB`, rejecting duplicates and unknown keys; full validation rules in [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md)):
 
 ```ini
-name=down-healthd
-exec=/usr/bin/down-healthd
-args=--interval-sec 10
-type=notify
-after=down-logd
-requires=down-logd
-restart=on-failure
-restart_delay_ms=250
-burst_limit=5
-burst_window_s=30
-stop_timeout_ms=2000
-mem_limit_kb=4096
+SERVICE_ID=down-healthd
+EXEC=/usr/bin/down-healthd
+ARGUMENTS=--interval-sec 10
+USER=root
+GROUP=root
+READINESS_MODE=notify
+DEPENDS_ON=down-logd
+START_TIMEOUT=5000
+STOP_TIMEOUT=2000
+RESTART_POLICY=on-failure
+RESTART_LIMIT=5
+RESTART_WINDOW=30
+RESTART_DELAY=250
+REQUIRED=false
+MANAGED_SOCKET=/run/down/healthd.sock
 ```
 
 ### Dependency Semantics
-- **`after=` (Ordering edge)**: Target must transition to `Running` (for `type=notify`, after `READY=1`; for `type=simple`, immediately after `exec` succeeds) before this service is spawned.
-- **`requires=` (Hard dependency)**: Implies `after=`; if a required dependency fails permanently (`Quarantined` or `Stopped`), `down-svcmgr` stops dependent services cleanly in reverse order.
-- **`wants=` (Soft dependency)**: Implies `after=` if enabled, but failure of the wanted service does not tear down the dependent service (e.g., `down-tv-ui` `wants=down-netd`).
-- **Cycle Validation**: `down-svcmgr` runs Kahn's topological sort at manifest load. Cycles reject the invalid unit immediately and log an `ERROR` to `down-logd` without hanging boot.
+- **`DEPENDS_ON` (Hard dependency & ordering edge)**: Listed units must exist and reach **`Ready`** (`READY=1` authenticated via `SCM_CREDENTIALS`, or `READINESS_MODE=none` after `execve` succeeds) before this service leaves `Queued`. If a hard dependency enters `Quarantined` or `Stopped`, `down-svcmgr` stops dependent services cleanly in reverse topological order.
+- **`WANTS` (Soft ordering edge)**: If listed target exists, start waits only until target settles (`Ready`, `Failed`, `Stopped`, `Quarantined`, or missing), and target failure does not tear down the dependent unit (e.g., `down-tv-ui` sets `WANTS=down-netd`).
+- **Cycle Validation**: `down-svcmgr` runs Kahn's topological sort at manifest load/reload. Missing hard dependencies and cycles reject the affected units immediately (`ERROR` to `down-logd`) without hanging boot.
 
 ## 2. Lifecycle State Machine
 
+`down-svcmgr` uses a strict 10-state machine that distinguishes a **live process** (`Running`) from an **operational service** (`Ready`):
+
 ```text
-                start requested (deps satisfied)
-  +---------+ -------------------------------------> +----------+
-  | Stopped |                                        | Starting |
-  +---------+ <------------------------------------- +----+-----+
-       ^        stop completes / start aborted            |
-       |                                                  | READY=1 (notify)
-       |                                                  | or exec ok (simple)
-       |                                                  v
-  +----+-----+   stop requested / hard dep lost     +-----+-----+
-  | Stopping | <------------------------------------+  Running  |
-  +----------+                                      +-----+-----+
-       ^                                                  |
-       |          unexpected exit / readiness timeout     |
-       |          (SIGCHLD reaped via waitpid)            v
-       |                                            +-----+-----+
-       |    burst_limit exceeded / restart=never    |  Failed   |
-       +--------------------------------------------+-----+-----+
-       |    (-> Quarantined; manual reset needed)         |
-       |                                                  | restart policy allows
-       |                                                  v
-       |          timerfd backoff expires           +-----+---------+
-       +--------------------------------------------+ RestartBackoff|
-                  (if stop requested while waiting) +---------------+
+  [Load Manifest] --> Inactive
+                         | (boot / START)
+                         v
+                       Queued <------------------------------+
+                         | (all DEPENDS_ON == Ready          | (backoff timer
+                         |  & WANTS settled)                 |  expires)
+                         v                                   |
+                      Starting -----(fork/exec error)----> Failed
+                         |                                   ^  |
+       (exec ok)         |         (unexpected exit / crash) |  | (burst <= limit &
+         +---------------+--------------------+              |  |  policy allows)
+         v                                    |              |  v
+      Running --(READY=1 or mode=none)--> Ready              | Restarting
+       |   ^                               |                 |   |
+       |   +-------(WATCHDOG=1)------------+                 |   | (STOP /
+       |                                                     |   |  shutdown)
+       +---(START_TIMEOUT / crash)---+     (STOP / shutdown /|   |
+                                     |      dep lost /       |   |
+                                     v      WATCHDOG expiry) |   |
+                                  Stopping <-----------------+   |
+                                     |                           |
+                    (reaped after    | (timeout -> SIGKILL)      |
+                     requested stop) +-----> Stopped <-----------+
+                                               ^
+      Failed ---(RESTART_LIMIT exceeded)---> Quarantined
+        |                                       |
+        +---(policy=never)-----> Stopped        +--(manual RESET / START)--> Inactive / Queued
 ```
 
 ## 3. Lifecycle Phases

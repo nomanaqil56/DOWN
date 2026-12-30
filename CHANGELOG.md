@@ -2,6 +2,19 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A] - 2026-12-30
+
+### Added (Design Blueprint Only — `down-svcmgr` Not Yet Implemented)
+- [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md): Defined `down-svcmgr` component responsibilities, 9-module internal structure (`system/down-svcmgr/`), 10-state lifecycle machine (`Inactive`, `Queued`, `Starting`, `Running`, `Ready`, `Stopping`, `Stopped`, `Failed`, `Restarting`, `Quarantined`), Kahn DAG resolution pseudocode, unmeasured resource budgets, and open engineering questions.
+- [`docs/architecture/service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md): Specified `/etc/down/services/<service_id>.service` `UPPER_SNAKE_CASE` `KEY=VALUE` format reusing `down_runtime::config::KeyValueConfig` (`8 KiB` cap, `O_NOFOLLOW`, Phase 1 vs. deferred field classification) and three complete manifests (`down-logd`, `down-netd`, `down-tv-ui`).
+- [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md): Specified single-threaded `fork()` + `execve()`, `signalfd(SIGCHLD)` + `waitpid` + `pidfd`, `-pgid` process groups, `PR_SET_CHILD_SUBREAPER`, single multiplexed `TimerFd` exponential backoff, burst quarantine, dependency failure propagation, and reverse-order shutdown.
+- [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md): Specified `/run/down/svcmgr.sock` (`DS` v1 `SOCK_SEQPACKET` + `SO_PEERCRED`), `/run/down/notify.sock` (`SCM_CREDENTIALS.pid == unit.pid`), explicit `/run/down/` + `MANAGED_SOCKET` ownership under `flock(svcmgr.lock)`, Phase 1 vs. deferred security boundaries, and BusyBox `S15down-svcmgr` coexistence.
+- [`docs/decisions/0003-service-manager-design.md`](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md): Documented ADR-0003 design decisions, rejected alternatives, trade-offs, and uncertainties.
+
+### Changed
+- [`docs/architecture/core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/architecture/service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), and [`docs/architecture/resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md): Aligned service manifests, 10-state transitions, wire-framing cross-references, and unmeasured budget baselines with Milestone 3.3.2A specifications (zero Rust, Buildroot, or kernel source files modified).
+- [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md): Added Milestone 3.3.2A under Completed and defined Milestone 3.3.2B (`down-svcmgr` Implementation) and Milestone 3.3.3 under Next Up.
+
 ## [Milestone 3.3.1B Correction] - 2026-12-29
 
 ### Fixed

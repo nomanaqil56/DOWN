@@ -36,8 +36,9 @@ All runtime sockets reside on `/run/down/` (RAM-backed `tmpfs`, already mounted 
 
 ### 3.3 Compact Wire Framing
 Avoid heavyweight serialization dependencies (`serde_json`, `protobuf`, XML) in core daemons:
-- **Requests / Responses (`SOCK_SEQPACKET`)**: Fixed `8`-byte binary header (`magic: [u8; 2]`, `version: u8`, `op: u8`, `flags: u16`, `payload_len: u16`) followed by compact UTF-8 `KEY=VALUE\n` lines or fixed binary records, capped at **`4,096` bytes** (`4 KiB`) per message.
-  - Readable with tiny pure-Rust parsing in `down-runtime` (`< 150` lines, zero external crates, zero heap-explosion vectors).
+- **Requests / Responses (`SOCK_SEQPACKET`)**: Fixed `8`-byte little-endian binary header (`magic: [u8; 2]`, `version: u8`, `op: u8`, `flags: u16`, `payload_len: u16`) followed by compact UTF-8 `KEY=VALUE\n` lines or fixed binary records, capped at **`4,096` bytes** (`4 KiB`) per message.
+  - Readable with tiny pure-Rust parsing in `down-runtime` (`zero external crates`, `zero heap-explosion vectors`).
+  - Full `down-svcmgr` wire spec (`magic = "DS"`, `version = 1`, opcodes `0x01..0x09` `PING`–`RELOAD`, `SO_PEERCRED` authorization, `/run/down/notify.sock` PID correlation, and `/run/down/` + `MANAGED_SOCKET` ownership) is defined in [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) *(Milestone 3.3.2A design specification; not yet implemented)*.
 - **Log Datagrams (`SOCK_DGRAM`)**: Wire format `<LEVEL>\0<SERVICE>\0<MESSAGE>` implemented by `down-logd` (`Milestone 3.3.1B`) capped at **`576` bytes** (`<= 32`-byte ASCII `[A-Za-z0-9._-]` service ID, `<= 512`-byte UTF-8 message, `8` severity levels `EMERGENCY..DEBUG`), received via `recv_authenticated` into a `[u8; 576]` stack buffer and formatted in a `[u8; 768]` stack buffer with **zero heap allocation** on the log hot path. (Note: minimal Linux `6.18.7` defaults `net.unix.max_dgram_qlen` to `10`, so `MSG_DONTWAIT` senders rely on `down-logd`'s continuous `epoll` draining or future sysctl tuning if large startup bursts occur.)
 
 ### 3.4 Zero-Copy Media / Graphics Path (Future TV Services)

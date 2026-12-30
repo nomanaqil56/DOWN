@@ -33,12 +33,23 @@
 - Packaged `down-logd` in Buildroot `BR2_EXTERNAL` (`package/down-logd/`, `BR2_PACKAGE_DOWN_LOGD=y` in `down_qemu_aarch64_defconfig`, installed to `/usr/bin/down-logd`), sharing `DOWN_BUILD_RUST_PACKAGE` in `external.mk` and `build-down.sh` rootfs verification.
 - Verified `38/38` host tests, Buildroot stripped ARM64 binary (`299,656` bytes), `38/38` ARM64 tests inside QEMU Linux `6.18.7` (`24` `down-runtime` + `2` `down-info` + `7` `down-logd` lib + `1` `down-logd` bin + `4` `logd_integration`), and live `/usr/bin/down-logd` execution (`Threads: 1`, `Pss: 588 KiB`, `VmRSS: 1,604 KiB`, clean `SIGTERM` exit, and non-destructive `/run/down/log.sock` preservation).
 
+### Milestone 3.3.2A: Service Manager Architecture & Engineering Specification (Completed 2026-12-30)
+- Designed the complete engineering blueprint for `down-svcmgr` without modifying Rust runtime code, Buildroot packaging, kernel config, or BusyBox PID 1:
+  - [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) (component boundaries, crate layout, 10-state machine distinguishing `Running` vs. `Ready`, Kahn DAG resolution, resource budgets marked `NOT MEASURED`).
+  - [`docs/architecture/service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md) (`UPPER_SNAKE_CASE` `KEY=VALUE` unit format via `KeyValueConfig`, `8 KiB` cap, Phase 1 vs. deferred fields, and 3 reference manifests).
+  - [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) (single-threaded `fork`+`execve`, `signalfd(SIGCHLD)` + `waitpid` + `pidfd`, `-pgid` + `PR_SET_CHILD_SUBREAPER`, multiplexed `TimerFd` exponential backoff, burst quarantine, reverse-order shutdown).
+  - [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) (`/run/down/svcmgr.sock` `DS` v1 `SOCK_SEQPACKET` + `SO_PEERCRED`, `/run/down/notify.sock` PID correlation, explicit `/run/down/` + `MANAGED_SOCKET` ownership under `flock`, and BusyBox `S15down-svcmgr` coexistence).
+  - [`docs/decisions/0003-service-manager-design.md`](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md) (ADR-0003).
+
 ---
 
 ## Next Up
 
-### Milestone 3.3.2: `down-svcmgr`, `down-healthd`, & `down-init` Coexistence
-- Implement `down-svcmgr` (`stdout`/`stderr` capture, `/run/down/` lifecycle ownership & pre-clean, DAG dependencies, `NOTIFY_SOCKET`, burst quarantine), `down-healthd`, future `down-logd` ring/rotation, future cgroup v2 setup/verification, and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
+### Milestone 3.3.2B: `down-svcmgr` Implementation
+- Implement `down-svcmgr` per Milestone 3.3.2A specifications (`/etc/down/services/*.service`, Kahn DAG, `fork`+`execve` supervision with `stdout`/`stderr` capture, multiplexed `TimerFd`, `/run/down/` lifecycle ownership, `/run/down/svcmgr.sock` & `notify.sock`, BusyBox `S15down-svcmgr` integration), compile and verify in Buildroot + ARM64 QEMU, and measure actual `Pss`/`VmRSS`/startup metrics.
+
+### Milestone 3.3.3: `down-healthd`, Log Rotation, Cgroup v2 & `down-init` Coexistence
+- Implement `down-healthd`, `down-logd` ring/rotation, verified cgroup v2 mount/delegation/memory limits, and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.
