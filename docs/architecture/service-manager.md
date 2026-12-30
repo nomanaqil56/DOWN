@@ -1,7 +1,7 @@
 # DOWN Service Manager Architecture (`down-svcmgr`)
 
-- **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
-- **Status**: Approved Design Blueprint (Design-only; **not yet implemented or runtime-tested**)
+- **Milestone**: 3.3.2A (Design Specification) / 3.3.2B (`down-svcmgr` Core Implementation Completed)
+- **Status**: Implemented in [`system/down-svcmgr/`](file:///D:/DOWN/PROJECT/system/down-svcmgr/README.md) (`BR2_PACKAGE_DOWN_SVCMGR=y`, QEMU ARM64 verified). Cgroup v2 process-tree containment, `down-healthd`, and `down-init` remain deferred to Milestone 3.3.3.
 - **Target Platform**: Linux `6.18.7` (`aarch64` QEMU `virt` and embedded/TV SoCs), glibc `2.44`, Rust `1.101.0` (`edition = "2024"`), Buildroot `2026.11`
 
 > Detailed specifications for manifests, supervision/recovery, IPC/ownership, and ADR rationale live in [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), and [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md).

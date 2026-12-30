@@ -2,7 +2,7 @@
 
 - **Milestone**: 3.3.0 / 3.3.2A — DOWN Core Services Architecture & Service Manager Blueprint
 - **Scope**: State machine, dependency orchestration, crash handling, and shutdown semantics for `down-svcmgr`, `down-runtime`, and future `down-init`.
-- **Detailed Blueprints**: See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), and [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) (design specifications; `down-svcmgr` and `down-init` are **not yet implemented**).
+- **Detailed Blueprints & Implementation**: See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), and [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) (`down-svcmgr` is implemented in [`system/down-svcmgr/`](file:///D:/DOWN/PROJECT/system/down-svcmgr/README.md); `down-init` and `down-healthd` remain **not yet implemented**).
 
 ## 1. Service Configuration & Dependency Representation
 

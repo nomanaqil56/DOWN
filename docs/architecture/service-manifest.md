@@ -1,7 +1,7 @@
 # DOWN Service Manifest Specification
 
-- **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
-- **Status**: Design Specification (**not yet implemented**)
+- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Implemented in [`system/down-svcmgr/src/manifest.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/manifest.rs))
+- **Status**: Implemented & QEMU Verified (`down-logd.service` + `/etc/down/logd.conf`)
 - **Directory**: `/etc/down/services/<service_id>.service`
 
 ---

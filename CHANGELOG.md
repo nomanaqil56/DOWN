@@ -2,6 +2,20 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2B] - 2026-12-30
+
+### Added
+- **Shared Runtime Safety & Procfs Helpers ([`system/down-runtime/`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md))**: Added `KeyValueConfig::parse_file_nofollow()` (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` + regular-file verification) and `/proc/<pid>/stat` field 22 `starttime` parsers (`parse_proc_stat_starttime`, `read_proc_starttime`) with unit tests.
+- **DOWN Core Service Manager ([`system/down-svcmgr/`](file:///D:/DOWN/PROJECT/system/down-svcmgr/README.md))**: Implemented zero-dependency, single-threaded `epoll`/`signalfd`/`pidfd`/`timerfd` service supervisor (`manifest`, `graph`, `state`, `process`, `timer`, `notify`, `ipc`, `manager`, `sys`, `main`) and built-in synchronous `ctl` client (`ping`, `list`, `status`, `start`, `stop`, `restart`, `reset --ack-unverified-tree`, `shutdown`, `reload`):
+  - Enforces strict `UPPER_SNAKE_CASE` unit parsing (`<= 8 KiB`, `O_NOFOLLOW`, `<= 0644`, `root:root`, parent-side `/etc/passwd` & `/etc/group` resolution, non-shell `ARGUMENTS`) and Kahn + `u64` DAG classification (`MissingDependency`, `CycleMember`, `BlockedByInvalidDependency`, `[WANTS_SKIPPED]`, reverse shutdown with `down-logd` last).
+  - Implements two-phase atomic `/run/down/state/<SERVICE_ID>.meta` (`PHASE=launching|forked|running`) + `gate_pipe` pre-`execve()` barrier, bidirectional `exec_pipe` + `waitpid(WNOHANG) == 0` liveness check + `SIGCHLD`-first draining, read-end-only `O_NONBLOCK` `stdout`/`stderr` pipes (`<= 4 KiB` quantum, `512 B` line buffers, nonblocking `/run/down/log.sock` forwarder with drop accounting), authenticated `/run/down/notify.sock` (`0666`, `SCM_CREDENTIALS.pid == unit.pid`), `/run/down/svcmgr.sock` (`0600`, `DS` v1 `SOCK_SEQPACKET` + `SO_PEERCRED`), and fail-closed Phase 1 quarantine & crash recovery (retaining post-`execve()` `.meta` and sockets regardless of `ENOENT` until Milestone 3.3.3 cgroup v2 verification).
+- **Buildroot & BusyBox Boot Integration (`buildroot/down-external/`)**: Added [`package/down-svcmgr/`](file:///D:/DOWN/PROJECT/buildroot/down-external/package/down-svcmgr/down-svcmgr.mk), registered in [`Config.in`](file:///D:/DOWN/PROJECT/buildroot/down-external/Config.in), [`external.mk`](file:///D:/DOWN/PROJECT/buildroot/down-external/external.mk), and [`down_qemu_aarch64_defconfig`](file:///D:/DOWN/PROJECT/buildroot/down-external/configs/down_qemu_aarch64_defconfig) (`BR2_PACKAGE_DOWN_SVCMGR=y`); added `/etc/down/logd.conf`, `/etc/down/services/down-logd.service`, `/etc/init.d/S15down-svcmgr`, normalized modes in [`post-build.sh`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/post-build.sh), updated [`build-down.sh`](file:///D:/DOWN/PROJECT/down-system/scripts/build-down.sh), and created [`tests/verify-milestone-3.3.2B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.2B.sh).
+
+### Verified
+- **Host Workspace**: `cargo fmt --all -- --check`, `RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1` (`66/66` tests: `26` `down-runtime`, `12` `down-logd`, `2` `down-info`, `26` `down-svcmgr` unit + subprocess integration), and `cargo tree --workspace --offline` (`0` external crates).
+- **ARM64 Build & Image**: `build-down.sh`, `verify-milestone-3.2.sh` (`5/5`), and `verify-milestone-3.3.2B.sh` (`5/5`) passed (`496,280 B` stripped ARM64 ELF for `down-svcmgr`).
+- **Live QEMU ARM64 `cortex-a53` (`Linux 6.18.7`)**: Preserved BusyBox `/sbin/init` PID 1; measured `down-svcmgr` (`Threads: 1`, `Pss: 788 kB`, `VmRSS: 1,956 kB`, `Private_Dirty: 156 kB`, `0` CPU ticks across 2s idle window) supervising `down-logd` (`Pss: 562 kB`, `VmRSS: 1,624 kB`, `STATE=Ready`); verified `ctl` reload/start/privilege-drop/stop/quarantine/override-reset and clean `poweroff` (`QEMU_EXIT_CODE=0`).
+
 ## [Milestone 3.3.2A Exec Confirmation Correlation] - 2026-12-30
 
 ### Changed (Documentation-Only Protocol Fix — `down-svcmgr` Not Yet Implemented)

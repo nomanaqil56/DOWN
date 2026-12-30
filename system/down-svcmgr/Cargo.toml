@@ -1,0 +1,12 @@
+[package]
+name = "down-svcmgr"
+version = "0.1.0"
+edition = "2024"
+description = "Core service manager and process supervisor for DOWN OS"
+
+[[bin]]
+name = "down-svcmgr"
+path = "src/main.rs"
+
+[dependencies]
+down-runtime = { path = "../down-runtime" }

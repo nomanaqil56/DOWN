@@ -1,7 +1,7 @@
 # DOWN Core Services Architecture
 
-- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B — DOWN Core Services Architecture, `down-runtime`, and `down-logd`
-- **Status**: `down-runtime` (`system/down-runtime/`, Milestone 3.3.1A) and `down-logd` (`system/down-logd/`, Milestone 3.3.1B append-only daemon) are implemented; `down-svcmgr`, `down-healthd`, `down-init`, and future ring/rotation extensions remain design-only and are NOT yet implemented
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B — DOWN Core Services Architecture, `down-runtime`, `down-logd`, and `down-svcmgr`
+- **Status**: `down-runtime` (`system/down-runtime/`), `down-logd` (`system/down-logd/` append-only daemon), and `down-svcmgr` (`system/down-svcmgr/` Phase 1 supervisor) are implemented; `down-healthd`, `down-init`, cgroup v2 process-tree containment, and `down-logd` ring/rotation extensions remain deferred to Milestone 3.3.3 and are NOT yet implemented
 - **Target Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` baseline and future embedded/TV SoCs), glibc `2.44`, Rust `1.101.0`
 
 ## 1. Design Goals & Baseline Constraints

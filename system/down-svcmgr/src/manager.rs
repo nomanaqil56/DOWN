@@ -1,0 +1,1887 @@
+//! Central single-threaded `Epoll` service orchestration loop (`down-svcmgr`).
+
+use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use down_runtime::config::{ConfigOptions, KeyValueConfig};
+use down_runtime::error::{DownError, Result};
+use down_runtime::event::{
+    Epoll, EpollEvent, EventMask, SignalFd, SignalMaskGuard, SignalSet, TimerFd, signals,
+};
+use down_runtime::notify::{NotifyReceiver, NotifyState};
+use down_runtime::sysinfo::read_proc_starttime;
+
+use crate::graph::{DependencyGraph, NodeIssue, RejectedUnit};
+use crate::ipc::{ControlServer, FLAG_ERROR, FLAG_TRUNCATED, MAX_PAYLOAD_BYTES, RpcOp};
+use crate::manifest::{
+    DEFAULT_SERVICES_DIR, ManifestPolicy, ServiceManifest, discover_services, validate_service_id,
+};
+use crate::notify::{LogForwarder, LogLevel, SendLogOutcome, bind_notify_receiver};
+use crate::process::{
+    self, EXEC_CONFIRM_TIMEOUT_MS, ExecConfirmOutcome, FINAL_DRAIN_CAP_BYTES, LaunchResult,
+    PIPE_READ_QUANTUM_BYTES, STOP_KILL_REAP_GRACE_MS,
+};
+use crate::state::{
+    MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths, RuntimeStore,
+    ServiceState, UnitSlot,
+};
+use crate::sys::{self};
+use crate::timer::{IPC_IDLE_SWEEP_MS, TimerScheduler, TimerTarget};
+
+const TOKEN_SIGNAL: u64 = 1;
+const TOKEN_TIMER: u64 = 2;
+const TOKEN_NOTIFY: u64 = 3;
+const TOKEN_IPC_LISTEN: u64 = 4;
+const TOKEN_EXEC_BASE: u64 = 0x100;
+const TOKEN_STDOUT_BASE: u64 = 0x200;
+const TOKEN_STDERR_BASE: u64 = 0x300;
+const TOKEN_RECOVERY_PIDFD_BASE: u64 = 0x400;
+const TOKEN_UNIT_PIDFD_BASE: u64 = 0x500;
+const TOKEN_IPC_CLIENT_BASE: u64 = 0x1000;
+
+pub const DEFAULT_SHUTDOWN_WALL_MS: u64 = 15_000;
+
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    pub services_dir: PathBuf,
+    pub runtime_paths: RuntimePaths,
+    pub manifest_policy: ManifestPolicy,
+    pub require_ipc_uid: Option<u32>,
+    pub auto_start_units: bool,
+    pub shutdown_wall_timeout_ms: u64,
+}
+
+impl ManagerConfig {
+    pub fn production() -> Self {
+        Self {
+            services_dir: PathBuf::from(DEFAULT_SERVICES_DIR),
+            runtime_paths: RuntimePaths::production(),
+            manifest_policy: ManifestPolicy::production(),
+            require_ipc_uid: Some(0),
+            auto_start_units: true,
+            shutdown_wall_timeout_ms: DEFAULT_SHUTDOWN_WALL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitStatusView {
+    pub service_id: String,
+    pub state: ServiceState,
+    pub pid: Option<i32>,
+    pub restarts: u64,
+    pub quarantine_reason: QuarantineReason,
+    pub dropped_log_lines: u64,
+    pub dropped_log_bytes: u64,
+}
+
+pub struct DownSvcmgr {
+    config: ManagerConfig,
+    _sig_guard: SignalMaskGuard,
+    signalfd: SignalFd,
+    epoll: Epoll,
+    timerfd: TimerFd,
+    timers: TimerScheduler,
+    store: RuntimeStore,
+    devnull_fd: OwnedFd,
+    notify_rx: NotifyReceiver,
+    log_fwd: LogForwarder,
+    ipc_srv: ControlServer,
+    dag: DependencyGraph,
+    units: Vec<UnitSlot>,
+    unit_index: HashMap<String, usize>,
+    rejected_units: Vec<RejectedUnit>,
+    recovery_active: Vec<bool>,
+    registered_fds: HashSet<u64>,
+    client_fds: HashMap<u64, i32>,
+    shutting_down: bool,
+    shutdown_complete: bool,
+    started_monotonic_ms: u64,
+}
+
+impl DownSvcmgr {
+    pub fn start(config: ManagerConfig) -> Result<Self> {
+        if let Err(err) = sys::set_child_subreaper(true) {
+            eprintln!("down-svcmgr [WARNING]: PR_SET_CHILD_SUBREAPER unavailable: {err}");
+        }
+
+        let mut sigset = SignalSet::empty()?;
+        sigset.add(signals::SIGINT)?;
+        sigset.add(signals::SIGTERM)?;
+        sigset.add(signals::SIGCHLD)?;
+        let sig_guard = sigset.block()?;
+        let signalfd = SignalFd::new(&sigset)?;
+
+        let store = RuntimeStore::open_and_lock(config.runtime_paths.clone())?;
+        let cleaned_tmp = store.clean_stale_tmp_files();
+        store.unlink_manager_socket("svcmgr.sock");
+        store.unlink_manager_socket("notify.sock");
+
+        let devnull_fd = process::open_dev_null()?;
+        let epoll = Epoll::new()?;
+        let timerfd = TimerFd::new()?;
+        let timers = TimerScheduler::new();
+        let log_fwd = LogForwarder::new(&store.paths.log_sock)?;
+        let notify_rx = bind_notify_receiver(&store.paths.notify_sock)?;
+        let ipc_srv = ControlServer::bind(&store.paths.svcmgr_sock, config.require_ipc_uid)?;
+
+        epoll.add(signalfd.as_fd(), TOKEN_SIGNAL, EventMask::IN)?;
+        epoll.add(timerfd.as_fd(), TOKEN_TIMER, EventMask::IN)?;
+        epoll.add(notify_rx.as_fd(), TOKEN_NOTIFY, EventMask::IN)?;
+        epoll.add(ipc_srv.listener_fd(), TOKEN_IPC_LISTEN, EventMask::IN)?;
+
+        if !cleaned_tmp.is_empty() {
+            log_fwd.log_manager(
+                LogLevel::Notice,
+                &format!("cleaned {} stale .meta.tmp file(s)", cleaned_tmp.len()),
+                false,
+            );
+        }
+
+        let report = discover_services(&config.services_dir, &config.manifest_policy)?;
+        for inv in &report.invalid {
+            log_fwd.log_manager(
+                LogLevel::Error,
+                &format!(
+                    "invalid service manifest '{}': {}",
+                    inv.path.display(),
+                    inv.error
+                ),
+                true,
+            );
+        }
+
+        let dag = DependencyGraph::build(&report.valid, &report.invalid)?;
+        for rej in dag.rejected() {
+            let msg = match &rej.issue {
+                NodeIssue::InvalidManifest(e) => format!("[INVALID_MANIFEST] {}: {e}", rej.unit_id),
+                NodeIssue::MissingDependency(d) => {
+                    format!("[MISSING_DEP] {} missing HARD dep '{d}'", rej.unit_id)
+                }
+                NodeIssue::CycleMember => {
+                    format!("[CYCLE_MEMBER] {} is part of dependency cycle", rej.unit_id)
+                }
+                NodeIssue::BlockedByInvalidDependency(d) => {
+                    format!(
+                        "[BLOCKED_BY_INVALID] {} blocked by invalid/cyclic '{d}'",
+                        rej.unit_id
+                    )
+                }
+            };
+            log_fwd.log_manager(LogLevel::Error, &msg, true);
+        }
+        for skipped in dag.skipped_wants() {
+            log_fwd.log_manager(
+                LogLevel::Warning,
+                &format!(
+                    "[WANTS_SKIPPED] '{}' skipping WANTS '{}': {}",
+                    skipped.unit_id, skipped.target_id, skipped.reason
+                ),
+                false,
+            );
+        }
+
+        let manifest_by_id: HashMap<&str, &ServiceManifest> = report
+            .valid
+            .iter()
+            .map(|m| (m.service_id.as_str(), m))
+            .collect();
+
+        let mut units = Vec::with_capacity(dag.launch_order().len());
+        let mut unit_index = HashMap::with_capacity(dag.launch_order().len());
+        for (idx, id) in dag.launch_order().iter().enumerate() {
+            let manifest = manifest_by_id
+                .get(id.as_str())
+                .ok_or(DownError::InvalidInput("missing manifest in launch_order"))?;
+            unit_index.insert(id.clone(), idx);
+            units.push(UnitSlot::new((*manifest).clone()));
+        }
+
+        let unit_len = units.len();
+        let started_monotonic_ms = sys::monotonic_now_ms();
+        let mut mgr = Self {
+            config,
+            _sig_guard: sig_guard,
+            signalfd,
+            epoll,
+            timerfd,
+            timers,
+            store,
+            devnull_fd,
+            notify_rx,
+            log_fwd,
+            ipc_srv,
+            rejected_units: dag.rejected().to_vec(),
+            dag,
+            units,
+            unit_index,
+            recovery_active: vec![false; unit_len],
+            registered_fds: HashSet::new(),
+            client_fds: HashMap::new(),
+            shutting_down: false,
+            shutdown_complete: false,
+            started_monotonic_ms,
+        };
+
+        // Warn on any orphaned .meta files lacking active manifests (never auto-deleting post-exec files).
+        for meta_id in mgr.store.list_meta_service_ids() {
+            if !mgr.unit_index.contains_key(&meta_id) {
+                mgr.log_fwd.log_manager(
+                    LogLevel::Warning,
+                    &format!("retaining orphaned state metadata for removed unit '{meta_id}'"),
+                    true,
+                );
+            }
+        }
+
+        // Apply fail-closed startup recovery Cases A-H across every loaded valid unit.
+        for idx in 0..mgr.units.len() {
+            let directive = mgr
+                .store
+                .evaluate_startup_recovery(&mgr.units[idx].manifest);
+            mgr.apply_recovery_directive(idx, directive, started_monotonic_ms);
+        }
+
+        mgr.timers.schedule(
+            TimerTarget::IpcIdleCheck,
+            started_monotonic_ms + IPC_IDLE_SWEEP_MS,
+        );
+        mgr.advance_queues(started_monotonic_ms);
+        mgr.timers
+            .sync_timerfd(&mgr.timerfd, sys::monotonic_now_ms())?;
+        Ok(mgr)
+    }
+
+    pub fn epoll_fd(&self) -> BorrowedFd<'_> {
+        self.epoll.as_fd()
+    }
+
+    pub fn is_shutdown_complete(&self) -> bool {
+        self.shutdown_complete
+    }
+
+    pub fn unit_status(&self, service_id: &str) -> Option<UnitStatusView> {
+        let &idx = self.unit_index.get(service_id)?;
+        let u = &self.units[idx];
+        Some(UnitStatusView {
+            service_id: u.manifest.service_id.clone(),
+            state: u.state,
+            pid: u.pid,
+            restarts: u.restarts,
+            quarantine_reason: u.quarantine_reason,
+            dropped_log_lines: u.dropped_log_lines,
+            dropped_log_bytes: u.dropped_log_bytes,
+        })
+    }
+
+    pub fn run(&mut self) -> Result<()> {
+        let mut events = [EpollEvent::default(); 64];
+        while !self.shutdown_complete {
+            let n = match self.epoll.wait(&mut events, -1) {
+                Ok(n) => n,
+                Err(DownError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let now_ms = sys::monotonic_now_ms();
+            self.dispatch_events(&events[..n], now_ms)?;
+        }
+        self.cleanup_on_exit();
+        Ok(())
+    }
+
+    /// Processes a single non-blocking `epoll_wait` turn with bounded timeout (`tests` + `run`).
+    pub fn step_once(&mut self, timeout: Option<Duration>) -> Result<usize> {
+        let mut events = [EpollEvent::default(); 64];
+        let timeout_ms = timeout
+            .map(|d| d.as_millis().min(i32::MAX as u128) as i32)
+            .unwrap_or(-1);
+        let n = match self.epoll.wait(&mut events, timeout_ms) {
+            Ok(n) => n,
+            Err(DownError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
+        let now_ms = sys::monotonic_now_ms();
+        self.dispatch_events(&events[..n], now_ms)?;
+        Ok(n)
+    }
+
+    fn dispatch_events(&mut self, events: &[EpollEvent], now_ms: u64) -> Result<()> {
+        for ev in events {
+            let tok = ev.token;
+            match tok {
+                TOKEN_SIGNAL => self.handle_signals(now_ms)?,
+                TOKEN_TIMER => self.handle_timer(now_ms)?,
+                TOKEN_NOTIFY => self.handle_notify(now_ms),
+                TOKEN_IPC_LISTEN => self.handle_ipc_accept(now_ms),
+                t if (TOKEN_EXEC_BASE..TOKEN_STDOUT_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_EXEC_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.handle_exec_ready(idx, now_ms);
+                    }
+                }
+                t if (TOKEN_STDOUT_BASE..TOKEN_STDERR_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_STDOUT_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.drain_stream_pipe(idx, true, PIPE_READ_QUANTUM_BYTES);
+                    }
+                }
+                t if (TOKEN_STDERR_BASE..TOKEN_RECOVERY_PIDFD_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_STDERR_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.drain_stream_pipe(idx, false, PIPE_READ_QUANTUM_BYTES);
+                    }
+                }
+                t if (TOKEN_RECOVERY_PIDFD_BASE..TOKEN_UNIT_PIDFD_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_RECOVERY_PIDFD_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.handle_recovery_pidfd_ready(idx);
+                    }
+                }
+                t if (TOKEN_UNIT_PIDFD_BASE..TOKEN_IPC_CLIENT_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_UNIT_PIDFD_BASE) as usize;
+                    if idx < self.units.len() && self.units[idx].pid.is_some() {
+                        self.reap_pending_children(now_ms);
+                    }
+                }
+                t if t >= TOKEN_IPC_CLIENT_BASE => {
+                    let client_id = t - TOKEN_IPC_CLIENT_BASE;
+                    self.handle_ipc_client_event(client_id, ev.mask, now_ms);
+                }
+                _ => {}
+            }
+        }
+
+        if self.shutting_down {
+            self.advance_shutdown_tiers(now_ms);
+        } else {
+            self.advance_queues(now_ms);
+        }
+
+        if !self.shutdown_complete {
+            self.timers
+                .sync_timerfd(&self.timerfd, sys::monotonic_now_ms())?;
+        }
+        Ok(())
+    }
+
+    pub fn cleanup_on_exit(&mut self) {
+        self.store.unlink_manager_socket("svcmgr.sock");
+        self.store.unlink_manager_socket("notify.sock");
+    }
+
+    fn apply_recovery_directive(&mut self, idx: usize, directive: RecoveryDirective, now_ms: u64) {
+        match directive {
+            RecoveryDirective::CleanReady => {
+                self.units[idx].state = if self.config.auto_start_units {
+                    ServiceState::Queued
+                } else {
+                    ServiceState::Inactive
+                };
+            }
+            RecoveryDirective::Quarantine {
+                reason,
+                retain_meta,
+                detail,
+            } => {
+                self.units[idx].state = ServiceState::Quarantined;
+                self.units[idx].quarantine_reason = reason;
+                self.units[idx].meta_retained = retain_meta;
+                let lvl = if self.units[idx].manifest.required {
+                    LogLevel::Emergency
+                } else {
+                    LogLevel::Error
+                };
+                self.log_fwd.log_manager(lvl, &detail, true);
+            }
+            RecoveryDirective::LiveSurvivorToStopAndQuarantine {
+                pid,
+                pgid,
+                starttime,
+                reason,
+                detail,
+            } => {
+                self.log_fwd.log_manager(LogLevel::Warning, &detail, true);
+                self.units[idx].pid = Some(pid);
+                self.units[idx].pgid = Some(pgid);
+                self.units[idx].starttime = Some(starttime);
+                self.units[idx].quarantine_reason = reason;
+                self.units[idx].meta_retained = true;
+                self.units[idx].state = ServiceState::Stopping;
+                let pidfd = sys::pidfd_open_nonblock(pid).ok();
+                self.units[idx].pidfd = pidfd;
+                process::signal_unit_term(&self.units[idx]);
+
+                if let Some(ref pfd) = self.units[idx].pidfd {
+                    let tok = TOKEN_RECOVERY_PIDFD_BASE + idx as u64;
+                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
+                        self.registered_fds.insert(tok);
+                    }
+                    self.recovery_active[idx] = true;
+                    self.timers.schedule(
+                        TimerTarget::RecoveryStopTimeout(idx),
+                        now_ms + self.units[idx].manifest.stop_timeout_ms,
+                    );
+                } else {
+                    // Survivor may already be dead or pidfd unavailable -> check stat cleanly via timer.
+                    self.recovery_active[idx] = true;
+                    self.timers
+                        .schedule(TimerTarget::RecoveryStopTimeout(idx), now_ms + 50);
+                }
+            }
+        }
+    }
+
+    fn handle_recovery_pidfd_ready(&mut self, idx: usize) {
+        if !self.recovery_active[idx] {
+            return;
+        }
+        let pid = self.units[idx].pid.unwrap_or(0);
+        if pid > 0 {
+            let _ = sys::waitpid_nohang(pid);
+        }
+        let tok = TOKEN_RECOVERY_PIDFD_BASE + idx as u64;
+        if let Some(ref pfd) = self.units[idx].pidfd
+            && self.registered_fds.remove(&tok)
+        {
+            let _ = self.epoll.delete(pfd.as_fd());
+        }
+        self.recovery_active[idx] = false;
+        self.timers.cancel(TimerTarget::RecoveryStopTimeout(idx));
+        self.timers.cancel(TimerTarget::RecoveryKillTimeout(idx));
+        self.units[idx].clear_process_handles();
+        self.units[idx].state = ServiceState::Quarantined;
+        self.log_fwd.log_manager(
+            LogLevel::Warning,
+            &format!(
+                "[{}] recovered survivor for '{}' terminated; retained .meta -> Quarantined",
+                self.units[idx].quarantine_reason.code(),
+                self.units[idx].manifest.service_id
+            ),
+            true,
+        );
+    }
+
+    fn advance_queues(&mut self, now_ms: u64) {
+        for idx in 0..self.units.len() {
+            if self.units[idx].state != ServiceState::Queued {
+                continue;
+            }
+            let (deps_ready, hard_blocked_by, wants_settled) = self.check_dependencies_for(idx);
+            if let Some(blocker) = hard_blocked_by {
+                self.units[idx].state = ServiceState::Inactive;
+                self.log_fwd.log_manager(
+                    LogLevel::Warning,
+                    &format!(
+                        "'{}' returned to Inactive because hard dependency '{}' entered {}",
+                        self.units[idx].manifest.service_id, blocker.0, blocker.1
+                    ),
+                    false,
+                );
+                continue;
+            }
+            if deps_ready && wants_settled {
+                self.launch_index(idx, now_ms);
+            }
+        }
+    }
+
+    fn check_dependencies_for(&self, idx: usize) -> (bool, Option<(String, &'static str)>, bool) {
+        let mut all_ready = true;
+        for dep_id in &self.units[idx].manifest.depends_on {
+            let Some(&dep_idx) = self.unit_index.get(dep_id.as_str()) else {
+                return (false, Some((dep_id.clone(), "missing")), false);
+            };
+            let st = self.units[dep_idx].state;
+            if st != ServiceState::Ready {
+                all_ready = false;
+                if matches!(st, ServiceState::Quarantined | ServiceState::Stopped)
+                    || (st == ServiceState::Failed
+                        && !matches!(
+                            self.units[dep_idx].manifest.restart_policy,
+                            crate::manifest::RestartPolicy::Always
+                                | crate::manifest::RestartPolicy::OnFailure
+                        ))
+                {
+                    return (false, Some((dep_id.clone(), st.as_str())), false);
+                }
+            }
+        }
+        let mut wants_settled = true;
+        for want_id in self.dag.active_wants(&self.units[idx].manifest.service_id) {
+            if let Some(&w_idx) = self.unit_index.get(want_id.as_str())
+                && !self.units[w_idx].state.is_settled_for_wants()
+            {
+                wants_settled = false;
+                break;
+            }
+        }
+        (all_ready, None, wants_settled)
+    }
+
+    fn launch_index(&mut self, idx: usize, now_ms: u64) {
+        let res = process::launch_unit(
+            &mut self.units[idx],
+            &self.store,
+            &self.config.manifest_policy,
+            self.devnull_fd.as_raw_fd(),
+        );
+        match res {
+            LaunchResult::PendingExecConfirm => {
+                if let Some(ref fd) = self.units[idx].exec_rd {
+                    let tok = TOKEN_EXEC_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(
+                            fd.as_fd(),
+                            tok,
+                            EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        )
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                if let Some(ref fd) = self.units[idx].stdout_rd {
+                    let tok = TOKEN_STDOUT_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(
+                            fd.as_fd(),
+                            tok,
+                            EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        )
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                if let Some(ref fd) = self.units[idx].stderr_rd {
+                    let tok = TOKEN_STDERR_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(
+                            fd.as_fd(),
+                            tok,
+                            EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        )
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                if let Some(ref pfd) = self.units[idx].pidfd {
+                    let tok = TOKEN_UNIT_PIDFD_BASE + idx as u64;
+                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                self.timers.schedule(
+                    TimerTarget::ExecConfirm(idx),
+                    now_ms + EXEC_CONFIRM_TIMEOUT_MS,
+                );
+            }
+            LaunchResult::PreExecFailure { detail } => {
+                self.log_fwd.log_manager(LogLevel::Error, &detail, true);
+                let policy = self.units[idx].manifest.restart_policy;
+                if policy != crate::manifest::RestartPolicy::Never {
+                    let exceeded = self.units[idx].manifest.restart_limit == 0
+                        || self.units[idx].record_failure_timestamp(now_ms);
+                    if exceeded {
+                        self.units[idx].state = ServiceState::Quarantined;
+                        self.units[idx].quarantine_reason = QuarantineReason::PreExecRestartLimit;
+                        self.handle_permanent_unit_loss(idx, now_ms);
+                    } else {
+                        self.units[idx].consecutive_failures += 1;
+                        self.units[idx].restarts += 1;
+                        self.units[idx].state = ServiceState::Restarting;
+                        let delay = self.units[idx].next_backoff_ms();
+                        self.timers
+                            .schedule(TimerTarget::RestartBackoff(idx), now_ms + delay);
+                    }
+                } else {
+                    self.units[idx].state = ServiceState::Stopped;
+                    self.handle_permanent_unit_loss(idx, now_ms);
+                }
+            }
+            LaunchResult::Quarantined { reason: _, detail } => {
+                let lvl = if self.units[idx].manifest.required {
+                    LogLevel::Emergency
+                } else {
+                    LogLevel::Error
+                };
+                self.log_fwd.log_manager(lvl, &detail, true);
+                self.handle_permanent_unit_loss(idx, now_ms);
+            }
+        }
+    }
+
+    fn handle_exec_ready(&mut self, idx: usize, now_ms: u64) {
+        let had_exec = self.units[idx].exec_rd.is_some();
+        let outcome = process::handle_exec_pipe_ready(&mut self.units[idx], &self.store, now_ms);
+        if outcome != ExecConfirmOutcome::StillPending && had_exec {
+            self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+            self.timers.cancel(TimerTarget::ExecConfirm(idx));
+        }
+
+        match outcome {
+            ExecConfirmOutcome::StillPending => {}
+            ExecConfirmOutcome::ConfirmedRunning => {
+                if self.units[idx].state == ServiceState::Running {
+                    self.timers.schedule(
+                        TimerTarget::StartTimeout(idx),
+                        now_ms + self.units[idx].manifest.start_timeout_ms,
+                    );
+                } else if self.units[idx].state == ServiceState::Ready {
+                    let id = self.units[idx].manifest.service_id.clone();
+                    self.log_fwd.log_manager(
+                        LogLevel::Info,
+                        &format!("service '{id}' is Ready (READINESS_MODE=none)"),
+                        false,
+                    );
+                    self.arm_health_reset(idx, now_ms);
+                }
+            }
+            ExecConfirmOutcome::ConfirmedPreExecErrno { errno } => {
+                self.log_fwd.log_manager(
+                    LogLevel::Error,
+                    &format!(
+                        "'{}' execve failed pre-exec errno={errno} ({})",
+                        self.units[idx].manifest.service_id,
+                        std::io::Error::from_raw_os_error(errno)
+                    ),
+                    true,
+                );
+                // Child already called _exit(127); reap immediately if exited, else wait for SIGCHLD.
+                if let Some(pid) = self.units[idx].pid
+                    && let Ok(Some((_, disp))) = sys::waitpid_nohang(pid)
+                {
+                    self.finish_reaped_unit(idx, disp, Some(errno), now_ms);
+                } else {
+                    // Store errno in exec_errno_buf so SIGCHLD sees it!
+                    self.units[idx].exec_errno_buf = errno.to_ne_bytes();
+                    self.units[idx].exec_errno_len = 4;
+                }
+            }
+            ExecConfirmOutcome::AmbiguousQuarantine { reason, detail } => {
+                self.log_fwd.log_manager(LogLevel::Error, &detail, true);
+                if let Some(pid) = self.units[idx].pid {
+                    if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                        self.finish_reaped_unit(idx, disp, None, now_ms);
+                        self.units[idx].quarantine_reason = reason;
+                    } else {
+                        self.units[idx].quarantine_reason = reason;
+                        process::signal_unit_kill(&mut self.units[idx]);
+                        self.units[idx].state = ServiceState::Stopping;
+                        self.timers.schedule(
+                            TimerTarget::StopKillReapTimeout(idx),
+                            now_ms + STOP_KILL_REAP_GRACE_MS,
+                        );
+                    }
+                } else {
+                    self.units[idx].state = ServiceState::Quarantined;
+                    self.units[idx].quarantine_reason = reason;
+                    self.handle_permanent_unit_loss(idx, now_ms);
+                }
+            }
+            ExecConfirmOutcome::MetaUpgradeFailedStopping { detail } => {
+                self.log_fwd.log_manager(LogLevel::Critical, &detail, true);
+                self.timers.schedule(
+                    TimerTarget::StopTermTimeout(idx),
+                    now_ms + self.units[idx].manifest.stop_timeout_ms,
+                );
+            }
+        }
+    }
+
+    fn arm_health_reset(&mut self, idx: usize, now_ms: u64) {
+        let win_ms = self.units[idx]
+            .manifest
+            .restart_window_secs
+            .saturating_mul(1000);
+        self.timers
+            .schedule(TimerTarget::HealthWindowReset(idx), now_ms + win_ms);
+    }
+
+    fn handle_notify(&mut self, now_ms: u64) {
+        let mut buf = [0u8; 256];
+        loop {
+            match self.notify_rx.recv(&mut buf) {
+                Ok(None) => break,
+                Ok(Some((state_opt, raw_bytes, creds))) => {
+                    let Some(idx) = self.units.iter().position(|u| u.pid == Some(creds.pid)) else {
+                        self.log_fwd.log_manager(
+                            LogLevel::Warning,
+                            &format!(
+                                "discarded unauthenticated notify ({}) from untracked pid={} uid={}",
+                                String::from_utf8_lossy(&raw_bytes).trim(),
+                                creds.pid,
+                                creds.uid
+                            ),
+                            false,
+                        );
+                        continue;
+                    };
+
+                    let Some(state) = state_opt else {
+                        self.log_fwd.log_manager(
+                            LogLevel::Warning,
+                            &format!(
+                                "discarded unknown notify payload ({}) from '{}' pid={}",
+                                String::from_utf8_lossy(&raw_bytes).trim(),
+                                self.units[idx].manifest.service_id,
+                                creds.pid
+                            ),
+                            false,
+                        );
+                        continue;
+                    };
+
+                    if state == NotifyState::Ready
+                        && self.units[idx].state == ServiceState::Starting
+                    {
+                        // Resolve any epoll-batch ordering where notify arrived alongside exec_rd EOF.
+                        self.handle_exec_ready(idx, now_ms);
+                    }
+
+                    let id = self.units[idx].manifest.service_id.clone();
+                    match state {
+                        NotifyState::Ready => {
+                            if self.units[idx].state == ServiceState::Running {
+                                self.units[idx].state = ServiceState::Ready;
+                                self.units[idx].ready_since_ms = Some(now_ms);
+                                self.units[idx].health_reset_armed = true;
+                                self.timers.cancel(TimerTarget::StartTimeout(idx));
+                                self.arm_health_reset(idx, now_ms);
+                                self.log_fwd.log_manager(
+                                    LogLevel::Info,
+                                    &format!("service '{id}' signaled READY=1 (pid={})", creds.pid),
+                                    false,
+                                );
+                            }
+                        }
+                        NotifyState::Stopping => {
+                            self.log_fwd.log_manager(
+                                LogLevel::Notice,
+                                &format!("service '{id}' signaled STOPPING=1 (pid={})", creds.pid),
+                                false,
+                            );
+                        }
+                        NotifyState::Watchdog => {}
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn handle_signals(&mut self, now_ms: u64) -> Result<()> {
+        while let Some(sig) = self.signalfd.read_signal()? {
+            match sig.signo as i32 {
+                signals::SIGTERM | signals::SIGINT => {
+                    self.log_fwd.log_manager(
+                        LogLevel::Notice,
+                        &format!(
+                            "received signal {} — starting graceful reverse shutdown",
+                            sig.signo
+                        ),
+                        true,
+                    );
+                    self.begin_shutdown(now_ms);
+                }
+                signals::SIGCHLD => {
+                    self.reap_pending_children(now_ms);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn reap_pending_children(&mut self, now_ms: u64) {
+        while let Ok(Some((pid, disp))) = sys::waitpid_nohang(-1) {
+            if let Some(idx) = self.units.iter().position(|u| u.pid == Some(pid)) {
+                let pre_errno =
+                    if self.units[idx].exec_errno_len == 4 && self.units[idx].exec_rd.is_none() {
+                        Some(i32::from_ne_bytes(self.units[idx].exec_errno_buf))
+                    } else {
+                        None
+                    };
+                self.finish_reaped_unit(idx, disp, pre_errno, now_ms);
+            }
+        }
+    }
+
+    fn finish_reaped_unit(
+        &mut self,
+        idx: usize,
+        disp: sys::ExitDisposition,
+        pre_errno: Option<i32>,
+        now_ms: u64,
+    ) {
+        // Drain exec_rd FIRST if still open while Starting (before classifying SIGCHLD).
+        let drained_errno = if pre_errno.is_some() {
+            pre_errno
+        } else if self.units[idx].exec_rd.is_some() {
+            match process::read_exec_pipe_nonblocking(&mut self.units[idx]) {
+                process::ExecPipeRead::Errno(e) => Some(e),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if self.recovery_active[idx] {
+            let tok = TOKEN_RECOVERY_PIDFD_BASE + idx as u64;
+            if let Some(ref pfd) = self.units[idx].pidfd
+                && self.registered_fds.remove(&tok)
+            {
+                let _ = self.epoll.delete(pfd.as_fd());
+            }
+            self.recovery_active[idx] = false;
+            self.timers.cancel(TimerTarget::RecoveryStopTimeout(idx));
+            self.timers.cancel(TimerTarget::RecoveryKillTimeout(idx));
+        }
+
+        self.unregister_unit_pipe_tokens(idx);
+        self.drain_stream_pipe(idx, true, FINAL_DRAIN_CAP_BYTES);
+        self.drain_stream_pipe(idx, false, FINAL_DRAIN_CAP_BYTES);
+        self.flush_line_buffers(idx);
+        self.timers.cancel_all_for_unit(idx);
+
+        let (new_state, detail) = process::classify_reaped_exit(
+            &mut self.units[idx],
+            &self.store,
+            disp,
+            self.shutting_down,
+            drained_errno,
+            now_ms,
+        );
+
+        if let Some(msg) = detail {
+            let lvl = if new_state == ServiceState::Quarantined && self.units[idx].manifest.required
+            {
+                LogLevel::Emergency
+            } else if new_state == ServiceState::Quarantined {
+                LogLevel::Critical
+            } else {
+                LogLevel::Warning
+            };
+            self.log_fwd
+                .log_manager(lvl, &msg, new_state == ServiceState::Quarantined);
+        }
+
+        match new_state {
+            ServiceState::Restarting => {
+                let delay = self.units[idx].next_backoff_ms();
+                self.timers
+                    .schedule(TimerTarget::RestartBackoff(idx), now_ms + delay);
+            }
+            ServiceState::Quarantined | ServiceState::Stopped if !self.shutting_down => {
+                self.handle_permanent_unit_loss(idx, now_ms);
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_stream_pipe(&mut self, idx: usize, is_stdout: bool, max_bytes: usize) {
+        let mut total = 0usize;
+        let mut hit_eof = false;
+        let mut emitted: Vec<String> = Vec::new();
+        let mut buf = [0u8; 512];
+
+        {
+            let fd_opt = if is_stdout {
+                &self.units[idx].stdout_rd
+            } else {
+                &self.units[idx].stderr_rd
+            };
+            let Some(fd) = fd_opt else {
+                return;
+            };
+            let raw = fd.as_raw_fd();
+            while total < max_bytes {
+                match sys::read_nonblocking(raw, &mut buf) {
+                    Ok(None) => break,
+                    Ok(Some(0)) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(Some(n)) => {
+                        total += n;
+                        let line_buf = if is_stdout {
+                            &mut self.units[idx].stdout_buf
+                        } else {
+                            &mut self.units[idx].stderr_buf
+                        };
+                        line_buf.push_bytes(&buf[..n], |line| emitted.push(line.to_string()));
+                    }
+                    Err(_) => {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if hit_eof {
+            let tok = if is_stdout {
+                TOKEN_STDOUT_BASE + idx as u64
+            } else {
+                TOKEN_STDERR_BASE + idx as u64
+            };
+            self.unregister_token_only(tok);
+            let line_buf = if is_stdout {
+                &mut self.units[idx].stdout_buf
+            } else {
+                &mut self.units[idx].stderr_buf
+            };
+            line_buf.flush(|line| emitted.push(line.to_string()));
+            if is_stdout {
+                self.units[idx].stdout_rd = None;
+            } else {
+                self.units[idx].stderr_rd = None;
+            }
+        }
+
+        let level = if is_stdout {
+            LogLevel::Info
+        } else {
+            LogLevel::Warning
+        };
+        for line in emitted {
+            self.forward_unit_log(idx, level, &line);
+        }
+    }
+
+    fn flush_line_buffers(&mut self, idx: usize) {
+        let mut out_rem = Vec::new();
+        let mut err_rem = Vec::new();
+        self.units[idx]
+            .stdout_buf
+            .flush(|line| out_rem.push(line.to_string()));
+        self.units[idx]
+            .stderr_buf
+            .flush(|line| err_rem.push(line.to_string()));
+        for line in out_rem {
+            self.forward_unit_log(idx, LogLevel::Info, &line);
+        }
+        for line in err_rem {
+            self.forward_unit_log(idx, LogLevel::Warning, &line);
+        }
+    }
+
+    fn forward_unit_log(&mut self, idx: usize, level: LogLevel, line: &str) {
+        let service_id = &self.units[idx].manifest.service_id;
+        match self.log_fwd.try_send(level, service_id, line) {
+            SendLogOutcome::Sent => {
+                if self.units[idx].drop_notice_pending {
+                    let dl = self.units[idx].dropped_log_lines;
+                    let db = self.units[idx].dropped_log_bytes;
+                    let notice = format!(
+                        "dropped {dl} stdout/stderr line(s) ({db} bytes) while log socket unavailable/saturated"
+                    );
+                    if self
+                        .log_fwd
+                        .try_send(LogLevel::Warning, service_id, &notice)
+                        == SendLogOutcome::Sent
+                    {
+                        self.units[idx].drop_notice_pending = false;
+                    }
+                }
+            }
+            SendLogOutcome::DroppedSaturated | SendLogOutcome::DroppedUnavailable => {
+                self.units[idx].dropped_log_lines =
+                    self.units[idx].dropped_log_lines.saturating_add(1);
+                self.units[idx].dropped_log_bytes = self.units[idx]
+                    .dropped_log_bytes
+                    .saturating_add(line.len() as u64);
+                self.units[idx].drop_notice_pending = true;
+            }
+        }
+    }
+
+    fn unregister_token_only(&mut self, tok: u64) {
+        if !self.registered_fds.remove(&tok) {
+            return;
+        }
+        let unit_idx_and_fd = if (TOKEN_EXEC_BASE..TOKEN_STDOUT_BASE).contains(&tok) {
+            let i = (tok - TOKEN_EXEC_BASE) as usize;
+            self.units.get(i).and_then(|u| u.exec_rd.as_ref())
+        } else if (TOKEN_STDOUT_BASE..TOKEN_STDERR_BASE).contains(&tok) {
+            let i = (tok - TOKEN_STDOUT_BASE) as usize;
+            self.units.get(i).and_then(|u| u.stdout_rd.as_ref())
+        } else if (TOKEN_STDERR_BASE..TOKEN_RECOVERY_PIDFD_BASE).contains(&tok) {
+            let i = (tok - TOKEN_STDERR_BASE) as usize;
+            self.units.get(i).and_then(|u| u.stderr_rd.as_ref())
+        } else if (TOKEN_UNIT_PIDFD_BASE..TOKEN_IPC_CLIENT_BASE).contains(&tok) {
+            let i = (tok - TOKEN_UNIT_PIDFD_BASE) as usize;
+            self.units.get(i).and_then(|u| u.pidfd.as_ref())
+        } else {
+            None
+        };
+        if let Some(fd) = unit_idx_and_fd {
+            let _ = self.epoll.delete(fd.as_fd());
+        }
+    }
+
+    fn unregister_unit_pipe_tokens(&mut self, idx: usize) {
+        self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+        self.unregister_token_only(TOKEN_STDOUT_BASE + idx as u64);
+        self.unregister_token_only(TOKEN_STDERR_BASE + idx as u64);
+        self.unregister_token_only(TOKEN_UNIT_PIDFD_BASE + idx as u64);
+    }
+
+    fn handle_timer(&mut self, now_ms: u64) -> Result<()> {
+        let _ = self.timerfd.read_expirations()?;
+        let expired = self.timers.take_expired(now_ms);
+        for target in expired {
+            match target {
+                TimerTarget::ExecConfirm(idx) => {
+                    if idx < self.units.len() && self.units[idx].state == ServiceState::Starting {
+                        self.units[idx].exec_timeout_triggered = true;
+                        self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+                        self.units[idx].exec_rd = None;
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "[PROCESS_TREE_UNVERIFIED_PHASE1] '{}' exceeded EXEC_CONFIRM_TIMEOUT; killing",
+                                self.units[idx].manifest.service_id
+                            ),
+                            true,
+                        );
+                        process::signal_unit_kill(&mut self.units[idx]);
+                        self.units[idx].state = ServiceState::Stopping;
+                        self.timers.schedule(
+                            TimerTarget::StopKillReapTimeout(idx),
+                            now_ms + STOP_KILL_REAP_GRACE_MS,
+                        );
+                    }
+                }
+                TimerTarget::StartTimeout(idx) => {
+                    if idx < self.units.len() && self.units[idx].state == ServiceState::Running {
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "'{}' exceeded START_TIMEOUT ({}ms) without READY=1; stopping",
+                                self.units[idx].manifest.service_id,
+                                self.units[idx].manifest.start_timeout_ms
+                            ),
+                            true,
+                        );
+                        self.initiate_unit_stop(idx, now_ms);
+                    }
+                }
+                TimerTarget::StopTermTimeout(idx) => {
+                    if idx < self.units.len() && self.units[idx].state == ServiceState::Stopping {
+                        self.log_fwd.log_manager(
+                            LogLevel::Warning,
+                            &format!(
+                                "'{}' did not exit within STOP_TIMEOUT; escalating to SIGKILL",
+                                self.units[idx].manifest.service_id
+                            ),
+                            true,
+                        );
+                        process::signal_unit_kill(&mut self.units[idx]);
+                        self.timers.schedule(
+                            TimerTarget::StopKillReapTimeout(idx),
+                            now_ms + STOP_KILL_REAP_GRACE_MS,
+                        );
+                    }
+                }
+                TimerTarget::StopKillReapTimeout(idx) => {
+                    if idx < self.units.len() && self.units[idx].state == ServiceState::Stopping {
+                        if self.recovery_active[idx] {
+                            let tok = TOKEN_RECOVERY_PIDFD_BASE + idx as u64;
+                            if let Some(ref pfd) = self.units[idx].pidfd
+                                && self.registered_fds.remove(&tok)
+                            {
+                                let _ = self.epoll.delete(pfd.as_fd());
+                            }
+                            self.recovery_active[idx] = false;
+                            self.timers.cancel(TimerTarget::RecoveryStopTimeout(idx));
+                            self.timers.cancel(TimerTarget::RecoveryKillTimeout(idx));
+                        }
+
+                        self.unregister_unit_pipe_tokens(idx);
+                        self.units[idx].clear_process_handles();
+                        if self.shutting_down {
+                            self.units[idx].state = ServiceState::Stopped;
+                        } else {
+                            self.units[idx].state = ServiceState::Quarantined;
+                            self.units[idx].quarantine_reason =
+                                QuarantineReason::ProcessTreeUnverifiedPhase1;
+                            self.handle_permanent_unit_loss(idx, now_ms);
+                        }
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "'{}' timed out waiting reap after SIGKILL; proceeding safely",
+                                self.units[idx].manifest.service_id
+                            ),
+                            true,
+                        );
+                    }
+                }
+                TimerTarget::RestartBackoff(idx) => {
+                    if idx < self.units.len()
+                        && self.units[idx].state == ServiceState::Restarting
+                        && !self.shutting_down
+                    {
+                        self.units[idx].state = ServiceState::Queued;
+                    }
+                }
+                TimerTarget::HealthWindowReset(idx) => {
+                    if idx < self.units.len() && self.units[idx].state == ServiceState::Ready {
+                        self.units[idx].consecutive_failures = 0;
+                        self.units[idx].failure_ring_ms.clear();
+                        self.units[idx].health_reset_armed = false;
+                    }
+                }
+                TimerTarget::RecoveryStopTimeout(idx) => {
+                    if idx < self.units.len() && self.recovery_active[idx] {
+                        let pid = self.units[idx].pid.unwrap_or(0);
+                        let expected_st = self.units[idx].starttime.unwrap_or(0);
+                        if matches!(read_proc_starttime(pid), Ok(st) if st == expected_st) {
+                            process::signal_unit_kill(&mut self.units[idx]);
+                            self.timers.schedule(
+                                TimerTarget::RecoveryKillTimeout(idx),
+                                now_ms + STOP_KILL_REAP_GRACE_MS,
+                            );
+                        } else {
+                            self.handle_recovery_pidfd_ready(idx);
+                        }
+                    }
+                }
+                TimerTarget::RecoveryKillTimeout(idx) => {
+                    if idx < self.units.len() && self.recovery_active[idx] {
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "recovered survivor for '{}' did not exit after SIGKILL -> Quarantined",
+                                self.units[idx].manifest.service_id
+                            ),
+                            true,
+                        );
+                        self.handle_recovery_pidfd_ready(idx);
+                    }
+                }
+                TimerTarget::ShutdownWallTimeout => {
+                    if self.shutting_down {
+                        self.log_fwd.log_manager(
+                            LogLevel::Warning,
+                            "shutdown wall timeout reached; forcing clean manager exit",
+                            true,
+                        );
+                        for u in &mut self.units {
+                            if u.state.is_active_process_state() {
+                                process::signal_unit_kill(u);
+                                u.state = ServiceState::Stopped;
+                            }
+                        }
+                        self.shutdown_complete = true;
+                    }
+                }
+                TimerTarget::IpcIdleCheck => {
+                    let dropped = self.ipc_srv.take_idle_clients(now_ms);
+                    for client in dropped {
+                        self.remove_client_epoll_only(client.id, client.stream.as_fd().as_raw_fd());
+                    }
+                    if !self.shutting_down {
+                        self.timers
+                            .schedule(TimerTarget::IpcIdleCheck, now_ms + IPC_IDLE_SWEEP_MS);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn initiate_unit_stop(&mut self, idx: usize, now_ms: u64) {
+        self.timers.cancel(TimerTarget::ExecConfirm(idx));
+        self.timers.cancel(TimerTarget::StartTimeout(idx));
+        self.timers.cancel(TimerTarget::RestartBackoff(idx));
+        self.timers.cancel(TimerTarget::HealthWindowReset(idx));
+
+        match self.units[idx].state {
+            ServiceState::Inactive | ServiceState::Stopped | ServiceState::Quarantined => {}
+            ServiceState::Queued | ServiceState::Restarting | ServiceState::Failed => {
+                if self.units[idx].execution_may_have_occurred {
+                    self.units[idx].state = ServiceState::Quarantined;
+                } else {
+                    self.units[idx].state = ServiceState::Stopped;
+                }
+            }
+            ServiceState::Starting | ServiceState::Running | ServiceState::Ready => {
+                if self.units[idx].state == ServiceState::Starting {
+                    self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+                    self.units[idx].exec_rd = None;
+                }
+                process::signal_unit_term(&self.units[idx]);
+                self.units[idx].state = ServiceState::Stopping;
+                self.timers.schedule(
+                    TimerTarget::StopTermTimeout(idx),
+                    now_ms + self.units[idx].manifest.stop_timeout_ms,
+                );
+            }
+            ServiceState::Stopping => {}
+        }
+    }
+
+    fn handle_permanent_unit_loss(&mut self, root_idx: usize, now_ms: u64) {
+        let root_id = self.units[root_idx].manifest.service_id.clone();
+        if self.units[root_idx].manifest.required {
+            self.log_fwd.log_manager(
+                LogLevel::Emergency,
+                &format!(
+                    "REQUIRED unit '{}' entered {}",
+                    root_id,
+                    self.units[root_idx].state.as_str()
+                ),
+                true,
+            );
+        }
+
+        // BFS/reverse-topo cascade to hard dependents cleanly (consumers before providers).
+        let mut affected: HashSet<String> = HashSet::new();
+        let mut stack = self.dag.hard_dependents(&root_id).to_vec();
+        while let Some(dep_id) = stack.pop() {
+            if affected.insert(dep_id.clone()) {
+                stack.extend(self.dag.hard_dependents(&dep_id).iter().cloned());
+            }
+        }
+
+        let shutdown_seq = self.dag.shutdown_order().to_vec();
+        for id in shutdown_seq {
+            if !affected.contains(&id) {
+                continue;
+            }
+            if let Some(&d_idx) = self.unit_index.get(&id) {
+                if self.units[d_idx].state == ServiceState::Queued {
+                    self.units[d_idx].state = ServiceState::Inactive;
+                } else if self.units[d_idx].state.is_active_process_state()
+                    || self.units[d_idx].state == ServiceState::Restarting
+                {
+                    self.initiate_unit_stop(d_idx, now_ms);
+                }
+            }
+        }
+    }
+
+    pub fn begin_shutdown(&mut self, now_ms: u64) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        self.timers.schedule(
+            TimerTarget::ShutdownWallTimeout,
+            now_ms + self.config.shutdown_wall_timeout_ms,
+        );
+        self.advance_shutdown_tiers(now_ms);
+    }
+
+    fn advance_shutdown_tiers(&mut self, now_ms: u64) {
+        for idx in 0..self.units.len() {
+            if matches!(
+                self.units[idx].state,
+                ServiceState::Queued | ServiceState::Restarting | ServiceState::Failed
+            ) {
+                self.timers.cancel_all_for_unit(idx);
+                self.units[idx].state = ServiceState::Stopped;
+            }
+        }
+
+        let shutdown_ids = self.dag.shutdown_order().to_vec();
+        for id in shutdown_ids {
+            let Some(&idx) = self.unit_index.get(&id) else {
+                continue;
+            };
+            if !matches!(
+                self.units[idx].state,
+                ServiceState::Starting | ServiceState::Running | ServiceState::Ready
+            ) {
+                continue;
+            }
+            if self.has_active_dependent(&id) {
+                continue;
+            }
+            // Keep `down-logd` alive until every non-logd unit has stopped!
+            if id == "down-logd"
+                && self
+                    .units
+                    .iter()
+                    .enumerate()
+                    .any(|(j, u)| j != idx && u.state.is_active_process_state())
+            {
+                continue;
+            }
+            self.initiate_unit_stop(idx, now_ms);
+        }
+
+        if self
+            .units
+            .iter()
+            .all(|u| !u.state.is_active_process_state())
+        {
+            self.shutdown_complete = true;
+        }
+    }
+
+    fn has_active_dependent(&self, provider_id: &str) -> bool {
+        self.dag
+            .hard_dependents(provider_id)
+            .iter()
+            .chain(self.dag.soft_dependents(provider_id).iter())
+            .any(|dep_id| {
+                self.unit_index
+                    .get(dep_id)
+                    .is_some_and(|&d_idx| self.units[d_idx].state.is_active_process_state())
+            })
+    }
+
+    fn handle_ipc_accept(&mut self, now_ms: u64) {
+        let added = self.ipc_srv.accept_pending(now_ms);
+        for id in added {
+            let tok = TOKEN_IPC_CLIENT_BASE + id;
+            let add_res = if let Some(fd) = self.ipc_srv.client_fd(id) {
+                let raw = fd.as_raw_fd();
+                self.epoll.add(fd, tok, EventMask::IN).map(|_| raw)
+            } else {
+                continue;
+            };
+            match add_res {
+                Ok(raw_fd) => {
+                    self.registered_fds.insert(tok);
+                    self.client_fds.insert(id, raw_fd);
+                }
+                Err(_) => {
+                    self.ipc_srv.remove_client(id);
+                }
+            }
+        }
+    }
+
+    fn remove_client_epoll_only(&mut self, client_id: u64, raw_fd: i32) {
+        let tok = TOKEN_IPC_CLIENT_BASE + client_id;
+        self.registered_fds.remove(&tok);
+        self.client_fds.remove(&client_id);
+        // SAFETY: `raw_fd` is still open before caller drops `IpcClient`.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+        let _ = self.epoll.delete(borrowed);
+    }
+
+    fn drop_ipc_client(&mut self, client_id: u64) {
+        if let Some(client) = self.ipc_srv.remove_client(client_id) {
+            let tok = TOKEN_IPC_CLIENT_BASE + client_id;
+            self.registered_fds.remove(&tok);
+            self.client_fds.remove(&client_id);
+            let _ = self.epoll.delete(client.stream.as_fd());
+        }
+    }
+
+    fn handle_ipc_client_event(&mut self, client_id: u64, mask: EventMask, now_ms: u64) {
+        if mask.contains(EventMask::ERR) && !mask.contains(EventMask::IN) {
+            self.drop_ipc_client(client_id);
+            return;
+        }
+        loop {
+            match self.ipc_srv.read_client_request(client_id, now_ms) {
+                Ok(None) => break,
+                Err(()) => {
+                    self.drop_ipc_client(client_id);
+                    break;
+                }
+                Ok(Some(frame)) => {
+                    if !self.ipc_srv.check_authorized(client_id, frame.op) {
+                        if !self.ipc_srv.send_client_response(
+                            client_id,
+                            frame.op,
+                            FLAG_ERROR,
+                            "OK=0\nERROR=unauthorized_uid\n",
+                        ) {
+                            self.drop_ipc_client(client_id);
+                            break;
+                        }
+                        continue;
+                    }
+                    let (flags, body, trigger_shutdown) =
+                        self.execute_rpc(frame.op, &frame.payload, now_ms);
+                    let sent = self
+                        .ipc_srv
+                        .send_client_response(client_id, frame.op, flags, &body);
+                    if !sent {
+                        self.drop_ipc_client(client_id);
+                        if trigger_shutdown {
+                            self.begin_shutdown(now_ms);
+                        }
+                        break;
+                    }
+                    if trigger_shutdown {
+                        self.begin_shutdown(now_ms);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_rpc(&mut self, op: RpcOp, payload: &str, now_ms: u64) -> (u16, String, bool) {
+        let kv = KeyValueConfig::parse_str_with_options(
+            payload,
+            ConfigOptions {
+                allow_duplicates: false,
+                max_bytes: MAX_PAYLOAD_BYTES,
+            },
+        );
+        let Ok(kv) = kv else {
+            return (
+                FLAG_ERROR,
+                "OK=0\nERROR=invalid_payload\n".to_string(),
+                false,
+            );
+        };
+
+        match op {
+            RpcOp::Ping => {
+                let up = now_ms.saturating_sub(self.started_monotonic_ms);
+                let pid = self.store.mgr_pid;
+                (
+                    0,
+                    format!("OK=1\nMANAGER_PID={pid}\nUPTIME_MS={up}\n"),
+                    false,
+                )
+            }
+            RpcOp::List => {
+                let mut out = String::from("OK=1\n");
+                let mut flags = 0u16;
+                for u in &self.units {
+                    let line = format!(
+                        "UNIT={} STATE={} PID={} RESTARTS={}\n",
+                        u.manifest.service_id,
+                        u.state.as_str(),
+                        u.pid.unwrap_or(0),
+                        u.restarts
+                    );
+                    if out.len() + line.len() > MAX_PAYLOAD_BYTES {
+                        flags |= FLAG_TRUNCATED;
+                        break;
+                    }
+                    out.push_str(&line);
+                }
+                if flags == 0 {
+                    for rej in &self.rejected_units {
+                        let line =
+                            format!("UNIT={} STATE=Rejected PID=0 RESTARTS=0\n", rej.unit_id);
+                        if out.len() + line.len() > MAX_PAYLOAD_BYTES {
+                            flags |= FLAG_TRUNCATED;
+                            break;
+                        }
+                        out.push_str(&line);
+                    }
+                }
+                (flags, out, false)
+            }
+            RpcOp::Status => {
+                let Some(id) = kv.get("SERVICE") else {
+                    return (FLAG_ERROR, "OK=0\nERROR=missing_service\n".into(), false);
+                };
+                if let Some(&idx) = self.unit_index.get(id) {
+                    let u = &self.units[idx];
+                    let exit_s = u
+                        .last_exit
+                        .map(|e| e.format_short())
+                        .unwrap_or_else(|| "none".to_string());
+                    let body = format!(
+                        "OK=1\nSERVICE={}\nSTATE={}\nPID={}\nPGID={}\nRESTARTS={}\nEXIT={exit_s}\nREQUIRED={}\nQUARANTINE_REASON={}\nDROPPED_LOG_LINES={}\nDROPPED_LOG_BYTES={}\n",
+                        u.manifest.service_id,
+                        u.state.as_str(),
+                        u.pid.unwrap_or(0),
+                        u.pgid.unwrap_or(0),
+                        u.restarts,
+                        u.manifest.required,
+                        u.quarantine_reason.code(),
+                        u.dropped_log_lines,
+                        u.dropped_log_bytes
+                    );
+                    return (0, body, false);
+                }
+                if let Some(rej) = self.rejected_units.iter().find(|r| r.unit_id == id) {
+                    return (
+                        0,
+                        format!(
+                            "OK=1\nSERVICE={}\nSTATE=Rejected\nPID=0\nPGID=0\nRESTARTS=0\nEXIT=none\nREQUIRED=false\nERROR={:?}\n",
+                            rej.unit_id, rej.issue
+                        ),
+                        false,
+                    );
+                }
+                (FLAG_ERROR, "OK=0\nERROR=unknown_service\n".into(), false)
+            }
+            RpcOp::Start => {
+                if self.shutting_down {
+                    return (FLAG_ERROR, "OK=0\nERROR=shutting_down\n".into(), false);
+                }
+                let Some(id) = kv.get("SERVICE") else {
+                    return (FLAG_ERROR, "OK=0\nERROR=missing_service\n".into(), false);
+                };
+                if self.rejected_units.iter().any(|r| r.unit_id == id) {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=rejected_manifest_or_dag\n".into(),
+                        false,
+                    );
+                }
+                let Some(&idx) = self.unit_index.get(id) else {
+                    return (FLAG_ERROR, "OK=0\nERROR=unknown_service\n".into(), false);
+                };
+                let u = &mut self.units[idx];
+                match u.state {
+                    ServiceState::Inactive | ServiceState::Stopped => {
+                        if u.execution_may_have_occurred || u.meta_retained {
+                            return (
+                                FLAG_ERROR,
+                                "OK=0\nERROR=retained_meta_requires_reset\n".into(),
+                                false,
+                            );
+                        }
+                        if self
+                            .store
+                            .check_managed_sockets_absent(&u.manifest)
+                            .is_some()
+                            || self.store.meta_status(id) != MetaStatus::Absent
+                        {
+                            u.state = ServiceState::Quarantined;
+                            u.quarantine_reason = QuarantineReason::UnownedManagedSocket;
+                            return (
+                                FLAG_ERROR,
+                                "OK=0\nERROR=unowned_socket_or_meta_quarantined\n".into(),
+                                false,
+                            );
+                        }
+                        u.state = ServiceState::Queued;
+                        self.advance_queues(now_ms);
+                        (
+                            0,
+                            format!(
+                                "OK=1\nSERVICE={id}\nSTATE={}\n",
+                                self.units[idx].state.as_str()
+                            ),
+                            false,
+                        )
+                    }
+                    ServiceState::Quarantined => (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=quarantined_reset_required\n".into(),
+                        false,
+                    ),
+                    _ => (FLAG_ERROR, "OK=0\nERROR=already_active\n".into(), false),
+                }
+            }
+            RpcOp::Stop | RpcOp::Restart => {
+                if self.shutting_down {
+                    return (FLAG_ERROR, "OK=0\nERROR=shutting_down\n".into(), false);
+                }
+                let Some(id) = kv.get("SERVICE") else {
+                    return (FLAG_ERROR, "OK=0\nERROR=missing_service\n".into(), false);
+                };
+                let Some(&idx) = self.unit_index.get(id) else {
+                    return (FLAG_ERROR, "OK=0\nERROR=unknown_service\n".into(), false);
+                };
+                if op == RpcOp::Restart && self.units[idx].state == ServiceState::Quarantined {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=quarantined_reset_required\n".into(),
+                        false,
+                    );
+                }
+                if op == RpcOp::Restart
+                    && matches!(
+                        self.units[idx].state,
+                        ServiceState::Inactive | ServiceState::Stopped
+                    )
+                    && !self.units[idx].execution_may_have_occurred
+                    && !self.units[idx].meta_retained
+                {
+                    if self
+                        .store
+                        .check_managed_sockets_absent(&self.units[idx].manifest)
+                        .is_some()
+                    {
+                        self.units[idx].state = ServiceState::Quarantined;
+                        self.units[idx].quarantine_reason = QuarantineReason::UnownedManagedSocket;
+                        return (
+                            FLAG_ERROR,
+                            "OK=0\nERROR=managed_socket_present\n".into(),
+                            false,
+                        );
+                    }
+                    self.units[idx].state = ServiceState::Queued;
+                    self.advance_queues(now_ms);
+                    return (
+                        0,
+                        format!(
+                            "OK=1\nSERVICE={id}\nSTATE={}\n",
+                            self.units[idx].state.as_str()
+                        ),
+                        false,
+                    );
+                }
+
+                // Stop hard dependents first, then this service cleanly.
+                let deps = self.dag.hard_dependents(id).to_vec();
+                if !deps.is_empty() {
+                    self.handle_permanent_unit_loss(idx, now_ms);
+                }
+                self.initiate_unit_stop(idx, now_ms);
+                (
+                    0,
+                    format!(
+                        "OK=1\nSERVICE={id}\nSTATE={}\n",
+                        self.units[idx].state.as_str()
+                    ),
+                    false,
+                )
+            }
+            RpcOp::Reset => {
+                let Some(id) = kv.get("SERVICE") else {
+                    return (FLAG_ERROR, "OK=0\nERROR=missing_service\n".into(), false);
+                };
+                if validate_service_id(id).is_err() {
+                    return (FLAG_ERROR, "OK=0\nERROR=invalid_service_id\n".into(), false);
+                }
+                let Some(&idx) = self.unit_index.get(id) else {
+                    return (FLAG_ERROR, "OK=0\nERROR=unknown_service\n".into(), false);
+                };
+                if !matches!(
+                    self.units[idx].state,
+                    ServiceState::Quarantined | ServiceState::Failed
+                ) {
+                    return (FLAG_ERROR, "OK=0\nERROR=invalid_state\n".into(), false);
+                }
+                if self.recovery_active[idx] {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=recovery_in_progress\n".into(),
+                        false,
+                    );
+                }
+                if self
+                    .store
+                    .check_managed_sockets_absent(&self.units[idx].manifest)
+                    .is_some()
+                {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=managed_socket_present\n".into(),
+                        false,
+                    );
+                }
+                let meta_stat = self.store.meta_status(id);
+                if matches!(meta_stat, MetaStatus::Corrupt(_)) {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=corrupt_state_meta_present\n".into(),
+                        false,
+                    );
+                }
+                let needs_ack = self.units[idx]
+                    .quarantine_reason
+                    .requires_unverified_tree_ack()
+                    || self.units[idx].execution_may_have_occurred
+                    || matches!(meta_stat, MetaStatus::Valid(ref r) if r.phase != MetaPhase::Launching);
+                let ack_given = kv.get("ACK_UNVERIFIED_TREE") == Some("1");
+                if needs_ack && !ack_given {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=ack_unverified_tree_required\n".into(),
+                        false,
+                    );
+                }
+
+                if needs_ack && ack_given {
+                    self.log_fwd.log_manager(
+                        LogLevel::Warning,
+                        &format!(
+                            "[OPERATOR_ACK_UNVERIFIED_TREE] clearing quarantine for '{id}' via manual override (process tree termination unproven)"
+                        ),
+                        true,
+                    );
+                }
+                if let Err(err) = self.store.remove_meta_if_present(id) {
+                    return (
+                        FLAG_ERROR,
+                        format!("OK=0\nERROR=meta_unlink_failed:{err}\n"),
+                        false,
+                    );
+                }
+                let u = &mut self.units[idx];
+                u.meta_retained = false;
+                u.execution_may_have_occurred = false;
+                u.exec_timeout_triggered = false;
+                u.stop_sigkill_sent = false;
+                u.quarantine_reason = QuarantineReason::None;
+                u.consecutive_failures = 0;
+                u.failure_ring_ms.clear();
+                u.state = ServiceState::Inactive;
+                (0, format!("OK=1\nSERVICE={id}\nSTATE=Inactive\n"), false)
+            }
+            RpcOp::Shutdown => (0, "OK=1\nSHUTDOWN=starting\n".into(), true),
+            RpcOp::Reload => match self.reload_manifests() {
+                Ok(count) => (0, format!("OK=1\nLOADED_UNITS={count}\n"), false),
+                Err(err) => (FLAG_ERROR, format!("OK=0\nERROR={err}\n"), false),
+            },
+        }
+    }
+
+    fn reload_manifests(&mut self) -> Result<usize> {
+        let report = discover_services(&self.config.services_dir, &self.config.manifest_policy)?;
+        let new_dag = DependencyGraph::build(&report.valid, &report.invalid)?;
+
+        // Never drop active units mid-reload cleanly; unregister/re-index only inactive/stopped/new slots.
+        // If an active unit vanished from disk, keep running in-memory slot safely until stopped.
+        let manifest_by_id: HashMap<String, ServiceManifest> = report
+            .valid
+            .into_iter()
+            .map(|m| (m.service_id.clone(), m))
+            .collect();
+
+        // Preserve active units and their recovery flags cleanly across re-indexing.
+        let mut old_by_id: HashMap<String, (UnitSlot, bool)> = self
+            .units
+            .drain(..)
+            .enumerate()
+            .map(|(i, u)| {
+                let rec = self.recovery_active.get(i).copied().unwrap_or(false);
+                (u.manifest.service_id.clone(), (u, rec))
+            })
+            .collect();
+
+        let mut next_units = Vec::new();
+        let mut next_recovery = Vec::new();
+        let mut next_index = HashMap::new();
+        // Rebuild tokens cleanly for any active process pipes after reordering slots.
+        let mut tokens_to_clear: Vec<u64> = self
+            .registered_fds
+            .iter()
+            .copied()
+            .filter(|t| *t >= TOKEN_EXEC_BASE && *t < TOKEN_IPC_CLIENT_BASE)
+            .collect();
+        for tok in tokens_to_clear.drain(..) {
+            self.registered_fds.remove(&tok);
+        }
+
+        for id in new_dag.launch_order() {
+            if let Some((mut existing, rec)) = old_by_id.remove(id) {
+                if let Some(new_m) = manifest_by_id.get(id) {
+                    existing.manifest = new_m.clone();
+                }
+                let pos = next_units.len();
+                next_index.insert(id.clone(), pos);
+                next_units.push(existing);
+                next_recovery.push(rec);
+            } else if let Some(new_m) = manifest_by_id.get(id) {
+                let pos = next_units.len();
+                next_index.insert(id.clone(), pos);
+                next_units.push(UnitSlot::new(new_m.clone()));
+                next_recovery.push(false);
+            }
+        }
+        // Preserve any running/stopping units whose manifest file was temporarily removed cleanly.
+        for (id, (slot, rec)) in old_by_id {
+            if slot.state.is_active_process_state() || slot.meta_retained {
+                let pos = next_units.len();
+                next_index.insert(id, pos);
+                next_units.push(slot);
+                next_recovery.push(rec);
+            }
+        }
+
+        self.units = next_units;
+        self.unit_index = next_index;
+        self.dag = new_dag;
+        self.rejected_units = self.dag.rejected().to_vec();
+        self.recovery_active = next_recovery;
+
+        // Re-sync epoll tokens & unit timers to new slot indices cleanly while preserving active timeouts.
+        let now_ms = sys::monotonic_now_ms();
+        self.timers = TimerScheduler::new();
+        self.timers
+            .schedule(TimerTarget::IpcIdleCheck, now_ms + IPC_IDLE_SWEEP_MS);
+        for (pos, u) in self.units.iter().enumerate() {
+            if let Some(ref fd) = u.exec_rd {
+                let tok = TOKEN_EXEC_BASE + pos as u64;
+                let _ = self.epoll.modify(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                );
+                self.registered_fds.insert(tok);
+            }
+            if let Some(ref fd) = u.stdout_rd {
+                let tok = TOKEN_STDOUT_BASE + pos as u64;
+                let _ = self.epoll.modify(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                );
+                self.registered_fds.insert(tok);
+            }
+            if let Some(ref fd) = u.stderr_rd {
+                let tok = TOKEN_STDERR_BASE + pos as u64;
+                let _ = self.epoll.modify(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                );
+                self.registered_fds.insert(tok);
+            }
+            if let Some(ref pfd) = u.pidfd {
+                let tok = if self.recovery_active[pos] {
+                    TOKEN_RECOVERY_PIDFD_BASE + pos as u64
+                } else {
+                    TOKEN_UNIT_PIDFD_BASE + pos as u64
+                };
+                let _ = self.epoll.modify(pfd.as_fd(), tok, EventMask::IN);
+                self.registered_fds.insert(tok);
+            }
+            match u.state {
+                ServiceState::Starting => self.timers.schedule(
+                    TimerTarget::ExecConfirm(pos),
+                    now_ms + EXEC_CONFIRM_TIMEOUT_MS,
+                ),
+                ServiceState::Running => self.timers.schedule(
+                    TimerTarget::StartTimeout(pos),
+                    now_ms + u.manifest.start_timeout_ms,
+                ),
+                ServiceState::Stopping => {
+                    if self.recovery_active[pos] {
+                        self.timers.schedule(
+                            TimerTarget::RecoveryStopTimeout(pos),
+                            now_ms + u.manifest.stop_timeout_ms,
+                        );
+                    } else {
+                        self.timers.schedule(
+                            TimerTarget::StopTermTimeout(pos),
+                            now_ms + u.manifest.stop_timeout_ms,
+                        );
+                    }
+                }
+                ServiceState::Restarting => self.timers.schedule(
+                    TimerTarget::RestartBackoff(pos),
+                    now_ms + u.next_backoff_ms(),
+                ),
+                ServiceState::Ready if u.health_reset_armed => self.timers.schedule(
+                    TimerTarget::HealthWindowReset(pos),
+                    now_ms + u.manifest.restart_window_secs.saturating_mul(1000),
+                ),
+                _ => {}
+            }
+        }
+        Ok(self.units.len())
+    }
+}

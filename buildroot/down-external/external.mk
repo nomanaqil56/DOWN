@@ -15,6 +15,9 @@ DOWN_RUST_WORKSPACE_RSYNC_EXCLUSIONS = \
 	--filter='+ /system/down-logd/' \
 	--filter='+ /system/down-logd/Cargo.toml' \
 	--filter='+ /system/down-logd/src/***' \
+	--filter='+ /system/down-svcmgr/' \
+	--filter='+ /system/down-svcmgr/Cargo.toml' \
+	--filter='+ /system/down-svcmgr/src/***' \
 	--filter='- *'
 
 DOWN_CARGO_HOME = $(or $(CARGO_HOME),$(HOME)/.cargo)

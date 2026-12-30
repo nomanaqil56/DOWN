@@ -58,6 +58,7 @@ for ext_file in \
     "${PROJECT_ROOT}/Cargo.lock" \
     "${PROJECT_ROOT}/system/down-runtime/Cargo.toml" \
     "${PROJECT_ROOT}/system/down-logd/Cargo.toml" \
+    "${PROJECT_ROOT}/system/down-svcmgr/Cargo.toml" \
     "${BR2_EXTERNAL_DIR}/external.desc" \
     "${BR2_EXTERNAL_DIR}/Config.in" \
     "${BR2_EXTERNAL_DIR}/external.mk" \
@@ -66,15 +67,20 @@ for ext_file in \
     "${BR2_EXTERNAL_DIR}/package/down-system/down-system.mk" \
     "${BR2_EXTERNAL_DIR}/package/down-logd/Config.in" \
     "${BR2_EXTERNAL_DIR}/package/down-logd/down-logd.mk" \
+    "${BR2_EXTERNAL_DIR}/package/down-svcmgr/Config.in" \
+    "${BR2_EXTERNAL_DIR}/package/down-svcmgr/down-svcmgr.mk" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/post-build.sh" \
-    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release"; do
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/usr/lib/os-release" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/down/logd.conf" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr"; do
     if [ ! -f "${ext_file}" ]; then
         echo "ERROR: Missing BR2_EXTERNAL file: ${ext_file}" >&2
         exit 1
     fi
 done
 
-for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD; do
+for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD BR2_PACKAGE_DOWN_SVCMGR; do
     if ! grep -q "^${req_pkg}=y$" "${BUILDROOT_OUT}/.config"; then
         echo "ERROR: ${req_pkg}=y is not enabled in ${BUILDROOT_OUT}/.config" >&2
         exit 1
@@ -84,7 +90,7 @@ done
 echo "[5/9] Running Rust workspace unit tests (${HOST_TARGET})..."
 (
     cd "${PROJECT_ROOT}"
-    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo test --workspace --offline --locked --target "${HOST_TARGET}"
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked --target "${HOST_TARGET}" -- --test-threads=1
 )
 
 build_or_rebuild_br_pkg() {
@@ -135,13 +141,15 @@ validate_arm64_elf() {
     fi
 }
 
-echo "[6/9] Building down-system and down-logd packages through Buildroot (-j${JOBS})..."
+echo "[6/9] Building down-system, down-logd, and down-svcmgr packages through Buildroot (-j${JOBS})..."
 build_or_rebuild_br_pkg "down-system"
 build_or_rebuild_br_pkg "down-logd"
+build_or_rebuild_br_pkg "down-svcmgr"
 
 echo "[7/9] Validating installed ARM64 ELF executables..."
 validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-info"
 validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-logd"
+validate_arm64_elf "${BUILDROOT_OUT}/target/usr/bin/down-svcmgr"
 
 echo "[8/9] Building complete Buildroot root filesystem and images (-j${JOBS})..."
 make -C "${BUILDROOT_OUT}" \
@@ -181,6 +189,17 @@ verify_rootfs_executable() {
 
 verify_rootfs_executable "/usr/bin/down-info"
 verify_rootfs_executable "/usr/bin/down-logd"
+verify_rootfs_executable "/usr/bin/down-svcmgr"
+verify_rootfs_executable "/etc/init.d/S15down-svcmgr"
+
+for cfg_file in "/etc/down/logd.conf" "/etc/down/services/down-logd.service"; do
+    cfg_stat="$("${DEBUGFS_BIN}" -R "stat ${cfg_file}" "${ROOTFS_IMG}" 2>&1)"
+    echo "  ${cfg_file}:"
+    echo "${cfg_stat}" | grep -E "Type: regular|Mode:  0644|User:     0   Group:     0|Size:"
+    echo "${cfg_stat}" | grep -q "Type: regular" || { echo "ERROR: ${cfg_file} is not a regular file in rootfs" >&2; exit 1; }
+    echo "${cfg_stat}" | grep -q "Mode:  0644" || { echo "ERROR: ${cfg_file} mode != 0644 in rootfs" >&2; exit 1; }
+    echo "${cfg_stat}" | grep -q "User:     0   Group:     0" || { echo "ERROR: ${cfg_file} owner != 0:0 in rootfs" >&2; exit 1; }
+done
 
 OSREL_STAT="$("${DEBUGFS_BIN}" -R "stat /usr/lib/os-release" "${ROOTFS_IMG}" 2>&1)"
 echo "${OSREL_STAT}" | grep -q "Type: regular" || { echo "ERROR: /usr/lib/os-release is not a regular file in rootfs" >&2; exit 1; }
@@ -198,7 +217,7 @@ for expected in 'NAME="DOWN OS"' 'ID=down' 'PRETTY_NAME="DOWN OS"' 'VERSION_ID="
     fi
 done
 
-echo "SUCCESS: DOWN OS Milestone 3.2 build and rootfs verification completed."
+echo "SUCCESS: DOWN OS build and rootfs verification completed (Milestone 3.2 + 3.3.2B)."
 echo "  Kernel : ${KERNEL_IMG}"
 echo "  RootFS : ${ROOTFS_IMG}"
 echo "  QEMU   : ${QEMU_SCRIPT}"

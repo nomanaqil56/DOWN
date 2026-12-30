@@ -479,6 +479,35 @@ pub fn read_self_status() -> Result<ProcStatus> {
     Ok(parse_proc_status(&raw))
 }
 
+pub fn parse_proc_stat_starttime(content: &str) -> Result<u64> {
+    let rparen = content.rfind(')').ok_or_else(|| DownError::Parse {
+        source: "/proc/<pid>/stat",
+        detail: "missing closing ')' in comm field".to_string(),
+    })?;
+    let after_comm = &content[rparen + 1..];
+    let raw = after_comm
+        .split_ascii_whitespace()
+        .nth(19)
+        .ok_or_else(|| DownError::Parse {
+            source: "/proc/<pid>/stat",
+            detail: "missing starttime field (22)".to_string(),
+        })?;
+    raw.parse::<u64>().map_err(|_| DownError::Parse {
+        source: "/proc/<pid>/stat",
+        detail: format!("invalid starttime '{raw}'"),
+    })
+}
+
+pub fn read_proc_starttime(pid: i32) -> Result<u64> {
+    if pid <= 0 {
+        return Err(DownError::InvalidInput(
+            "PID for /proc/<pid>/stat must be positive",
+        ));
+    }
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_proc_stat_starttime(&raw)
+}
+
 pub fn parse_cpuinfo(content: &str, dt_cpu_compat: Option<&str>) -> (Option<String>, usize) {
     let mut model_name = None;
     let mut hardware = None;
@@ -696,5 +725,18 @@ VmStk:\t     132 kB
             model.as_deref(),
             Some("arm,cortex-a53 (impl 0x41, arch 8, part 0xd03)")
         );
+    }
+
+    #[test]
+    fn parses_proc_stat_starttime_even_with_parens_and_spaces_in_comm() {
+        let sample = "4242 (down (svc) 1) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 3481600 192 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
+        assert_eq!(parse_proc_stat_starttime(sample).unwrap(), 987_654_321);
+
+        let self_start = read_proc_starttime(std::process::id() as i32).unwrap();
+        assert!(self_start > 0);
+        assert!(matches!(
+            read_proc_starttime(0),
+            Err(DownError::InvalidInput(_))
+        ));
     }
 }

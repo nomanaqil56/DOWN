@@ -61,6 +61,11 @@ pub const SIG_SETMASK: c_int = 2;
 pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
 pub const O_NONBLOCK: c_int = 2048;
+pub const O_CLOEXEC: c_int = 524_288;
+#[cfg(target_arch = "x86_64")]
+pub const O_NOFOLLOW: c_int = 0o400_000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: c_int = 0o100_000;
 
 pub const EAGAIN: i32 = 11;
 pub const EINTR: i32 = 4;

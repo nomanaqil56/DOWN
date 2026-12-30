@@ -1,7 +1,7 @@
 # DOWN Service Manager IPC, Resource Ownership, Security & Boot Coexistence
 
-- **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
-- **Status**: Design Specification (**not yet implemented**)
+- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Implemented in [`system/down-svcmgr/src/ipc.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/ipc.rs), [`notify.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/notify.rs), & [`main.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/main.rs))
+- **Status**: Implemented & QEMU Verified (`/run/down/svcmgr.sock`, `/run/down/notify.sock`, `down-svcmgr ctl`, and `/etc/init.d/S15down-svcmgr`)
 - **Compatibility**: Uses [`down_runtime::ipc`](file:///D:/DOWN/PROJECT/system/down-runtime/src/ipc.rs), [`down_runtime::notify`](file:///D:/DOWN/PROJECT/system/down-runtime/src/notify.rs), and [`down_runtime::config`](file:///D:/DOWN/PROJECT/system/down-runtime/src/config.rs)
 
 ---

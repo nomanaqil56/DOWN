@@ -1,4 +1,5 @@
 menu "DOWN OS packages"
 	source "$BR2_EXTERNAL_DOWN_PATH/package/down-system/Config.in"
 	source "$BR2_EXTERNAL_DOWN_PATH/package/down-logd/Config.in"
+	source "$BR2_EXTERNAL_DOWN_PATH/package/down-svcmgr/Config.in"
 endmenu

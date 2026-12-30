@@ -16,3 +16,28 @@ fi
 if [ -f "${TARGET_DIR}/usr/bin/down-logd" ]; then
 	chmod 0755 "${TARGET_DIR}/usr/bin/down-logd"
 fi
+
+if [ -f "${TARGET_DIR}/usr/bin/down-svcmgr" ]; then
+	chmod 0755 "${TARGET_DIR}/usr/bin/down-svcmgr"
+fi
+
+if [ -f "${TARGET_DIR}/etc/init.d/S15down-svcmgr" ]; then
+	chmod 0755 "${TARGET_DIR}/etc/init.d/S15down-svcmgr"
+fi
+
+if [ -d "${TARGET_DIR}/etc/down" ]; then
+	chmod 0755 "${TARGET_DIR}/etc/down"
+fi
+
+if [ -f "${TARGET_DIR}/etc/down/logd.conf" ]; then
+	chmod 0644 "${TARGET_DIR}/etc/down/logd.conf"
+fi
+
+if [ -d "${TARGET_DIR}/etc/down/services" ]; then
+	chmod 0755 "${TARGET_DIR}/etc/down/services"
+	for unit in "${TARGET_DIR}/etc/down/services/"*.service; do
+		if [ -f "${unit}" ]; then
+			chmod 0644 "${unit}"
+		fi
+	done
+fi

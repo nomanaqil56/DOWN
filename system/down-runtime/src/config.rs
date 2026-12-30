@@ -1,7 +1,8 @@
 //! Minimal bounded `KEY=VALUE` configuration parser for DOWN OS services.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::error::{DownError, Result};
@@ -91,6 +92,24 @@ impl KeyValueConfig {
 
     pub fn parse_file_with_options(path: &Path, options: ConfigOptions) -> Result<Self> {
         let file = File::open(path)?;
+        Self::parse_open_file(file, options)
+    }
+
+    pub fn parse_file_nofollow(path: &Path, options: ConfigOptions) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::ffi::O_NOFOLLOW | crate::ffi::O_CLOEXEC | crate::ffi::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(DownError::InvalidInput(
+                "configuration path is not a regular file",
+            ));
+        }
+        Self::parse_open_file(file, options)
+    }
+
+    fn parse_open_file(file: File, options: ConfigOptions) -> Result<Self> {
         let meta = file.metadata()?;
         if meta.len() > options.max_bytes as u64 {
             return Err(DownError::LimitExceeded {
@@ -322,5 +341,28 @@ empty_val =
             file_err,
             DownError::LimitExceeded { limit: 64, .. }
         ));
+    }
+
+    #[test]
+    fn nofollow_parses_regular_file_and_rejects_symlink_and_directory() {
+        let target = temp_path("nofollow-target");
+        let link = temp_path("nofollow-link");
+        let dir = temp_path("nofollow-dir");
+        fs::write(&target, b"KEY=value\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        fs::create_dir(&dir).unwrap();
+
+        let cfg = KeyValueConfig::parse_file_nofollow(&target, ConfigOptions::default()).unwrap();
+        assert_eq!(cfg.get("KEY"), Some("value"));
+
+        let link_err = KeyValueConfig::parse_file_nofollow(&link, ConfigOptions::default());
+        assert!(matches!(link_err, Err(DownError::Io(_))));
+
+        let dir_err = KeyValueConfig::parse_file_nofollow(&dir, ConfigOptions::default());
+        assert!(matches!(dir_err, Err(DownError::InvalidInput(_))));
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_dir(&dir);
     }
 }

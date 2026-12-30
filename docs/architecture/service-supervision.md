@@ -1,7 +1,7 @@
 # DOWN Service Supervision, Process Ownership & Crash Recovery Specification
 
-- **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
-- **Status**: Design Specification (**not yet implemented**)
+- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Implemented in [`system/down-svcmgr/src/process.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/process.rs) & [`state.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/state.rs))
+- **Status**: Phase 1 Supervision & Fail-Closed Recovery Implemented (`cgroup v2` containment deferred to Milestone 3.3.3)
 - **Target Mechanisms**: Linux `6.18.7` (`aarch64`), `fork`+`execve`, `signalfd(SIGCHLD)`, `waitpid`, `pidfd_open`/`pidfd_send_signal`, `setpgid`, multiplexed `timerfd`
 
 ---

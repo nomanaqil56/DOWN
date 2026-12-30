@@ -1,0 +1,15 @@
+# DOWN OS centralized logging daemon (supervised by down-svcmgr)
+SERVICE_ID=down-logd
+EXEC=/usr/bin/down-logd
+ARGUMENTS=--config /etc/down/logd.conf
+USER=root
+GROUP=root
+READINESS_MODE=notify
+START_TIMEOUT=3000
+STOP_TIMEOUT=2000
+RESTART_POLICY=always
+RESTART_LIMIT=5
+RESTART_WINDOW=30
+RESTART_DELAY=200
+REQUIRED=true
+MANAGED_SOCKET=/run/down/log.sock

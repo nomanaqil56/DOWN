@@ -1,31 +1,33 @@
 # DOWN Resource Budget & Measurement Strategy
 
-- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2A — Core Services Resource Baseline & Measurement Strategy
-- **Important**: Baseline figures below are directly measured on target ARM64/QEMU artifacts (including Milestone 3.3.1B `down-logd`); unimplemented components (`down-init`, `down-svcmgr`, `down-healthd`) and aggregate system idle deltas remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked together in QEMU. See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6 and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for `down-svcmgr`'s bounded `MAX_UNITS = 64` fixed-slot array, fixed `2 x 512 B` per-unit `stdout`/`stderr` line buffers (`<= 4 KiB` epoll read quantum + drop counters under `log.sock` saturation), single multiplexed `TimerFd` (including bounded nonblocking `exec_pipe` deadlines), and stack IPC buffers.
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B — Core Services Resource Baseline & Measurement Strategy
+- **Important**: Baseline figures below include directly measured target ARM64/QEMU data for `down-info`, `down-logd`, and `down-svcmgr` (Milestone 3.3.2B). Unimplemented components (`down-init`, `down-healthd`, `down-logd` ring/rotation, cgroup v2 enforcement) and aggregate multi-service totals remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked together in QEMU. See [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6 and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for `down-svcmgr`'s bounded `MAX_UNITS = 64` fixed-slot array, fixed `2 x 512 B` per-unit `stdout`/`stderr` line buffers (`<= 4 KiB` epoll read quantum + drop counters under `log.sock` saturation), single multiplexed `TimerFd`, and stack IPC buffers.
 
-## 1. Measured Current Baseline (Milestones 3.1 – 3.3.1B)
+## 1. Measured Current Baseline (Milestones 3.1 – 3.3.2B)
 
 | Metric | Observed Baseline | Source / Condition |
 | :--- | :--- | :--- |
 | **QEMU Total Usable RAM (`MemTotal`)** | `114,684 kB` (`112.0 MiB`) | `/proc/meminfo` in QEMU ARM64 `virt` (`1` CPU `cortex-a53`) |
-| **Available RAM After Boot (`MemAvailable`)** | `98,424–98,440 kB` (`96.1 MiB`) | `/proc/meminfo` at `1.02s–1.05s` uptime (Linux `6.18.7` + BusyBox init + `syslogd`/`klogd`/`udhcpc`/`crond`/`getty`) |
-| **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,244–16,260 kB` (`~15.9 MiB`) | Includes kernel image/slabs/buffers + BusyBox userspace |
-| **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2) |
+| **Available RAM After Boot (`MemAvailable`)** | `98,328 kB` (`96.0 MiB`) | `/proc/meminfo` at `1.09s` uptime in QEMU with BusyBox init + `S15down-svcmgr` + `down-logd` active (`98,424–98,440 kB` prior to `down-svcmgr`) |
+| **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,356 kB` (`~16.0 MiB`) | Includes kernel image/slabs/buffers, BusyBox userspace, `down-svcmgr`, and `down-logd` |
+| **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2 baseline; grows by `~496 KiB` with `down-svcmgr`) |
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
-| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | Compiled with `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` (unchanged at `320,136` bytes when linking `down-runtime` in Milestone 3.3.1A/B) |
+| **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | `aarch64-linux-size`: `text=305273, data=10328, bss=200`; `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` |
 | **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `528,524` bytes (`516 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
 | **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=284077, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
-| **`down-logd` Idle QEMU Memory (`smaps_rollup` / `status`)** | `588 KiB` `Pss` (`1,604 KiB` `VmRSS`, `104 KiB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 4,056 kB`, `VmStk: 132 kB`); note `down-logd` CPU usage and ring/rotation footprint are not measured yet |
+| **`down-logd` Supervised QEMU Memory (`smaps_rollup` / `status`)** | `562 kB` `Pss` (`1,624 kB` `VmRSS`, `100 kB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 3,448 kB`, `VmStk: 132 kB`) running under `down-svcmgr` (`588 KiB Pss` standalone in M3.3.1B) |
+| **`down-svcmgr` Stripped ARM64 Binary (Milestone 3.3.2B)** | `496,280` bytes (`484.6 KiB`) | `aarch64-linux-size`: `text=472379, data=17320, bss=256`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
+| **`down-svcmgr` Idle QEMU Memory & CPU (`smaps_rollup` / `/proc/<pid>/stat`)** | `788 kB` `Pss` (`1,956 kB` `VmRSS`, `156 kB` `Private_Dirty`), `0` CPU ticks (`2s` idle) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 4,460 kB`, `VmStk: 132 kB`, `utime=2 stime=1` unchanged across `2s` sleep) |
 
-## 2. Proposed Resource Budgets (Not Measured)
+## 2. Proposed Resource Budgets vs. Measured Progress
 
-All aggregate/future daemon budgets below are **design budgets (proposed, not measured)** to guide Milestone 3.3.1+ implementation (except `down-logd`'s idle single-process binary size and `Pss`/`VmRSS` baseline measured in Section 1; idle CPU and under-load burst overhead remain **Not Measured**). On our `112.0 MiB` QEMU baseline, the entire core userspace control plane must consume under `~6%` of total usable RAM while leaving `> 90 MiB` free for graphics, media, and applications.
+All aggregate/future daemon budgets below remain **design budgets (proposed, not measured)** where marked, while measured Milestone 3.3.1B/3.3.2B deliverables list exact QEMU observations. On our `112.0 MiB` QEMU baseline, the entire core userspace control plane targets under `~6%` of total usable RAM while leaving `> 90 MiB` free for graphics, media, and applications.
 
 | Component | Proposed Binary Size | Proposed RSS (`VmRSS` / `Pss`) | Proposed Idle CPU | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **`down-init`** (future PID 1) | `<= 400 KiB` | `<= 1.0 MiB` (`Pss`) | `0.0%` (blocked in `wait`/`epoll_wait`) | **Proposed (Not Measured)** |
-| **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Proposed (Not Measured)** |
-| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & idle `588 KiB Pss` measured; future ring/CPU **Not Measured** |
+| **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Measured within target**: `496,280 B` binary, `788 kB Pss` (`1,956 kB VmRSS`), `0` CPU ticks in 2s QEMU idle check |
+| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & supervised `562 kB Pss` measured; future ring/rotation & long-window CPU **Not Measured** |
 | **`down-healthd`** (`10s` tick) | `<= 450 KiB` | `<= 1.2 MiB` (`Pss`) | `< 0.2%` averaged over 60s | **Proposed (Not Measured)** |
 | **Log Storage (`tmpfs` `/run/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Proposed (Not Measured)** |
 | **Total Core Services Overhead** | `<= 1.8 MiB` flash | **`<= 6.0 MiB` total RAM (`Pss` + `tmpfs` logs)** | **`< 0.5%` aggregate idle CPU** | **Proposed (Not Measured)** |
