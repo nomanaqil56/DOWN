@@ -2,6 +2,12 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Metadata Gate Consistency] - 2026-12-30
+
+### Changed (Documentation-Only Consistency Fix — `down-svcmgr` Not Yet Implemented)
+- **Unambiguous `Metadata Deletion Gate` ([`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md))**: Replaced ambiguous wording so `.meta` may be removed automatically **only** when execution is known never to have occurred (after verifying no unexpected `MANAGED_SOCKET` exists); any state where execution occurred or may have occurred retains `.meta` during Phase 1 regardless of `MANAGED_SOCKET` presence or absence (`ENOENT`), and ordinary `SHUTDOWN` retains uncertain metadata until reboot clears `/run`.
+- **Manual Risk Override Framing & Full Cross-Document Alignment**: Clarified across [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/architecture/core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md) that `RESET` + `ACK_UNVERIFIED_TREE=1` is the sole Phase 1 path to clear non-corrupt retained run metadata (moving only `Quarantined -> Inactive`, never `Queued`), acting explicitly as an **acknowledged manual risk override** rather than proof of process-tree termination (nor is manual `/proc` inspection complete proof); also aligned Outcome A/D and Case I fail-closed transitions to `Quarantined` when post-`execve()` `.meta` fails.
+
 ## [Milestone 3.3.2A Process-Tree Proof Boundaries] - 2026-12-30
 
 ### Changed (Documentation-Only Fail-Closed Restart & `RESET` Fix — `down-svcmgr` Not Yet Implemented)
