@@ -57,7 +57,7 @@
 | :--- | :--- | :--- | :--- |
 | **`Inactive`** | Valid manifest loaded; unit disabled or idle before activation. | No | No |
 | **`Queued`** | Start requested; waiting for all `DEPENDS_ON` targets to reach `Ready` and optional `WANTS` to settle. | No | No |
-| **`Starting`** | `down-svcmgr` prepared sockets/pipes (`O_CLOEXEC`, read-end `O_NONBLOCK`), called `fork()`, and is waiting **asynchronously** in `Epoll` for `exec_pipe` `EOF`/`errno` within `EXEC_CONFIRM_TIMEOUT`. | No | Forking |
+| **`Starting`** | `down-svcmgr` prepared sockets/pipes (`O_CLOEXEC`, read-end `O_NONBLOCK`), wrote `PHASE=launching`, `fork()`ed, persisted `PHASE=forked`, released `gate_pipe` `'G'`, and waits asynchronously in `Epoll` for `exec_pipe` + live-child correlation within `EXEC_CONFIRM_TIMEOUT`. | No | Forking |
 | **`Running`** | `execve()` succeeded and child PID is tracked; waiting for `READY=1` (when `READINESS_MODE=notify`) within `START_TIMEOUT`. *(For `READINESS_MODE=none`, advances immediately to `Ready` once `execve()` succeeds.)* | **No** | Yes |
 | **`Ready`** | Operational readiness confirmed (`READY=1` authenticated by `SCM_CREDENTIALS`, or `READINESS_MODE=none`). Watchdog tracking (if any) active. | **Yes** | Yes |
 | **`Stopping`** | Teardown requested (`STOP`, system shutdown, `START_TIMEOUT`, `WATCHDOG`, or hard dependency loss). `SIGTERM` sent to `-pgid`; `STOP_TIMEOUT` armed before `SIGKILL`. | **No** | Terminating |
@@ -78,10 +78,10 @@
                          v                                   |
                       Starting -----(exec errno [pre-exec])---> Failed
                        |   |                                     ^  |
-       (exec EOF ok)   |   +--(STOP/timeout pre-'G': pre-exec)   |  | (pre-exec burst <= limit;
-         +-------------+   |  (Outcome C/D post-'G' -> Quarantined) |  policy allows)
-         v                 v                                     |  v
-      Running --(READY=1/none)--> Ready ----------+              | Restarting
+  (exec EOF + live     |   +--(timeout/ambiguous SIGCHLD/EOF-dead|  | (pre-exec burst <= limit;
+   waitpid==0 check)   |       post-'G' -> Quarantined)          |  |  policy allows)
+         +-------------+   |                                     |  v
+         v                 v                                     | Restarting
        |   ^                       |              |              |   |
        |   +----(WATCHDOG=1)-------+              | (STOP /      |   | (STOP /
        |                                          |  dep lost /  |   |  shutdown)
@@ -112,9 +112,9 @@
 | `Inactive` | Boot auto-start / `START` RPC | `Queued` | Enqueue for dependency check | Ignore `STOP`/`RESET` (return idempotent `OK` or `InvalidState`) |
 | `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Confirm `MANAGED_SOCKET` absent (`ENOENT`) & no retained `.meta` exists (fail closed -> `Quarantined` if present), persist `PHASE=launching`, `fork` + write `PHASE=forked` before `gate_pipe` release | Reject `READY=1` (no PID confirmed yet); abort fail-closed if `.meta` fails |
 | `Queued` | `STOP` / shutdown / hard dep `Quarantined` | `Stopped` / `Inactive` | Cancel queued launch cleanly | — |
-| `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, atomically upgrade `.meta` to `PHASE=running` (fail closed `Stopping -> Quarantined` keeping `PHASE=forked` `.meta` on error), arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
-| `Starting` | `exec_pipe` `errno` (`execve()` failed to start any new image) | `Failed` / `Quarantined` | Close `exec_rd`/pipes; delete `.meta` only after confirming `MANAGED_SOCKET == ENOENT` -> `Failed` (pre-exec backoff `Restarting` permitted); if unexpected socket present, retain socket & `.meta` -> `Quarantined` | Never signal unstarted PID |
-| `Starting` | Premature `SIGCHLD` or `EXEC_CONFIRM_TIMEOUT` after `'G'` released child | `Stopping` -> `Quarantined` | On timeout kill `SIGKILL` and await `waitpid` reap; retain `.meta` + any `MANAGED_SOCKET` -> **`Quarantined`** (`[PROCESS_TREE_UNVERIFIED_PHASE1]`) even if `MANAGED_SOCKET == ENOENT` | Never retry without tree proof |
+| `Starting` | `exec_pipe` `EOF` **AND** nonblocking `waitpid(pid, WNOHANG)==0` confirms live child *(never `EOF` alone!)* | `Running` | Close `exec_rd`, atomically upgrade `.meta` to `PHASE=running` (fail closed `Stopping -> Quarantined` keeping `PHASE=forked` `.meta` on error), arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready`; dead-on-`EOF` never enters `Running`/`Ready` |
+| `Starting` | Complete 4-byte non-zero `exec_pipe` `errno` (via `exec_rd` or drained inside `SIGCHLD`) | `Failed` / `Quarantined` | Close `exec_rd`/pipes; reap PID; delete `.meta` only after confirming `MANAGED_SOCKET == ENOENT` -> `Failed` (pre-exec backoff `Restarting` permitted); if unexpected socket present, retain socket & `.meta` -> `Quarantined` | Never classify dead `Starting` child before draining `exec_rd` |
+| `Starting` | Ambiguous `EOF` (`waitpid != 0` / prior `SIGCHLD` death), premature `SIGCHLD` with 0/truncated pipe bytes, or `EXEC_CONFIRM_TIMEOUT` | `Stopping` -> `Quarantined` | On timeout send `SIGKILL` (`pidfd`/`-pgid`) and await `waitpid` reap; retain `.meta` + any `MANAGED_SOCKET` -> **`Quarantined`** (`[AMBIGUOUS_EXEC_CONFIRMATION]` / `[PROCESS_TREE_UNVERIFIED_PHASE1]`) | Never advance dead/ambiguous child to `Running`/`Ready` or `Restarting` |
 | `Running` | Authenticated `READY=1` (`SCM_CREDENTIALS.pid == pid`) | `Ready` | Cancel `START_TIMEOUT`; notify dependents to advance from `Queued` | Untrusted PID `READY=1` ignored and logged |
 | `Running` | `START_TIMEOUT` expired or `STOP` | `Stopping` | `SIGTERM -pgid`; arm `STOP_TIMEOUT` | Cannot stay in `Running` past `START_TIMEOUT` |
 | `Running` | Unexpected exit (`SIGCHLD`) | `Quarantined` *(Phase 1)* / `Failed` *(cgroup v2)* | `waitpid`, drain pipes; in Phase 1 retain `.meta` + any `MANAGED_SOCKET` -> `Quarantined` (`[PROCESS_TREE_UNVERIFIED_PHASE1]`); post-cgroup-v2 empty proof -> `Failed` | Absent socket does **not** prove tree exit |

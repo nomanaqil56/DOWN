@@ -2,6 +2,12 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Exec Confirmation Correlation] - 2026-12-30
+
+### Changed (Documentation-Only Protocol Fix — `down-svcmgr` Not Yet Implemented)
+- **Correlated `exec_pipe` `EOF` with Nonblocking Child Liveness (`docs/architecture/service-supervision.md`)**: Eliminated treating `exec_pipe` `EOF` alone as proof of `execve()` success across [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md). Because `SIGKILL`/early death before `execve()` also closes the `O_CLOEXEC` write descriptor via `exit_files()`, successful `execve()` (`Outcome A`) now requires `0`-byte `EOF` **plus** nonblocking `waitpid(pid, WNOHANG) == 0` confirming the child stayed alive (with child trampoline forbidden from closing `exec_wr` manually).
+- **Bidirectional `epoll` Event Ordering & Ambiguous Termination Quarantine**: Defined symmetric handling regardless of whether `exec_rd` or `SignalFd(SIGCHLD)` becomes observable first (`SIGCHLD` drains `exec_rd` nonblocking to capture buffered 4-byte `errno` `Outcome B` failures; dead-on-`EOF` or truncated/0-byte post-gate child deaths without live confirmation classify as ambiguous `Outcome C`/`D` (`[AMBIGUOUS_EXEC_CONFIRMATION]`), retaining `.meta` + any socket and transitioning directly to `Quarantined` without advancing to `Running` or `Ready`).
+
 ## [Milestone 3.3.2A Metadata Gate Consistency] - 2026-12-30
 
 ### Changed (Documentation-Only Consistency Fix — `down-svcmgr` Not Yet Implemented)
