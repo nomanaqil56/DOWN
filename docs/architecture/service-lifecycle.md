@@ -58,15 +58,15 @@ MANAGED_SOCKET=/run/down/healthd.sock
                                                       v             |
                                                    Stopping <-------+
                                                       |    |
-                                     +----------------+    +--(Phase 1: post-exec stop/crash
-                                     | (socket absent:       |  while MANAGED_SOCKET exists)
-                                     v  ENOENT)              v
-                                  Failed / Stopped       Quarantined <--(RESET refused if
-                                     |                       ^           socket/.meta remain)
-        +---(RESTART_LIMIT)----------+                       |
-        | (policy=never / clean stop)                        |
+                                     +----------------+    +--(Phase 1 post-exec stop/crash/
+                                     | (SHUTDOWN / cgroup  |  Case C-H: tree exit unverified
+                                     v  v2 empty / pre-exec) v  even if MANAGED_SOCKET ENOENT)
+                                  Failed / Stopped       Quarantined <--(RESET refused w/o
+                                     |                       ^           ACK_UNVERIFIED_TREE=1 &
+        +---(RESTART_LIMIT)----------+                       |           socket/corrupt state clean)
+        | (policy=never / pre-exec)                          |
         v                                                    |
-     Stopped                                                 +--(RESET when MANAGED_SOCKET absent)--> Inactive
+     Stopped                                                 +--(RESET + ACK_UNVERIFIED_TREE=1)--> Inactive
 ```
 
 ## 3. Lifecycle Phases
@@ -90,13 +90,13 @@ MANAGED_SOCKET=/run/down/healthd.sock
 
 ### 3.4 Failure & Crash Handling
 - **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes (with dropped-output counters exposed in `STATUS`) so Rust panic messages reach `down-logd`. Direct-child `PR_SET_PDEATHSIG` and `-pgid` containment apply only to cooperative non-`setsid()` children in Phase 1; grandchildren escaping via `setsid()`/`setpgid()` require future cgroup v2 containment.
-- **Fail-Closed Stale Recovery & Socket Protection**: Neither verified main-PID exit, `waitpid` reap, `-pgid` kill, PID absence, nor `starttime` mismatch proves descendant termination or ended socket ownership. Whenever `MANAGED_SOCKET` remains on disk after `execve()` may have run (across normal exit/stop/restart, crash recovery Cases C–H, or corrupt `.meta`), `down-svcmgr` retains both socket and `.meta`, quarantines the unit (`Quarantined`), never kills by `/proc` cmdline, and rejects replacement starts. Operator `RESET` clears `Quarantined -> Inactive` only once `MANAGED_SOCKET` is verified absent (`ENOENT`) and `.meta` is clean/absent (never deleting sockets itself).
+- **Fail-Closed Stale Recovery & Process-Tree Proof Boundaries**: Neither verified main-PID exit, `waitpid` reap, `-pgid` kill, PID absence, `starttime` mismatch, nor **`MANAGED_SOCKET` absence (`ENOENT`)** proves complete process-tree termination or that socketless/`setsid()` descendants disappeared. In Phase 1 (before all 5 cgroup v2 verification gates in [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) are met), once execution occurred or may have occurred, any non-shutdown exit, `STOP`, `RESTART`, or recovery Case C–H retains `.meta` and any `MANAGED_SOCKET`, moves directly to **`Quarantined`**, never kills by `/proc` cmdline, and refuses replacement launches. Operator `RESET` never auto-restarts (`Quarantined -> Inactive` only, separate `START` required), rejects existing sockets or corrupt `.meta`, and requires explicit `ACK_UNVERIFIED_TREE=1` acknowledging operator `/proc` inspection when Phase 1 cannot prove descendant exit.
 - **Event Emission**: Logs `SERVICE_FAILED name=<svc> pid=<pid> exit=<code|sig>` to `down-logd` and notifies `down-healthd` status queries.
 
 ### 3.5 Restart Policies & Crash-Loop Protection
-- **`never`**: Remains in `Stopped` (if `MANAGED_SOCKET` absent) or `Quarantined` (if `MANAGED_SOCKET` remains on disk without cgroup v2 proof).
-- **`on-failure`**: Restarts on non-zero exit code, signal termination, startup timeout, or watchdog expiry only when `MANAGED_SOCKET` is absent (`ENOENT`) or cgroup v2 proves empty tree; does not restart on clean `exit(0)`.
-- **`always`**: Restarts on any exit except explicit administrator `stop` when socket/tree preconditions hold (otherwise quarantines fail-closed rather than blindly unlinking an uncertain socket).
+- **`never`**: Moves to `Quarantined` on post-`execve()` exit in Phase 1 (`[PROCESS_TREE_UNVERIFIED_PHASE1]`), or `Stopped` cleanly on pre-exec abort / after Milestone 3.3.3 cgroup v2 proves empty `cgroup.procs`.
+- **`on-failure`**: In Phase 1 prior to verified cgroup v2, automatic backoff (`Restarting`) applies **only** when execution is known never to have started (`Outcome B` `exec_pipe` `errno`); any post-`execve()` exit enters **`Quarantined`** until Milestone 3.3.3 cgroup v2 proves complete tree termination (unlocking full `on-failure` backoff restarts).
+- **`always`**: Post-`execve()` exits move to **`Quarantined`** in Phase 1 rather than risking duplicate instances alongside socketless `setsid()` workers; unattended `always` restart activates only after Milestone 3.3.3 cgroup v2 passes all 5 verification gates.
 - **Backoff & Burst Guard**:
   - Backoff doubles each consecutive failure starting at `RESTART_DELAY` (e.g., `250ms -> 500ms -> 1s -> 2s -> 4s`, capped at `5s`).
   - If failures exceed `RESTART_LIMIT` (default `5`) within `RESTART_WINDOW` (default `30s`), `down-svcmgr` halts automatic restarts, moves the unit to `Quarantined`, logs a `CRITICAL`/`ERROR` alert, and frees CPU from fork-bomb loops.

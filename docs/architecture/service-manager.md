@@ -23,7 +23,7 @@
 
 | Component | Exclusive Responsibilities | Explicitly Out of Scope |
 | :--- | :--- | :--- |
-| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution with cycle/blocked classification; two-phase provisional-to-confirmed launch registration (`PHASE=launching|forked|running` + `gate_pipe`), nonblocking `execve()` confirmation & read-end `O_NONBLOCK` `stdout`/`stderr` capture forwarding; non-PID-1 child supervision & fail-closed `(pid, starttime)` crash recovery; readiness tracking; restart backoff & burst quarantine; reverse-order shutdown; `/run/down/` directory, state metadata, manager-owned `svcmgr.sock`/`notify.sock`, and conservative Phase 1 `MANAGED_SOCKET` protection; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/global fallback reaping/system `reboot()` (BusyBox `init` / future `down-init`); cgroup v2 process-tree containment & post-`execve` automated socket reclamation (deferred until mounted/delegated/tested); GUI/media rendering. |
+| **`down-svcmgr`** | Service manifest discovery & validation; static DAG resolution with cycle/blocked classification; two-phase provisional-to-confirmed launch registration (`PHASE=launching|forked|running` + `gate_pipe`), nonblocking `execve()` confirmation & read-end `O_NONBLOCK` `stdout`/`stderr` capture forwarding; non-PID-1 child supervision & fail-closed Phase 1 recovery (`Quarantined` on post-`execve()` exits/recoveries regardless of socket absence until cgroup v2 proves tree exit); readiness tracking; pre-exec backoff & quarantine; reverse-order shutdown; `/run/down/` directory, state metadata, manager-owned `svcmgr.sock`/`notify.sock`; `svcmgr.sock` control & status reporting. | Direct log storage/formatting (`down-logd`); `/proc`/`/sys` telemetry sampling (`down-healthd`); PID 1 early mounts/global fallback reaping/system `reboot()` (BusyBox `init` / future `down-init`); cgroup v2 process-tree containment & post-`execve()` unattended restarts/socket reclamation (deferred until all 5 cgroup gates verified); GUI/media rendering. |
 | **`down-logd`** | Binding `/run/down/log.sock` (`SO_PASSCRED`), validating `<LEVEL>\0<SERVICE>\0<MESSAGE>`, authenticating sender credentials via `SCM_CREDENTIALS`, writing bounded `/var/log/down.log`, and signaling `READY=1`/`STOPPING=1` via `NOTIFY_SOCKET`. | Starting/stopping processes; managing `/run/down/` cleanup or other services' sockets. |
 | **`down-healthd`** *(future)* | Periodic `/proc` & `/sys` system metrics collection (via `down_runtime::sysinfo`), threshold evaluation, and read-only status queries against `/run/down/svcmgr.sock`. | Forking, signaling, or restarting supervised daemons. |
 | **`down-init`** *(future)* | Minimal PID 1 early filesystem mounts, global PID 1 zombie reaping, launching/supervising `down-svcmgr`, and calling kernel `reboot()` after `down-svcmgr` drains. | Parsing service unit DAGs, socket control RPC, or log forwarding. |
@@ -61,10 +61,10 @@
 | **`Running`** | `execve()` succeeded and child PID is tracked; waiting for `READY=1` (when `READINESS_MODE=notify`) within `START_TIMEOUT`. *(For `READINESS_MODE=none`, advances immediately to `Ready` once `execve()` succeeds.)* | **No** | Yes |
 | **`Ready`** | Operational readiness confirmed (`READY=1` authenticated by `SCM_CREDENTIALS`, or `READINESS_MODE=none`). Watchdog tracking (if any) active. | **Yes** | Yes |
 | **`Stopping`** | Teardown requested (`STOP`, system shutdown, `START_TIMEOUT`, `WATCHDOG`, or hard dependency loss). `SIGTERM` sent to `-pgid`; `STOP_TIMEOUT` armed before `SIGKILL`. | **No** | Terminating |
-| **`Stopped`** | Clean terminal inactive state after requested stop (`Stopping`) or clean exit (`exit(0)`) under `never` / `on-failure`. No automatic timer running. | No | No |
-| **`Failed`** | Abnormal termination (spawn/`exec` error, non-zero exit, signal kill, startup timeout, watchdog miss, or unexpected `exit(0)` under `always` policy). Transient evaluation state before `Restarting`, `Quarantined`, or `Stopped`. | No | No |
-| **`Restarting`** | Eligible failure waiting for bounded exponential backoff (`RESTART_DELAY`) before returning to `Queued`. Cancelled immediately on `STOP` or shutdown. | No | No |
-| **`Quarantined`** | Halted cleanly (`0%` CPU): triggered by burst failure limit (`> RESTART_LIMIT` inside `RESTART_WINDOW`), **uncertain socket/descendant ownership** after any post-`execve()` exit/stop/recovery when `MANAGED_SOCKET` remains on disk (`[SOCKET_TREE_UNVERIFIED_PHASE1]`, `[PID_RECYCLED_SOCKET_UNCERTAIN]`, `[STALE_SOCKET_OWNERSHIP_UNCERTAIN]`, `[UNOWNED_MANAGED_SOCKET]`), or corrupt state (`[CORRUPT_STATE_META]`). Requires operator verification & explicit `RESET` (`MANAGED_SOCKET` absent & `.meta` clean) before clearing. | No | No |
+| **`Stopped`** | Clean terminal inactive state: reached before execution on `Queued` cancel, on pre-exec `Outcome B` abort under `never`, on `SHUTDOWN` completion (`tmpfs` clears on reboot), or *(after Milestone 3.3.3 cgroup v2 verification)* after proven complete tree termination. No automatic timer running. | No | No |
+| **`Failed`** | Pre-execution spawn/`execve()` error (`Outcome B` / `.meta` write failure before `'G'`), or *(once Milestone 3.3.3 cgroup v2 verifies complete tree termination)* post-`execve()` abnormal exit evaluating backoff `Restarting`. | No | No |
+| **`Restarting`** | Eligible **pre-exec** failure (`Outcome B` in Phase 1; or post-`execve()` failure *only after* Milestone 3.3.3 cgroup v2 verifies empty process tree) waiting for bounded backoff (`RESTART_DELAY`) before `Queued`. Cancelled immediately on `STOP` or shutdown. | No | No |
+| **`Quarantined`** | Halted cleanly (`0%` CPU): triggered by burst failure limit (`> RESTART_LIMIT`), corrupt/unowned state, or **any Phase 1 termination/recovery where `execve()` ran or may have run** (`[PROCESS_TREE_UNVERIFIED_PHASE1]`, `[PID_RECYCLED_SOCKET_UNCERTAIN]`, `[PID_RECYCLED_TREE_UNVERIFIED]`, `[STALE_SOCKET_OWNERSHIP_UNCERTAIN]`, `[UNOWNED_MANAGED_SOCKET]`, `[CORRUPT_STATE_META]`), even if `MANAGED_SOCKET` is `ENOENT`. Requires manual process inspection, absence of sockets/corrupt state, and acknowledged `RESET` (`Quarantined -> Inactive`, never auto-restart). | No | No |
 
 ### 4.2 State-Transition Diagram
 
@@ -76,30 +76,33 @@
                          | (all DEPENDS_ON == Ready          | (backoff timer
                          |  & WANTS settled)                 |  expires)
                          v                                   |
-                      Starting -----(exec errno / exit)---> Failed
-                       |   |                                 ^  |
-       (exec EOF ok)   |   +--(exec timeout / STOP)---+      |  | (burst <= limit &
-         +-------------+                              |      |  |  policy allows)
-         v                                            |      |  v
-      Running --(READY=1 or mode=none)--> Ready ------+------+  Restarting
-       |   ^                               |   |      |             |
-       |   +-------(WATCHDOG=1)------------+   |      | (STOP /     | (STOP /
-       |                                       |      |  shutdown / |  shutdown)
-       +---(crash)---> Failed <---(crash)------+      |  dep lost / |
-       |                                              |  WATCHDOG)  |
-       +---(START_TIMEOUT / STOP)-------------------->+             |
-                                                      v             |
-                                                   Stopping <-------+
-                                                      |    |
-                                     +----------------+    +--(Phase 1: post-exec stop/crash
-                                     | (socket absent:       |  while MANAGED_SOCKET exists)
-                                     v  ENOENT)              v
-                                  Failed / Stopped       Quarantined <--(RESET refused if
-                                     |                       ^           socket/.meta remain)
-        +---(RESTART_LIMIT)----------+                       |
-        | (policy=never / clean stop)                        |
-        v                                                    |
-     Stopped                                                 +--(RESET when MANAGED_SOCKET absent)--> Inactive
+                      Starting -----(exec errno [pre-exec])---> Failed
+                       |   |                                     ^  |
+       (exec EOF ok)   |   +--(STOP/timeout pre-'G': pre-exec)   |  | (pre-exec burst <= limit;
+         +-------------+   |  (Outcome C/D post-'G' -> Quarantined) |  policy allows)
+         v                 v                                     |  v
+      Running --(READY=1/none)--> Ready ----------+              | Restarting
+       |   ^                       |              |              |   |
+       |   +----(WATCHDOG=1)-------+              | (STOP /      |   | (STOP /
+       |                                          |  dep lost /  |   |  shutdown)
+       +--(timeout/crash/STOP)---+                |  crash /     |   |
+                                 v                |  WATCHDOG)   |   |
+                              Stopping <----------+--------------+   |
+                                 |                                   |
+          +----------------------+-----------------------+           |
+          | (SHUTDOWN complete)  | (Phase 1 post-exec    | (Future   |
+          v                      |  non-shutdown: tree   |  cgroup v2|
+       Stopped <-----------------+  unverified, even if  |  empty    |
+          ^                         MANAGED_SOCKET ENOENT)| proven)  |
+          |                                              |           |
+          |                                              v           |
+          +---(policy=never / pre-exec)----+          Failed         |
+                                           |                         |
+        +---(RESTART_LIMIT / Phase 1)------+                         |
+        v                                                            v
+   Quarantined <--(RESET w/o operator tree ACK or socket present)-- Stopped
+        |
+        +--(RESET + ACK_UNVERIFIED_TREE=1 & MANAGED_SOCKET absent & no corrupt .meta)--> Inactive
 ```
 
 ### 4.3 Permitted Transitions, Triggers & Invalid Transitions
@@ -110,21 +113,21 @@
 | `Queued` | All `DEPENDS_ON` == `Ready`, `WANTS` settled | `Starting` | Confirm `MANAGED_SOCKET` absent (`ENOENT`) & clean state (never delete uncertain sockets; move to `Quarantined` if present), persist `PHASE=launching`, `fork` + write `PHASE=forked` before `gate_pipe` release | Reject `READY=1` (no PID confirmed yet); abort fail-closed if `.meta` fails |
 | `Queued` | `STOP` / shutdown / hard dep `Quarantined` | `Stopped` / `Inactive` | Cancel queued launch cleanly | — |
 | `Starting` | `exec_pipe` `EOF` confirmed via `Epoll` | `Running` | Close `exec_rd`, atomically upgrade `.meta` to `PHASE=running` (fail closed `Stopping -> Failed` on `.meta` error), arm `START_TIMEOUT` (or enter `Ready` if `mode=none`) | `Queued`/`Inactive` cannot transition straight to `Ready` |
-| `Starting` | `exec_pipe` `errno` (`execve()` never ran) or premature `SIGCHLD` reap | `Failed` / `Quarantined` | Close `exec_rd`/pipes cleanly; delete `.meta` only if `MANAGED_SOCKET` is absent (`ENOENT`), otherwise retain socket & `.meta` -> `Quarantined` | Never unlink existing socket or leak FDs |
-| `Starting` | `EXEC_CONFIRM_TIMEOUT` expires before `EOF`/reap | `Stopping` | Close `exec_rd`, send `SIGKILL` (`pidfd`/`-pgid`), mark exec-timeout failure, await `SIGCHLD` reap -> `Failed` | Never spawn replacement child before stalled PID is reaped |
+| `Starting` | `exec_pipe` `errno` (`execve()` failed to start any new image) | `Failed` / `Quarantined` | Close `exec_rd`/pipes; if `MANAGED_SOCKET == ENOENT`, remove `.meta` -> `Failed` (pre-exec backoff `Restarting` permitted); if socket present, retain & `Quarantined` | Never signal unstarted PID |
+| `Starting` | Premature `SIGCHLD` or `EXEC_CONFIRM_TIMEOUT` after `'G'` released child | `Stopping` -> `Quarantined` | On timeout kill `SIGKILL` and await `waitpid` reap; retain `.meta` + any `MANAGED_SOCKET` -> **`Quarantined`** (`[PROCESS_TREE_UNVERIFIED_PHASE1]`) even if `MANAGED_SOCKET == ENOENT` | Never retry without tree proof |
 | `Running` | Authenticated `READY=1` (`SCM_CREDENTIALS.pid == pid`) | `Ready` | Cancel `START_TIMEOUT`; notify dependents to advance from `Queued` | Untrusted PID `READY=1` ignored and logged |
 | `Running` | `START_TIMEOUT` expired or `STOP` | `Stopping` | `SIGTERM -pgid`; arm `STOP_TIMEOUT` | Cannot stay in `Running` past `START_TIMEOUT` |
-| `Running` | Unexpected exit (`SIGCHLD`) | `Failed` / `Quarantined` | `waitpid`, drain pipes; clean `.meta` only if `MANAGED_SOCKET` absent (`ENOENT`), otherwise retain socket & `.meta` -> `Quarantined` (`[SOCKET_TREE_UNVERIFIED_PHASE1]`) | Never unlink existing socket |
-| `Ready` | Authenticated `WATCHDOG=1` | `Ready` | Refresh watchdog deadline (when configured) | Watchdog timeout -> `Stopping` (`stop_reason=Failure`) -> `Failed` |
+| `Running` | Unexpected exit (`SIGCHLD`) | `Quarantined` *(Phase 1)* / `Failed` *(cgroup v2)* | `waitpid`, drain pipes; in Phase 1 retain `.meta` + any `MANAGED_SOCKET` -> `Quarantined` (`[PROCESS_TREE_UNVERIFIED_PHASE1]`); post-cgroup-v2 empty proof -> `Failed` | Absent socket does **not** prove tree exit |
+| `Ready` | Authenticated `WATCHDOG=1` | `Ready` | Refresh watchdog deadline (when configured) | Watchdog timeout -> `Stopping` -> `Quarantined` (Phase 1) |
 | `Ready` | `STOP` / shutdown / hard dep lost | `Stopping` | `SIGTERM -pgid`; arm `STOP_TIMEOUT`; stop dependents first | Cannot `fork` duplicate PID while `Ready` |
-| `Ready` | Unexpected `SIGCHLD` exit | `Stopped` / `Failed` / `Quarantined` | If `MANAGED_SOCKET` exists in Phase 1 -> retain socket & `.meta` -> `Quarantined`; else clean `.meta` and move `exit(0)` (`never`/`on-failure`) -> `Stopped` or error/`always` -> `Failed` | Never blindly unlink existing socket |
+| `Ready` | Unexpected `SIGCHLD` exit | `Quarantined` *(Phase 1)* / `Stopped`/`Failed` *(cgroup v2)* | In Phase 1, `execve()` ran and tree exit cannot be proven even if `MANAGED_SOCKET == ENOENT` -> retain `.meta` + any socket -> **`Quarantined`**; post-cgroup-v2 empty check -> `Stopped`/`Failed` | Absent socket never authorizes Phase 1 auto-restart |
 | `Stopping` | `STOP_TIMEOUT` expires before reap | `Stopping` | Escalate to `SIGKILL -pgid` (keep bounded kill-wait timer) | Never return to `Ready` during active `Stopping` |
-| `Stopping` | `SIGCHLD` reaped (`waitpid`) | `Stopped` / `Failed` / `Quarantined` | During non-shutdown Phase 1 teardown (`STOP`, crash, timeout): delete `.meta` **only if `MANAGED_SOCKET` is absent (`ENOENT`)**; if `MANAGED_SOCKET` exists on disk (cgroup tree unverified), retain socket & `.meta` and transition to `Quarantined` (`[SOCKET_TREE_UNVERIFIED_PHASE1]`). During system `SHUTDOWN`: mark stopped (`MANAGED_SOCKET` untouched; `/run` clears on reboot). | Main PID reap or `-pgid` kill alone **never** authorizes unlinking `MANAGED_SOCKET` |
-| `Failed` | Policy allows restart & burst within limit *(and `MANAGED_SOCKET` absent)* | `Restarting` | Compute exponential delay; arm multiplexed backoff `TimerFd` | Refuse `Restarting` if `MANAGED_SOCKET` exists on disk without cgroup v2 proof |
+| `Stopping` | `SIGCHLD` reaped (`waitpid`) | `Quarantined` *(Phase 1 non-shutdown)* / `Stopped` (`SHUTDOWN`) / *(`Failed`/`Stopped` post-cgroup-v2)* | During Phase 1 non-shutdown (`STOP`, timeout, crash): retain `.meta` & any `MANAGED_SOCKET` -> **`Quarantined`** (`[PROCESS_TREE_UNVERIFIED_PHASE1]`). During `SHUTDOWN`: mark stopped (leave `.meta`/sockets untouched; `/run` clears on reboot). | Main PID reap, `-pgid` kill, or `ENOENT` socket never authorizes Phase 1 unlink or auto-restart |
+| `Failed` | Policy allows restart & burst within limit | `Restarting` *(only pre-exec in Phase 1, or post-cgroup-v2 empty)* | Compute exponential delay; arm multiplexed backoff `TimerFd` | Never auto-restart post-`execve()` units in Phase 1 |
 | `Failed` | Failures in `RESTART_WINDOW` exceed `RESTART_LIMIT` | `Quarantined` | Emit `CRITICAL` log; stop hard dependents | Cannot auto-restart from `Quarantined` |
-| `Failed` | `RESTART_POLICY=never` | `Stopped` / `Quarantined` | Stop hard dependents (`Quarantined` if `MANAGED_SOCKET` still exists without cgroup proof) | — |
-| `Restarting` | Backoff timer fires (`DEPENDS_ON` still `Ready`) | `Queued` | Enqueue for launch retry | `STOP` cancels timer and moves `Restarting -> Stopped` |
-| `Quarantined` | Explicit operator `RESET` via `svcmgr.sock` | `Inactive` *(only if preconditions hold)* | Verifies `MANAGED_SOCKET` is absent (`ENOENT`), `.meta` is clean/absent (and future `cgroup.procs` empty); resets burst counters | Reject unprivileged callers (`uid != 0`) AND **reject `RESET` (`OK=0`) while `MANAGED_SOCKET` exists or `.meta` is corrupt** (`START` never clears `Quarantined`) |
+| `Failed` | `RESTART_POLICY=never` | `Stopped` *(pre-exec or post-cgroup-v2)* / `Quarantined` *(Phase 1 post-exec)* | Stop hard dependents | — |
+| `Restarting` | Backoff timer fires (`DEPENDS_ON` still `Ready`) | `Queued` | Enqueue for pre-exec retry | `STOP` cancels timer and moves `Restarting -> Stopped` |
+| `Quarantined` | Explicit operator `RESET` via `svcmgr.sock` | `Inactive` *(never auto-restarts!)* | Requires `MANAGED_SOCKET == ENOENT`, clean non-corrupt state, AND for Phase 1 post-exec quarantine explicit **`ACK_UNVERIFIED_TREE=1`** (logged `WARNING "[OPERATOR_ACK_UNVERIFIED_TREE]"`) confirming operator inspected `/proc` for surviving descendants (or Milestone 3.3.3 empty `cgroup.procs`). Transitions to `Inactive`; requires separate `START`. | Reject unprivileged callers, reject existing socket/corrupt `.meta`, reject missing `ACK_UNVERIFIED_TREE=1`, and never auto-launch |
 
 ---
 
@@ -224,5 +227,5 @@ Per Section 5 of the DOWN OS Engineering Constitution and [`resource-budget.md`]
 1. **BusyBox Launch Mode (`/etc/init.d/S15down-svcmgr` vs. `/etc/inittab` `respawn`)**: [`service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md) recommends `/etc/init.d/S15down-svcmgr` for deterministic `rcS`/`rcK` start/stop ordering, whereas `inittab` `respawn` provides BusyBox-managed restart of `down-svcmgr` itself; this must be benchmarked and tested on QEMU shutdown in Milestone 3.3.2B.
 2. **Sysctl Tuning for Kernel `net.unix.max_dgram_qlen`**: Minimal Linux `6.18.7` defaults `net.unix.max_dgram_qlen` to `10` (observed directly during Milestone 3.3.1B QEMU tests). With multiple services booting concurrently in Tier 1/2, burst logging into `/run/down/log.sock` or `/run/down/notify.sock` could hit `EAGAIN` unless senders handle backoff cleanly or `/etc/sysctl.d` raises `max_dgram_qlen` explicitly (e.g. `64`).
 3. **Unprivileged Service UID/GID Allocation in Buildroot**: Target `/etc/passwd` currently has generic system accounts (`daemon`, `www-data`, `nobody`) and `/etc/group` has `video`/`audio`/`netdev`, without `_down-logd` or `_down-netd`. Adding minimal dedicated non-root system accounts cleanly via Buildroot package `USERS` tables needs coordination before moving core daemons off `uid=0`.
-4. **Cgroup v2 Activation Sequencing**: Kernel `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` are built in, but `/etc/fstab` / init does not mount `cgroup2` at `/sys/fs/cgroup` yet. Delegating memory ceilings, proving complete process-tree termination (`cgroup.procs` == empty after `cgroup.kill`), and safely automating post-`execve()` `MANAGED_SOCKET` reclamation all require future fstab/init mount and QEMU enforcement validation.
+4. **Cgroup v2 Activation Sequencing**: Kernel `CONFIG_CGROUPS=y` and `CONFIG_MEMCG=y` are built in alone without proving runtime containment; `/etc/fstab` / init does not mount `cgroup2` at `/sys/fs/cgroup` yet. Delegating memory limits and authorizing unattended post-`execve()` restarts / `MANAGED_SOCKET` reclamation explicitly require verifying all 5 gates (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests).
 5. **Client Helper Extraction into `down-runtime`**: Should `LogClient` (`<LEVEL>\0<SERVICE>\0<MESSAGE>` sender) move into `down-runtime` so `down-svcmgr` stdout/stderr forwarding and future daemons share one formatter, or stay in a lightweight helper? Settling this cleanly avoids duplicating wire-format encoding across daemons.

@@ -2,6 +2,13 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Process-Tree Proof Boundaries] - 2026-12-30
+
+### Changed (Documentation-Only Fail-Closed Restart & `RESET` Fix — `down-svcmgr` Not Yet Implemented)
+- **Separated Socket Path Absence from Process-Tree Termination**: Updated [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/architecture/service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`docs/architecture/core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`docs/architecture/service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md) so `MANAGED_SOCKET` absence (`ENOENT`) never counts as proof of complete process-tree termination or absence of `setsid()`/socketless descendants.
+- **Conservative Phase 1 Post-`execve()` Quarantine Policy**: Removed automatic post-`execve()` restarts and `.meta` deletion across exec Outcomes C/D, normal child exit, `STOP`, `RESTART`, backoff `Restarting`, and recovery Cases C/D/E/G regardless of `MANAGED_SOCKET` presence or absence. Phase 1 retries apply strictly to confirmed non-execution failures (`PHASE=launching`/Case B pre-`execve()` or Outcome B `exec_pipe` `errno` with absent socket); post-`execve()` terminations outside system `SHUTDOWN` retain `.meta` + any socket and enter `Quarantined`.
+- **Hardened `RESET` & Cgroup v2 Five-Gate Authorization**: `RESET` moves at most `Quarantined -> Inactive` (never auto-restarting), rejects existing sockets or corrupt `.meta`, and refuses to clear Phase 1 post-`execve()` quarantines without explicit operator acknowledgement (`ACK_UNVERIFIED_TREE=1` confirming manual `/proc` inspection). Automated post-`execve()` replacement requires Milestone 3.3.3 to pass pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests.
+
 ## [Milestone 3.3.2A Socket-Ownership Boundaries] - 2026-12-30
 
 ### Changed (Documentation-Only Fail-Closed Socket Ownership Fix — `down-svcmgr` Not Yet Implemented)
