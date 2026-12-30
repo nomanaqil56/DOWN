@@ -2,6 +2,13 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2A Socket-Ownership Boundaries] - 2026-12-30
+
+### Changed (Documentation-Only Fail-Closed Socket Ownership Fix — `down-svcmgr` Not Yet Implemented)
+- **Strict Separation of Termination vs. Socket Ownership**: Explicitly separated *main PID termination*, *process-group termination (`-pgid`)*, *complete service process-tree termination*, and *socket ownership termination* across [`docs/architecture/service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md), [`docs/architecture/service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md), [`docs/architecture/service-manager-ipc.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager-ipc.md), [`docs/architecture/service-lifecycle.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-lifecycle.md), [`docs/architecture/service-manifest.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manifest.md), [`docs/architecture/core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`docs/architecture/service-communication.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-communication.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md).
+- **Removed Contradictory Phase 1 `MANAGED_SOCKET` Unlinks**: Removed all Phase 1 authorizations to unlink a post-`execve()` `MANAGED_SOCKET` merely on main-PID death/reap, `-pgid` signaling, ordinary shutdown (`tmpfs` clears on reboot), or verified `(PID, STARTTIME)` termination in Cases C/D/E. Any existing post-`execve()` `MANAGED_SOCKET` across exit/stop/restart/recovery retains both socket and `.meta` and transitions the unit to `Quarantined`; only manager-owned `FD_CLOEXEC` sockets (`svcmgr.sock`, `notify.sock`) under `flock(svcmgr.lock)` may be unlinked directly by `down-svcmgr`.
+- **Fail-Closed `START` / `RESET` Preconditions & Deferred Cgroup v2 Gate**: Updated `START` (rejects `Quarantined`) and `RESET` (`Quarantined -> Inactive` permitted **only** after verifying `MANAGED_SOCKET` is absent `ENOENT` and `.meta` is clean/absent; refuses while uncertain sockets remain). Kept complete process-tree termination and unattended post-`execve()` socket reclamation deferred to Milestone 3.3.3 verified cgroup v2 support (`cgroup.kill` + empty `cgroup.procs`).
+
 ## [Milestone 3.3.2A Stale-Recovery Hardening] - 2026-12-30
 
 ### Changed (Documentation-Only Fail-Closed Recovery Fix — `down-svcmgr` Not Yet Implemented)

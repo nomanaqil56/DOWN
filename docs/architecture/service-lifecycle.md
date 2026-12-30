@@ -57,21 +57,22 @@ MANAGED_SOCKET=/run/down/healthd.sock
        +---(START_TIMEOUT / STOP)-------------------->+             |
                                                       v             |
                                                    Stopping <-------+
-                                                      |
-                                     +----------------+----------------+
-                                     | (failure / timeout reap)        | (admin STOP /
-                                     v                                 |  shutdown reap)
-                                   Failed                           Stopped
-                                     |
-        +---(RESTART_LIMIT)----------+----------(policy=never)---------+
-        v                                                              v
-   Quarantined --(manual RESET / START)--> Inactive / Queued        Stopped
+                                                      |    |
+                                     +----------------+    +--(Phase 1: post-exec stop/crash
+                                     | (socket absent:       |  while MANAGED_SOCKET exists)
+                                     v  ENOENT)              v
+                                  Failed / Stopped       Quarantined <--(RESET refused if
+                                     |                       ^           socket/.meta remain)
+        +---(RESTART_LIMIT)----------+                       |
+        | (policy=never / clean stop)                        |
+        v                                                    |
+     Stopped                                                 +--(RESET when MANAGED_SOCKET absent)--> Inactive
 ```
 
 ## 3. Lifecycle Phases
 
 ### 3.1 Startup & Boot Parallelism (Avoiding Boot Slowdowns)
-1. **Socket Pre-Creation & Lifecycle Ownership (Zero-Wait IPC)**: `down-svcmgr` (future Milestone 3.3.2+) will own the `root`-only `/run/down/` directory, pre-clean or reset stale entries under controlled supervisor lifecycle states (because `down-runtime` and `down-logd` never auto-unlink paths on bind or `Drop`), and pre-bind critical early sockets (such as `/run/down/log.sock` if configured, or spawn `down-logd` first in Tier 0) so services can open log/control channels without retry sleep loops. (`down-logd` itself creates missing parent directories when permitted and emits `READY=1` after bind + log open, and `STOPPING=1` after flushing/closing logs on `SIGTERM`/`SIGINT`.)
+1. **Runtime Directory Ownership & Pre-Start Socket Gate (Zero-Blind-Unlink Phase 1 Policy)**: `down-svcmgr` (future Milestone 3.3.2+) owns `root`-only `/run/down/` under `flock(svcmgr.lock)` and unlinks its own `FD_CLOEXEC` sockets (`svcmgr.sock`, `notify.sock`). For service-owned `MANAGED_SOCKET` paths, Phase 1 distinguishes four concepts: *main PID termination*, *process-group termination*, *complete process-tree termination*, and *socket-ownership termination*. Because `setsid()`/`setpgid()` descendants can outlive main-PID death or `-pgid` signals, Phase 1 **never** auto-unlinks an existing post-`execve()` `MANAGED_SOCKET` merely on PID reap, `-pgid` signaling, or ordinary shutdown; automatic reclamation requires future verified cgroup v2 process-tree containment (`cgroup.kill` + empty `cgroup.procs`). (`down-logd` preserves its own socket on `SIGTERM`/`Drop`.)
 2. **Parallel Tier Execution**: Once a dependency node enters `Ready` (or `READINESS_MODE=none` confirms `execve()`), `down-svcmgr` immediately queues **all** unblocked dependents concurrently rather than executing serial `rcS` shell scripts (`S01...`, `S40network`, `S50crond`).
 3. **Decoupling Critical Path from Slow I/O**: Long-running network setup (`udhcpc` / `down-netd`) uses `READINESS_MODE=none` or signals `READY=1` once interface monitoring starts rather than blocking `down-tv-ui` waiting for an upstream DHCP lease.
 
@@ -89,13 +90,13 @@ MANAGED_SOCKET=/run/down/healthd.sock
 
 ### 3.4 Failure & Crash Handling
 - **Immediate Reaping & Attribution**: On `SIGCHLD`, `down-svcmgr` calls `waitpid(-1, WNOHANG)` in a loop, recording exit code or terminating signal (`WIFEXITED` / `WIFSIGNALED`), draining remaining `stdout`/`stderr` pipe bytes (with dropped-output counters exposed in `STATUS`) so Rust panic messages reach `down-logd`. Direct-child `PR_SET_PDEATHSIG` and `-pgid` containment apply only to cooperative non-`setsid()` children in Phase 1; grandchildren escaping via `setsid()`/`setpgid()` require future cgroup v2 containment.
-- **Fail-Closed Stale Recovery**: On manager crash/restart, PID absence or `starttime` mismatch proves only main-PID exit (never descendant termination); if `MANAGED_SOCKET` still exists on disk when the original PID is gone/recycled or `.meta` is missing/corrupt, `down-svcmgr` retains both socket and metadata, quarantines the unit (`Quarantined`), and never kills by `/proc` cmdline or starts duplicate instances.
+- **Fail-Closed Stale Recovery & Socket Protection**: Neither verified main-PID exit, `waitpid` reap, `-pgid` kill, PID absence, nor `starttime` mismatch proves descendant termination or ended socket ownership. Whenever `MANAGED_SOCKET` remains on disk after `execve()` may have run (across normal exit/stop/restart, crash recovery Cases C–H, or corrupt `.meta`), `down-svcmgr` retains both socket and `.meta`, quarantines the unit (`Quarantined`), never kills by `/proc` cmdline, and rejects replacement starts. Operator `RESET` clears `Quarantined -> Inactive` only once `MANAGED_SOCKET` is verified absent (`ENOENT`) and `.meta` is clean/absent (never deleting sockets itself).
 - **Event Emission**: Logs `SERVICE_FAILED name=<svc> pid=<pid> exit=<code|sig>` to `down-logd` and notifies `down-healthd` status queries.
 
 ### 3.5 Restart Policies & Crash-Loop Protection
-- **`never`**: Remains in `Stopped`/`Failed` (appropriate for one-shot setup tasks).
-- **`on-failure`**: Restarts on non-zero exit code, signal termination, startup timeout, or watchdog expiry; does not restart on clean `exit(0)`.
-- **`always`**: Restarts on any exit except explicit administrator `stop`.
+- **`never`**: Remains in `Stopped` (if `MANAGED_SOCKET` absent) or `Quarantined` (if `MANAGED_SOCKET` remains on disk without cgroup v2 proof).
+- **`on-failure`**: Restarts on non-zero exit code, signal termination, startup timeout, or watchdog expiry only when `MANAGED_SOCKET` is absent (`ENOENT`) or cgroup v2 proves empty tree; does not restart on clean `exit(0)`.
+- **`always`**: Restarts on any exit except explicit administrator `stop` when socket/tree preconditions hold (otherwise quarantines fail-closed rather than blindly unlinking an uncertain socket).
 - **Backoff & Burst Guard**:
   - Backoff doubles each consecutive failure starting at `RESTART_DELAY` (e.g., `250ms -> 500ms -> 1s -> 2s -> 4s`, capped at `5s`).
   - If failures exceed `RESTART_LIMIT` (default `5`) within `RESTART_WINDOW` (default `30s`), `down-svcmgr` halts automatic restarts, moves the unit to `Quarantined`, logs a `CRITICAL`/`ERROR` alert, and frees CPU from fork-bomb loops.
@@ -103,10 +104,10 @@ MANAGED_SOCKET=/run/down/healthd.sock
 
 ### 3.6 Graceful Shutdown
 1. On `SIGTERM` / `SIGINT` (from BusyBox `rcK`, `down-init`, or `downctl shutdown`), `down-svcmgr` enters shutdown.
-2. Services are signaled (`SIGTERM`) in **reverse topological dependency order** (`down-tv-ui` / `down-mediad` before `down-displayd` / `down-healthd`; `down-logd` stopped last).
+2. Services are signaled (`SIGTERM` to `-pgid`) in **reverse topological dependency order** (`down-tv-ui` / `down-mediad` before `down-displayd` / `down-healthd`; `down-logd` stopped last).
 3. Each stopping service gets `STOP_TIMEOUT` (default `2000ms`, tracked via multiplexed `TimerFd`).
-4. Services failing to exit within `STOP_TIMEOUT` receive `SIGKILL` (`pidfd_send_signal` + `-pgid`) with a bounded reap window so uninterruptible or `setsid()`-escaped descendants cannot hang system shutdown forever.
-5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics (including dropped-log summaries) flush cleanly before `umount` / `poweroff`.
+4. Services failing to exit within `STOP_TIMEOUT` receive `SIGKILL` (`pidfd_send_signal` + `-pgid`) with a bounded reap window so uninterruptible or `setsid()`-escaped descendants cannot hang system shutdown forever. Service `MANAGED_SOCKET` entries remain untouched during Phase 1 ordinary shutdown (`/run` `tmpfs` clears on reboot; ordinary shutdown does not prove descendant termination).
+5. `down-logd` receives `SIGTERM` last so final shutdown diagnostics (including dropped-log summaries) flush cleanly before `umount` / `poweroff`, and `down-svcmgr` cleans only its own `FD_CLOEXEC` sockets (`svcmgr.sock`, `notify.sock`).
 
 ### 3.7 Future `down-init` PID 1 Failure Handling, Acceptance Gate & Rollback
 BusyBox `/sbin/init` remains the default PID 1 until `down-init` satisfies all lifecycle and failure-recovery tests via a separate QEMU boot profile or `init=/usr/bin/down-init` kernel override:
