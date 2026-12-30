@@ -71,6 +71,15 @@ pub(crate) enum RotationFault {
     FailRename(ErrorKind),
     /// Execute real flush+close+renameat+sync_dir, then fail before creating the new active file.
     InterruptAfterRenameBeforeCreate(ErrorKind),
+    /// Append `partial_len` bytes to the active file, then fail the write (and optionally fail
+    /// metadata reconciliation afterward if `fail_metadata_kind` is `Some`).
+    PartialWriteThenError {
+        partial_len: usize,
+        error_kind: ErrorKind,
+        fail_metadata_kind: Option<ErrorKind>,
+    },
+    /// Fail active file metadata reconciliation after a write error.
+    FailReconcileMetadata(ErrorKind),
 }
 
 /// Computes the single rotated backup path (`<log_file>.1`) without discarding compound extensions.
@@ -92,6 +101,7 @@ pub struct LogWriter {
     backup_count: usize,
     mode: u32,
     rotations: u64,
+    accounting_verified: bool,
     #[cfg(test)]
     fault: Option<RotationFault>,
 }
@@ -174,14 +184,23 @@ impl LogWriter {
             backup_count,
             mode,
             rotations: 0,
+            accounting_verified: true,
             #[cfg(test)]
             fault: None,
         })
     }
 
     /// Writes a formatted single log record atomically into one file without splitting records
-    /// across rotations. Rejects any single record larger than `max_file_bytes` without rotating.
+    /// across rotations. Rejects any single record larger than `max_file_bytes` without rotating,
+    /// reconciles `bytes_written` from the active file's metadata after any write error, and fails
+    /// closed if metadata reconciliation fails.
     pub fn write_record(&mut self, line: &[u8]) -> Result<()> {
+        if !self.accounting_verified {
+            return Err(DownError::InvalidInput(
+                "active log size unverified after previous failure; refusing writes",
+            ));
+        }
+
         if line.len() > self.max_file_bytes {
             return Err(DownError::LimitExceeded {
                 what: "log record",
@@ -199,13 +218,93 @@ impl LogWriter {
             self.rotate()?;
         }
 
+        if self.file.is_none() {
+            return Err(DownError::InvalidInput("active log handle unavailable"));
+        }
+
+        match self.write_active_bytes(line) {
+            Ok(()) => {
+                self.bytes_written = self.bytes_written.saturating_add(line.len());
+                Ok(())
+            }
+            Err(write_err) => {
+                self.reconcile_after_write_error();
+                Err(DownError::Io(write_err))
+            }
+        }
+    }
+
+    fn write_active_bytes(&mut self, line: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(RotationFault::PartialWriteThenError {
+            partial_len,
+            error_kind,
+            fail_metadata_kind,
+        }) = self.fault.take()
+        {
+            if let Some(meta_kind) = fail_metadata_kind {
+                self.fault = Some(RotationFault::FailReconcileMetadata(meta_kind));
+            }
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("active log handle unavailable"))?;
+            let prefix_len = partial_len.min(line.len());
+            if prefix_len > 0 {
+                file.write_all(&line[..prefix_len])?;
+            }
+            return Err(io::Error::new(
+                error_kind,
+                "injected write error after partial append",
+            ));
+        }
+
         let file = self
             .file
             .as_mut()
+            .ok_or_else(|| io::Error::other("active log handle unavailable"))?;
+        file.write_all(line)
+    }
+
+    fn reconcile_after_write_error(&mut self) {
+        match self.inspect_open_active_len() {
+            Ok(actual_len) => {
+                self.bytes_written = actual_len;
+                if actual_len > self.max_file_bytes {
+                    self.accounting_verified = false;
+                }
+            }
+            Err(_) => {
+                self.accounting_verified = false;
+            }
+        }
+    }
+
+    fn inspect_open_active_len(&mut self) -> Result<usize> {
+        #[cfg(test)]
+        if let Some(RotationFault::FailReconcileMetadata(kind)) = self.fault {
+            self.fault = None;
+            return Err(DownError::Io(io::Error::new(
+                kind,
+                "injected metadata reconciliation failure",
+            )));
+        }
+
+        let file = self
+            .file
+            .as_ref()
             .ok_or(DownError::InvalidInput("active log handle unavailable"))?;
-        file.write_all(line)?;
-        self.bytes_written = self.bytes_written.saturating_add(line.len());
-        Ok(())
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(DownError::InvalidInput(
+                "active log handle is not a regular file",
+            ));
+        }
+        usize::try_from(meta.len()).map_err(|_| DownError::LimitExceeded {
+            what: "active log file",
+            actual: usize::MAX,
+            limit: self.max_file_bytes,
+        })
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -251,6 +350,11 @@ impl LogWriter {
     #[cfg(test)]
     pub(crate) fn set_fault(&mut self, fault: Option<RotationFault>) {
         self.fault = fault;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accounting_verified(&self) -> bool {
+        self.accounting_verified
     }
 
     fn recover_missing_active_handle(&mut self) -> Result<()> {
@@ -746,10 +850,13 @@ mod tests {
             backup_count: 1,
             mode: 0o640,
             rotations: 0,
+            accounting_verified: true,
             fault: None,
         };
         let err = failing_writer.write_record(b"fail\n").unwrap_err();
         assert!(matches!(err, DownError::Io(_)));
+        assert_eq!(failing_writer.bytes_written(), 5);
+        assert!(failing_writer.accounting_verified());
         assert_eq!(fs::read_to_string(&ro_path).unwrap(), "seed\n");
     }
 
@@ -1015,5 +1122,211 @@ mod tests {
         assert!(log_int.exists());
         restarted.write_record(b"post-restart\n").unwrap();
         assert_eq!(fs::read_to_string(&log_int).unwrap(), "post-restart\n");
+    }
+
+    #[test]
+    fn reconciles_partial_append_on_write_error_and_rotates_at_exact_boundary() {
+        let dir = TempDir::new("partial-reconcile");
+        let log_path = dir.log();
+        let backup_path = backup_path_for(&log_path);
+
+        let mut writer = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let rec_init = format!("init-{}\n", "A".repeat(174)); // 180 B
+        assert_eq!(rec_init.len(), 180);
+        writer.write_record(rec_init.as_bytes()).unwrap();
+        assert_eq!(writer.bytes_written(), 180);
+
+        // Partial append of 40 bytes out of a 70-byte record followed by an I/O error:
+        // preflight passed (180 + 70 = 250 <= 256), 40 bytes landed on disk, then write failed.
+        let rec_partial = format!("part-{}\n", "B".repeat(64)); // 70 B
+        assert_eq!(rec_partial.len(), 70);
+        writer.set_fault(Some(RotationFault::PartialWriteThenError {
+            partial_len: 40,
+            error_kind: ErrorKind::Other,
+            fail_metadata_kind: None,
+        }));
+        let err = writer.write_record(rec_partial.as_bytes()).unwrap_err();
+        assert!(matches!(err, DownError::Io(_)));
+
+        // Record was NOT retried/duplicated; bytes_written reconciled against actual disk length (220).
+        assert!(writer.accounting_verified());
+        assert_eq!(writer.bytes_written(), 220);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 220);
+        assert_eq!(writer.rotations(), 0);
+        assert!(!backup_path.exists());
+
+        // A 30-byte record fits cleanly (220 + 30 = 250 <= 256) without rotating.
+        let rec_fit = format!("fit--{}\n", "C".repeat(24)); // 30 B
+        assert_eq!(rec_fit.len(), 30);
+        writer.write_record(rec_fit.as_bytes()).unwrap();
+        assert_eq!(writer.bytes_written(), 250);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 250);
+        assert_eq!(writer.rotations(), 0);
+
+        // A 20-byte record (250 + 20 = 270 > 256) MUST rotate now instead of overflowing 256.
+        // With stale accounting (180 + 30 + 20 = 230), this would have skipped rotation and exceeded max_file_bytes!
+        let rec_rot = format!("rot--{}\n", "D".repeat(14)); // 20 B
+        assert_eq!(rec_rot.len(), 20);
+        writer.write_record(rec_rot.as_bytes()).unwrap();
+        assert_eq!(writer.rotations(), 1);
+        assert_eq!(writer.bytes_written(), 20);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 20);
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), 250);
+        assert!(fs::metadata(&log_path).unwrap().len() <= 256);
+        assert!(fs::metadata(&backup_path).unwrap().len() <= 256);
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), rec_rot);
+        let expected_bak = format!("{rec_init}{}{rec_fit}", &rec_partial[..40]);
+        assert_eq!(fs::read_to_string(&backup_path).unwrap(), expected_bak);
+    }
+
+    #[test]
+    fn partial_write_reaching_exact_limit_triggers_rotation_on_next_record() {
+        let dir = TempDir::new("partial-exact-limit");
+        let log_path = dir.log();
+        let backup_path = backup_path_for(&log_path);
+
+        let mut writer = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let rec_base = format!("base-{}\n", "E".repeat(174)); // 180 B
+        assert_eq!(rec_base.len(), 180);
+        writer.write_record(rec_base.as_bytes()).unwrap();
+
+        // Write 76 partial bytes (e.g. out of a 76-byte record where final write status fails),
+        // leaving active at 180 + 76 = 256 == max_file_bytes.
+        let rec_edge = format!("edge-{}\n", "F".repeat(70)); // 76 B
+        assert_eq!(rec_edge.len(), 76);
+        writer.set_fault(Some(RotationFault::PartialWriteThenError {
+            partial_len: 76,
+            error_kind: ErrorKind::WriteZero,
+            fail_metadata_kind: None,
+        }));
+        let err = writer.write_record(rec_edge.as_bytes()).unwrap_err();
+        assert!(matches!(err, DownError::Io(ref e) if e.kind() == ErrorKind::WriteZero));
+        assert!(writer.accounting_verified());
+        assert_eq!(writer.bytes_written(), 256);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 256);
+        assert_eq!(writer.rotations(), 0);
+        assert!(!backup_path.exists());
+
+        // Next record (even tiny) triggers rotation immediately and leaves both files <= 256 B.
+        writer.write_record(b"next\n").unwrap();
+        assert_eq!(writer.rotations(), 1);
+        assert_eq!(writer.bytes_written(), 5);
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), 256);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 5);
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "next\n");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            format!("{rec_base}{rec_edge}")
+        );
+    }
+
+    #[test]
+    fn metadata_reconciliation_failure_fails_closed_for_subsequent_writes() {
+        let dir = TempDir::new("meta-fail-closed");
+        let log_path = dir.log();
+        let backup_path = backup_path_for(&log_path);
+
+        let mut writer = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let rec_base = format!("seed-{}\n", "G".repeat(174)); // 180 B
+        writer.write_record(rec_base.as_bytes()).unwrap();
+
+        // Simulate partial append (40 B) + write error + metadata reconciliation failure.
+        let rec_fail = format!("fail-{}\n", "H".repeat(54)); // 60 B
+        writer.set_fault(Some(RotationFault::PartialWriteThenError {
+            partial_len: 40,
+            error_kind: ErrorKind::Other,
+            fail_metadata_kind: Some(ErrorKind::PermissionDenied),
+        }));
+        let first_err = writer.write_record(rec_fail.as_bytes()).unwrap_err();
+        assert!(matches!(first_err, DownError::Io(_)));
+        assert!(!writer.accounting_verified());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 220);
+
+        // Subsequent small write must fail closed rather than risking exceeding 256 B on stale state.
+        let blocked_small = writer.write_record(b"small-ok\n").unwrap_err();
+        assert!(matches!(blocked_small, DownError::InvalidInput(_)));
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 220);
+        assert_eq!(writer.rotations(), 0);
+        assert!(!backup_path.exists());
+
+        // Subsequent write large enough to otherwise rotate must also fail closed without mutating files.
+        let blocked_rot = format!("big--{}\n", "J".repeat(94)); // 100 B
+        assert!(matches!(
+            writer.write_record(blocked_rot.as_bytes()),
+            Err(DownError::InvalidInput(_))
+        ));
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 220);
+        assert_eq!(writer.rotations(), 0);
+        assert!(!backup_path.exists());
+        assert!(!fs::read_to_string(&log_path).unwrap().contains("small-ok"));
+
+        // Flushing on shutdown stays safe, and reopening on restart reconciles from disk cleanly.
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut reopened = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        assert_eq!(reopened.bytes_written(), 220);
+        reopened.write_record(b"reopened\n").unwrap();
+        assert_eq!(reopened.bytes_written(), 229);
+        assert!(fs::metadata(&log_path).unwrap().len() <= 256);
+
+        // Also verify standalone metadata reconciliation error (0 partial bytes, e.g. failed fstat after write error).
+        let mut writer2 = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        writer2.set_fault(Some(RotationFault::PartialWriteThenError {
+            partial_len: 0,
+            error_kind: ErrorKind::BrokenPipe,
+            fail_metadata_kind: Some(ErrorKind::Other),
+        }));
+        assert!(matches!(
+            writer2.write_record(b"x\n"),
+            Err(DownError::Io(_))
+        ));
+        assert!(!writer2.accounting_verified());
+        assert!(matches!(
+            writer2.write_record(b"blocked\n"),
+            Err(DownError::InvalidInput(_))
+        ));
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 229);
+    }
+
+    #[test]
+    fn post_rotation_partial_write_reconciles_before_next_append() {
+        let dir = TempDir::new("post-rot-partial");
+        let log_path = dir.log();
+        let backup_path = backup_path_for(&log_path);
+
+        let mut writer = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let first = format!("fill-{}\n", "M".repeat(234)); // 240 B
+        assert_eq!(first.len(), 240);
+        writer.write_record(first.as_bytes()).unwrap();
+
+        // Next 60-byte record triggers rotation #1 cleanly, then fails after appending 30 partial bytes.
+        let trigger = format!("trig-{}\n", "N".repeat(54)); // 60 B
+        assert_eq!(trigger.len(), 60);
+        writer.set_fault(Some(RotationFault::PartialWriteThenError {
+            partial_len: 30,
+            error_kind: ErrorKind::Other,
+            fail_metadata_kind: None,
+        }));
+        assert!(matches!(
+            writer.write_record(trigger.as_bytes()),
+            Err(DownError::Io(_))
+        ));
+        assert_eq!(writer.rotations(), 1);
+        assert!(writer.accounting_verified());
+        assert_eq!(writer.bytes_written(), 30);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 30);
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), 240);
+
+        // Next 230-byte record sees 30 + 230 = 260 > 256 and rotates cleanly rather than overflowing 256!
+        let next_big = format!("next-{}\n", "P".repeat(224)); // 230 B
+        assert_eq!(next_big.len(), 230);
+        writer.write_record(next_big.as_bytes()).unwrap();
+        assert_eq!(writer.rotations(), 2);
+        assert_eq!(writer.bytes_written(), 230);
+        assert!(fs::metadata(&log_path).unwrap().len() <= 256);
+        assert!(fs::metadata(&backup_path).unwrap().len() <= 256);
+        assert_eq!(fs::metadata(&backup_path).unwrap().len(), 30);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 230);
     }
 }

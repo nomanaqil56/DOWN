@@ -42,6 +42,10 @@ echo "=== 1. Workspace fmt, Clippy (-p down-logd --no-deps), tests, invariants, 
         startup_states_handle_at_limit_oversized_backup_only_and_both_files \
         refuses_symlink_directory_and_fifo_at_active_or_backup_paths \
         handles_permission_failure_active_create_failure_and_interrupted_rotation_recovery \
+        reconciles_partial_append_on_write_error_and_rotates_at_exact_boundary \
+        partial_write_reaching_exact_limit_triggers_rotation_on_next_record \
+        metadata_reconciliation_failure_fails_closed_for_subsequent_writes \
+        post_rotation_partial_write_reconciles_before_next_append \
         resolves_notify_socket_from_env_safely \
         end_to_end_logging_all_severities_multi_client_spoof_rejection_sigterm_and_notify \
         handles_sigint_write_bounds_and_bind_conflict_safely \
@@ -57,6 +61,8 @@ echo "=== 1. Workspace fmt, Clippy (-p down-logd --no-deps), tests, invariants, 
     echo "${STORAGE_PROD}" | grep -q "O_EXCL" || fail "storage.rs missing O_EXCL for fresh active creation"
     echo "${STORAGE_PROD}" | grep -q "renameat" || fail "storage.rs missing renameat rotation"
     echo "${STORAGE_PROD}" | grep -q "sync_dir_best_effort" || fail "storage.rs missing directory fsync helper"
+    echo "${STORAGE_PROD}" | grep -q "reconcile_after_write_error" || fail "storage.rs missing post-error size reconciliation"
+    echo "${STORAGE_PROD}" | grep -q "accounting_verified" || fail "storage.rs missing fail-closed size verification gate"
     ! echo "${STORAGE_PROD}" | grep -qE 'tokio|async_std|std::thread::spawn' || fail "Unexpected async runtime or thread spawn in storage.rs"
 
     CONFIG_PROD="$(awk '/^mod tests \{/{exit} {print}' "${PROJECT_ROOT}/system/down-logd/src/config.rs")"
