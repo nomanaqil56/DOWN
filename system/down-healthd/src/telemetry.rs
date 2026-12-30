@@ -372,9 +372,11 @@ impl TelemetryCollector {
             let delta_ticks = curr_ticks - entry.total_cpu_ticks;
             let interval_ms = now_ms - entry.monotonic_ms;
             let denom = (interval_ms as u128).saturating_mul(clk_tck as u128);
-            if denom > 0 {
-                let pct_x10 = ((delta_ticks as u128).saturating_mul(1_000_000) / denom)
-                    .min(u128::from(u32::MAX)) as u32;
+            if let Some(scaled) = (delta_ticks as u128)
+                .saturating_mul(1_000_000)
+                .checked_div(denom)
+            {
+                let pct_x10 = scaled.min(u128::from(u32::MAX)) as u32;
                 slot.cpu_pct_x10 = Some(pct_x10);
             }
         }

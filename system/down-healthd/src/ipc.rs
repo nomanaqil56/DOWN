@@ -100,6 +100,13 @@ pub fn decode_frame(raw: &[u8]) -> Result<DecodedFrame> {
     Ok(DecodedFrame { op, flags, payload })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientRead {
+    Pending,
+    Frame(DecodedFrame),
+    Disconnect,
+}
+
 pub struct IpcClient {
     pub id: u64,
     pub stream: UnixSeqpacketStream,
@@ -176,23 +183,22 @@ impl HealthControlServer {
         accepted
     }
 
-    pub fn read_client_request(
-        &mut self,
-        client_id: u64,
-        now_ms: u64,
-    ) -> core::result::Result<Option<DecodedFrame>, ()> {
+    pub fn read_client_request(&mut self, client_id: u64, now_ms: u64) -> ClientRead {
         let Some(client) = self.clients.iter_mut().find(|c| c.id == client_id) else {
-            return Err(());
+            return ClientRead::Disconnect;
         };
         let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES + 1];
         match client.stream.recv(&mut buf) {
-            Ok(None) => Ok(None),
-            Ok(Some(0)) => Err(()),
+            Ok(None) => ClientRead::Pending,
+            Ok(Some(0)) => ClientRead::Disconnect,
             Ok(Some(n)) => {
                 client.last_activity_ms = now_ms;
-                decode_frame(&buf[..n]).map(Some).map_err(|_| ())
+                match decode_frame(&buf[..n]) {
+                    Ok(frame) => ClientRead::Frame(frame),
+                    Err(_) => ClientRead::Disconnect,
+                }
             }
-            Err(_) => Err(()),
+            Err(_) => ClientRead::Disconnect,
         }
     }
 

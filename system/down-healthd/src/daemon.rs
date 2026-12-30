@@ -16,8 +16,8 @@ use down_runtime::notify::{NotifyState, send_notify};
 use down_runtime::sysinfo::monotonic_millis;
 
 use crate::config::HealthdConfig;
-use crate::eval::{EvaluationOutcome, HealthEvaluator, ServiceEvalInput};
-use crate::ipc::{FLAG_TRUNCATED, HealthControlServer, HealthOp, MAX_PAYLOAD_BYTES};
+use crate::eval::{EvalSample, EvaluationOutcome, HealthEvaluator, ServiceEvalInput};
+use crate::ipc::{ClientRead, FLAG_TRUNCATED, HealthControlServer, HealthOp, MAX_PAYLOAD_BYTES};
 use crate::logger::{LogLevel, LogReporter};
 use crate::svcmgr_client::{
     ProbeStart, ProbeStep, SvcmgrProbe, SvcmgrProbeResult, SvcmgrUnitInfo, TOKEN_SVCMGR_PROBE,
@@ -264,11 +264,11 @@ impl DownHealthd {
         let now = monotonic_millis();
 
         for ev in &events[..count] {
-            if ev.token == TOKEN_SIGNAL {
-                if let Some(sig) = self.signalfd.read_signal()? {
-                    self.stop_signal = Some(sig.signo);
-                    return Ok(());
-                }
+            if ev.token == TOKEN_SIGNAL
+                && let Some(sig) = self.signalfd.read_signal()?
+            {
+                self.stop_signal = Some(sig.signo);
+                return Ok(());
             }
         }
 
@@ -524,12 +524,14 @@ impl DownHealthd {
 
         let outcome = self.evaluator.evaluate(
             &self.config,
-            &pending.cpu,
-            &pending.mem,
-            &pending.uptime,
-            logd_available,
-            svcmgr_available,
-            &eval_inputs,
+            EvalSample {
+                cpu: &pending.cpu,
+                mem: &pending.mem,
+                uptime: &pending.uptime,
+                logd_available,
+                svcmgr_available,
+                monitored: &eval_inputs,
+            },
         );
         outcome.format_reasons_into(&mut self.snapshot.reasons);
 
@@ -576,9 +578,9 @@ impl DownHealthd {
 
     fn handle_ipc_client_event(&mut self, client_id: u64, now_ms: u64) {
         let req = match self.ipc_srv.read_client_request(client_id, now_ms) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
-            Err(()) => {
+            ClientRead::Frame(frame) => frame,
+            ClientRead::Pending => return,
+            ClientRead::Disconnect => {
                 self.drop_ipc_client(client_id);
                 return;
             }
@@ -899,20 +901,19 @@ fn ensure_socket_parent_dir(socket_path: &Path) -> Result<()> {
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    if parent.as_os_str().as_bytes() == b"/run/down" {
-        if let Some(run_dir) = parent.parent()
-            && !run_dir.as_os_str().is_empty()
-        {
-            match fs::symlink_metadata(run_dir) {
-                Ok(m) if m.file_type().is_dir() => {}
-                Ok(_) => {
-                    return Err(DownError::InvalidInput(
-                        "socket grandparent is not a directory",
-                    ));
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(run_dir)?,
-                Err(err) => return Err(DownError::Io(err)),
+    if parent.as_os_str().as_bytes() == b"/run/down"
+        && let Some(run_dir) = parent.parent()
+        && !run_dir.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(run_dir) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(DownError::InvalidInput(
+                    "socket grandparent is not a directory",
+                ));
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(run_dir)?,
+            Err(err) => return Err(DownError::Io(err)),
         }
     }
     match fs::symlink_metadata(parent) {

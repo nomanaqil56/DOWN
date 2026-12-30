@@ -5,11 +5,12 @@ use std::fmt::Write as _;
 use crate::config::HealthdConfig;
 use crate::telemetry::{CpuMetrics, CpuSampleStatus, MemoryMetrics, UptimeMetrics};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HealthState {
     Healthy,
     Degraded,
     Critical,
+    #[default]
     Unknown,
 }
 
@@ -24,11 +25,32 @@ impl HealthState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetricSeverity {
+    #[default]
     Ok,
     Degraded,
     Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThresholdRule {
+    pub warn_pct: u16,
+    pub crit_pct: u16,
+    pub hysteresis_pct: u16,
+    pub degraded_samples: u32,
+    pub critical_samples: u32,
+    pub recovery_samples: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EvalSample<'a> {
+    pub cpu: &'a CpuMetrics,
+    pub mem: &'a MemoryMetrics,
+    pub uptime: &'a UptimeMetrics,
+    pub logd_available: bool,
+    pub svcmgr_available: bool,
+    pub monitored: &'a [ServiceEvalInput<'a>],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -40,37 +62,28 @@ pub struct ThresholdTracker {
     recover_crit_streak: u32,
 }
 
-impl Default for MetricSeverity {
-    fn default() -> Self {
-        Self::Ok
-    }
-}
-
 impl ThresholdTracker {
     pub fn severity(&self) -> MetricSeverity {
         self.severity
     }
 
-    pub fn update(
-        &mut self,
-        sample_pct_x10: Option<u16>,
-        warn_pct: u16,
-        crit_pct: u16,
-        hysteresis_pct: u16,
-        degraded_samples: u32,
-        critical_samples: u32,
-        recovery_samples: u32,
-    ) -> MetricSeverity {
+    pub fn update(&mut self, sample_pct_x10: Option<u16>, rule: ThresholdRule) -> MetricSeverity {
         let Some(val) = sample_pct_x10 else {
             // Preserve state on temporary PendingBaseline/CounterReset without clearing streak falsely,
             // except do not escalate on missing reading.
             return self.severity;
         };
 
-        let warn_x10 = warn_pct.saturating_mul(10);
-        let crit_x10 = crit_pct.saturating_mul(10);
-        let warn_clear_x10 = warn_pct.saturating_sub(hysteresis_pct).saturating_mul(10);
-        let crit_clear_x10 = crit_pct.saturating_sub(hysteresis_pct).saturating_mul(10);
+        let warn_x10 = rule.warn_pct.saturating_mul(10);
+        let crit_x10 = rule.crit_pct.saturating_mul(10);
+        let warn_clear_x10 = rule
+            .warn_pct
+            .saturating_sub(rule.hysteresis_pct)
+            .saturating_mul(10);
+        let crit_clear_x10 = rule
+            .crit_pct
+            .saturating_sub(rule.hysteresis_pct)
+            .saturating_mul(10);
 
         match self.severity {
             MetricSeverity::Ok => {
@@ -85,10 +98,10 @@ impl ThresholdTracker {
                     self.warn_streak = 0;
                 }
 
-                if self.crit_streak >= critical_samples {
+                if self.crit_streak >= rule.critical_samples {
                     self.severity = MetricSeverity::Critical;
                     self.reset_streaks();
-                } else if self.warn_streak >= degraded_samples {
+                } else if self.warn_streak >= rule.degraded_samples {
                     self.severity = MetricSeverity::Degraded;
                     self.reset_streaks();
                 }
@@ -97,14 +110,14 @@ impl ThresholdTracker {
                 if val >= crit_x10 {
                     self.crit_streak = self.crit_streak.saturating_add(1);
                     self.recover_warn_streak = 0;
-                    if self.crit_streak >= critical_samples {
+                    if self.crit_streak >= rule.critical_samples {
                         self.severity = MetricSeverity::Critical;
                         self.reset_streaks();
                     }
                 } else if val < warn_clear_x10 {
                     self.crit_streak = 0;
                     self.recover_warn_streak = self.recover_warn_streak.saturating_add(1);
-                    if self.recover_warn_streak >= recovery_samples {
+                    if self.recover_warn_streak >= rule.recovery_samples {
                         self.severity = MetricSeverity::Ok;
                         self.reset_streaks();
                     }
@@ -125,10 +138,10 @@ impl ThresholdTracker {
                     self.recover_crit_streak = 0;
                 }
 
-                if self.recover_warn_streak >= recovery_samples {
+                if self.recover_warn_streak >= rule.recovery_samples {
                     self.severity = MetricSeverity::Ok;
                     self.reset_streaks();
-                } else if self.recover_crit_streak >= recovery_samples {
+                } else if self.recover_crit_streak >= rule.recovery_samples {
                     self.severity = MetricSeverity::Degraded;
                     self.reset_streaks();
                 }
@@ -248,12 +261,6 @@ pub struct EvaluationOutcome {
     pub condition_mask: u32,
 }
 
-impl Default for HealthState {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
-
 impl EvaluationOutcome {
     pub fn has_condition(&self, cond_idx: usize) -> bool {
         cond_idx < CONDITION_COUNT && (self.condition_mask & (1u32 << cond_idx)) != 0
@@ -273,7 +280,7 @@ impl EvaluationOutcome {
         for (idx, name) in CONDITION_NAMES.iter().enumerate() {
             if self.has_condition(idx) {
                 if !first {
-                    let _ = out.push(',');
+                    out.push(',');
                 }
                 let _ = write!(out, "{name}");
                 first = false;
@@ -282,6 +289,7 @@ impl EvaluationOutcome {
     }
 }
 
+#[derive(Default)]
 pub struct HealthEvaluator {
     cpu: ThresholdTracker,
     mem: ThresholdTracker,
@@ -297,62 +305,48 @@ pub struct HealthEvaluator {
 
 impl HealthEvaluator {
     pub fn new() -> Self {
-        Self {
-            cpu: ThresholdTracker::default(),
-            mem: ThresholdTracker::default(),
-            swap: ThresholdTracker::default(),
-            logd: AvailabilityTracker::default(),
-            svcmgr: AvailabilityTracker::default(),
-            telemetry_fault_streak: 0,
-            telemetry_recover_streak: 0,
-            telemetry_unknown: false,
-            last_state: HealthState::Unknown,
-            last_mask: 0,
-        }
+        Self::default()
     }
 
-    pub fn evaluate(
-        &mut self,
-        cfg: &HealthdConfig,
-        cpu: &CpuMetrics,
-        mem: &MemoryMetrics,
-        uptime: &UptimeMetrics,
-        logd_available: bool,
-        svcmgr_available: bool,
-        monitored: &[ServiceEvalInput<'_>],
-    ) -> EvaluationOutcome {
+    pub fn evaluate(&mut self, cfg: &HealthdConfig, sample: EvalSample<'_>) -> EvaluationOutcome {
         let cpu_sev = self.cpu.update(
-            cpu.total_pct_x10,
-            cfg.cpu_warn_percent,
-            cfg.cpu_crit_percent,
-            cfg.hysteresis_percent,
-            cfg.degraded_samples,
-            cfg.critical_samples,
-            cfg.recovery_samples,
+            sample.cpu.total_pct_x10,
+            ThresholdRule {
+                warn_pct: cfg.cpu_warn_percent,
+                crit_pct: cfg.cpu_crit_percent,
+                hysteresis_pct: cfg.hysteresis_percent,
+                degraded_samples: cfg.degraded_samples,
+                critical_samples: cfg.critical_samples,
+                recovery_samples: cfg.recovery_samples,
+            },
         );
         let mem_sev = self.mem.update(
-            mem.used_pct_x10,
-            cfg.mem_warn_percent,
-            cfg.mem_crit_percent,
-            cfg.hysteresis_percent,
-            cfg.degraded_samples,
-            cfg.critical_samples,
-            cfg.recovery_samples,
+            sample.mem.used_pct_x10,
+            ThresholdRule {
+                warn_pct: cfg.mem_warn_percent,
+                crit_pct: cfg.mem_crit_percent,
+                hysteresis_pct: cfg.hysteresis_percent,
+                degraded_samples: cfg.degraded_samples,
+                critical_samples: cfg.critical_samples,
+                recovery_samples: cfg.recovery_samples,
+            },
         );
-        let swap_sample = if mem.swap_present {
-            mem.swap_used_pct_x10
+        let swap_sample = if sample.mem.swap_present {
+            sample.mem.swap_used_pct_x10
         } else {
             None
         };
-        let swap_sev = if mem.swap_present {
+        let swap_sev = if sample.mem.swap_present {
             self.swap.update(
                 swap_sample,
-                cfg.swap_warn_percent,
-                cfg.swap_crit_percent,
-                cfg.hysteresis_percent,
-                cfg.degraded_samples,
-                cfg.critical_samples,
-                cfg.recovery_samples,
+                ThresholdRule {
+                    warn_pct: cfg.swap_warn_percent,
+                    crit_pct: cfg.swap_crit_percent,
+                    hysteresis_pct: cfg.hysteresis_percent,
+                    degraded_samples: cfg.degraded_samples,
+                    critical_samples: cfg.critical_samples,
+                    recovery_samples: cfg.recovery_samples,
+                },
             )
         } else {
             self.swap = ThresholdTracker::default();
@@ -360,22 +354,23 @@ impl HealthEvaluator {
         };
 
         let logd_sev = self.logd.update(
-            logd_available,
+            sample.logd_available,
             cfg.logd_required,
             cfg.ipc_failure_degraded_samples,
             cfg.ipc_failure_critical_samples,
             cfg.recovery_samples,
         );
         let svcmgr_sev = self.svcmgr.update(
-            svcmgr_available,
+            sample.svcmgr_available,
             cfg.svcmgr_required,
             cfg.ipc_failure_degraded_samples,
             cfg.ipc_failure_critical_samples,
             cfg.recovery_samples,
         );
 
-        let proc_bad =
-            matches!(cpu.status, CpuSampleStatus::ReadError) || !mem.valid || !uptime.valid;
+        let proc_bad = matches!(sample.cpu.status, CpuSampleStatus::ReadError)
+            || !sample.mem.valid
+            || !sample.uptime.valid;
         if proc_bad {
             self.telemetry_recover_streak = 0;
             self.telemetry_fault_streak = self.telemetry_fault_streak.saturating_add(1);
@@ -399,7 +394,7 @@ impl HealthEvaluator {
 
         let mut svc_degraded = false;
         let mut svc_critical = false;
-        for svc in monitored {
+        for svc in sample.monitored {
             if matches!(svc.state, "Quarantined" | "Failed") || svc.process_exists == Some(false) {
                 if svc.required {
                     svc_critical = true;
@@ -522,86 +517,114 @@ mod tests {
         }
     }
 
+    fn eval_sample<'a>(
+        cpu: &'a CpuMetrics,
+        mem: &'a MemoryMetrics,
+        uptime: &'a UptimeMetrics,
+        logd_available: bool,
+        svcmgr_available: bool,
+        monitored: &'a [ServiceEvalInput<'a>],
+    ) -> EvalSample<'a> {
+        EvalSample {
+            cpu,
+            mem,
+            uptime,
+            logd_available,
+            svcmgr_available,
+            monitored,
+        }
+    }
+
     #[test]
     fn enforces_consecutive_samples_and_hysteresis_without_oscillation() {
-        let mut cfg = HealthdConfig::default();
-        cfg.cpu_warn_percent = 80;
-        cfg.cpu_crit_percent = 95;
-        cfg.hysteresis_percent = 5; // warn clears < 75.0%; crit clears < 90.0%
-        cfg.degraded_samples = 2;
-        cfg.critical_samples = 2;
-        cfg.recovery_samples = 2;
+        let cfg = HealthdConfig {
+            cpu_warn_percent: 80,
+            cpu_crit_percent: 95,
+            hysteresis_percent: 5, // warn clears < 75.0%; crit clears < 90.0%
+            degraded_samples: 2,
+            critical_samples: 2,
+            recovery_samples: 2,
+            ..HealthdConfig::default()
+        };
 
         let mut ev = HealthEvaluator::new();
         let mem = ok_mem(300);
         let up = ok_uptime();
 
         // Single spike to 85% does NOT flap to DEGRADED (needs 2)
+        let c850 = ok_cpu(850);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(850), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c850, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Healthy
         );
         // Dropping back to 70% resets streak
+        let c700 = ok_cpu(700);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(700), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c700, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Healthy
         );
         // Two consecutive >= 80% enter DEGRADED
+        let c810 = ok_cpu(810);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(810), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c810, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Healthy
         );
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(810), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c810, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Degraded
         );
 
         // Hovering in hysteresis deadband (76%..79%) stays DEGRADED
+        let c780 = ok_cpu(780);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(780), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c780, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Degraded
         );
+        let c760 = ok_cpu(760);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(760), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c760, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Degraded
         );
 
         // Two consecutive < 75% (warn - hysteresis) step back down to HEALTHY
+        let c740 = ok_cpu(740);
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(740), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c740, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Degraded
         );
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(740), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c740, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Healthy
         );
 
         // Jump to CRITICAL (2x >= 95%) then step down CRITICAL -> DEGRADED -> HEALTHY
-        ev.evaluate(&cfg, &ok_cpu(960), &mem, &up, true, true, &[]);
+        let c960 = ok_cpu(960);
+        ev.evaluate(&cfg, eval_sample(&c960, &mem, &up, true, true, &[]));
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(960), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c960, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Critical
         );
         // 91% is still within crit hysteresis band (95 - 5 = 90)
-        ev.evaluate(&cfg, &ok_cpu(910), &mem, &up, true, true, &[]);
+        let c910 = ok_cpu(910);
+        ev.evaluate(&cfg, eval_sample(&c910, &mem, &up, true, true, &[]));
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(910), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c910, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Critical
         );
         // Two samples at 85% (< 90% crit clear, >= 75% warn clear) step down cleanly to DEGRADED
-        ev.evaluate(&cfg, &ok_cpu(850), &mem, &up, true, true, &[]);
+        ev.evaluate(&cfg, eval_sample(&c850, &mem, &up, true, true, &[]));
         assert_eq!(
-            ev.evaluate(&cfg, &ok_cpu(850), &mem, &up, true, true, &[])
+            ev.evaluate(&cfg, eval_sample(&c850, &mem, &up, true, true, &[]))
                 .state,
             HealthState::Degraded
         );
@@ -609,11 +632,13 @@ mod tests {
 
     #[test]
     fn handles_ipc_failures_quarantined_units_and_invalid_proc_unknown_state() {
-        let mut cfg = HealthdConfig::default();
-        cfg.ipc_failure_degraded_samples = 2;
-        cfg.ipc_failure_critical_samples = 4;
-        cfg.degraded_samples = 2;
-        cfg.recovery_samples = 2;
+        let cfg = HealthdConfig {
+            ipc_failure_degraded_samples: 2,
+            ipc_failure_critical_samples: 4,
+            degraded_samples: 2,
+            recovery_samples: 2,
+            ..HealthdConfig::default()
+        };
 
         let mut ev = HealthEvaluator::new();
         let cpu = ok_cpu(100);
@@ -622,24 +647,29 @@ mod tests {
 
         // Consecutive logd IPC failures escalate cleanly and recover cleanly
         assert_eq!(
-            ev.evaluate(&cfg, &cpu, &mem, &up, false, true, &[]).state,
+            ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, false, true, &[]))
+                .state,
             HealthState::Healthy
         );
         assert_eq!(
-            ev.evaluate(&cfg, &cpu, &mem, &up, false, true, &[]).state,
+            ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, false, true, &[]))
+                .state,
             HealthState::Degraded
         );
         assert_eq!(
-            ev.evaluate(&cfg, &cpu, &mem, &up, false, true, &[]).state,
+            ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, false, true, &[]))
+                .state,
             HealthState::Degraded
         );
         assert_eq!(
-            ev.evaluate(&cfg, &cpu, &mem, &up, false, true, &[]).state,
+            ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, false, true, &[]))
+                .state,
             HealthState::Critical
         );
-        ev.evaluate(&cfg, &cpu, &mem, &up, true, true, &[]);
+        ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, true, true, &[]));
         assert_eq!(
-            ev.evaluate(&cfg, &cpu, &mem, &up, true, true, &[]).state,
+            ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, true, true, &[]))
+                .state,
             HealthState::Healthy
         );
 
@@ -650,14 +680,14 @@ mod tests {
             required: true,
             process_exists: Some(false),
         }];
-        let res = ev.evaluate(&cfg, &cpu, &mem, &up, true, true, &unit);
+        let res = ev.evaluate(&cfg, eval_sample(&cpu, &mem, &up, true, true, &unit));
         assert_eq!(res.state, HealthState::Critical);
         assert!(res.has_condition(COND_SERVICE_UNHEALTHY));
 
         // Corrupt meminfo enters UNKNOWN after degraded_samples without faking HEALTHY
         let bad_mem = MemoryMetrics::default();
-        ev.evaluate(&cfg, &cpu, &bad_mem, &up, true, true, &[]);
-        let unk = ev.evaluate(&cfg, &cpu, &bad_mem, &up, true, true, &[]);
+        ev.evaluate(&cfg, eval_sample(&cpu, &bad_mem, &up, true, true, &[]));
+        let unk = ev.evaluate(&cfg, eval_sample(&cpu, &bad_mem, &up, true, true, &[]));
         assert_eq!(unk.state, HealthState::Unknown);
         assert!(unk.has_condition(COND_TELEMETRY_INVALID));
     }

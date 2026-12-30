@@ -2,6 +2,16 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.3A Quality Hardening] - 2026-12-30
+
+### Fixed
+- **Clippy Cleanliness Across `down-healthd` ([`system/down-healthd/`](file:///D:/DOWN/PROJECT/system/down-healthd/README.md))**: Resolved all Clippy diagnostics across library, binary, unit tests, and [`healthd_integration.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/tests/healthd_integration.rs) without blanket `allow` attributes: collapsed nested `if` blocks in [`daemon.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/daemon.rs) and `healthd_integration.rs`, derived `Default` (`MetricSeverity`, `HealthState`, `HealthEvaluator`) and grouped parameters into `ThresholdRule` / `EvalSample` in [`eval.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/eval.rs), replaced `Result<_, ()>` with `ClientRead` in [`ipc.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/ipc.rs), used `checked_div` in [`telemetry.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/telemetry.rs), removed the single-iteration `loop` in [`svcmgr_client.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/svcmgr_client.rs), and converted test configs to struct-update syntax. Verified remaining warnings in `down-runtime` (4), `down-info` (1), `down-logd` (3), and `down-svcmgr` (6) are pre-existing outside Milestone 3.3.3A scope.
+- **Strict `down-svcmgr` Protocol Parsing ([`system/down-healthd/src/svcmgr_client.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/svcmgr_client.rs))**: Replaced lenient `PING`/`LIST`/`STATUS` parsing with strict validation aligned to `down-svcmgr` (`manager.rs`, `state.rs`, `manifest.rs`): verifies opcode and reply flags per probe stage, requires `OK=1` and all required fields per message without inventing defaults, rejects duplicate/unknown fields and malformed lines, enforces strict unsigned/PID (`<= i32::MAX`) and `EXIT`/`REQUIRED`/`SERVICE_ID`/`ServiceState` (`Inactive..Quarantined` + `Rejected`) bounds, checks `STATUS` `SERVICE` identity matches the queried target, overwrites `LIST` entries atomically (`self.units.clear()` on error so stale healthy state cannot survive incomplete/malformed replies), and keeps optional missing services (`OK=0\nERROR=unknown_service`) non-fatal while discarding stale entries.
+
+### Verified
+- **Host Workspace & Tests**: Added 9 protocol validation unit tests inside `svcmgr_client.rs` and updated [`verify-milestone-3.3.3A.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3A.sh); `cargo fmt --all -- --check` (`0`), `cargo clippy -p down-healthd --offline --locked --no-deps --all-targets -- -D warnings` (`0`), `97/97` workspace tests (`RUSTFLAGS="-D warnings"`, `0`), plus all three milestone scripts (`verify-milestone-3.3.3A.sh`, `verify-milestone-3.3.2B.sh`, `verify-milestone-3.2.sh` all `0`).
+- **ARM64 Buildroot & QEMU (`Linux 6.18.7`, `cortex-a53`)**: Clean `down-healthd-dirclean` + `build-down.sh` (`393,880` B stripped `/usr/bin/down-healthd`, `text=378219 data=11648 bss=256`) and isolated live QEMU verification confirming BusyBox PID 1, `ping|summary|metrics|procs`, dependency stop/recovery for `down-logd` and `down-svcmgr`, clean `SIGTERM`/`NOTIFY_SOCKET` shutdown, socket preservation, and `poweroff` (`0`).
+
 ## [Milestone 3.3.3A] - 2026-12-30
 
 ### Added

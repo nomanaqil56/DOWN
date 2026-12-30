@@ -22,10 +22,11 @@ fail() {
     exit 1
 }
 
-echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep check ==="
+echo "=== 1. Workspace fmt, Clippy (-p down-healthd --no-deps), warnings-as-errors tests, and zero-external-dep check ==="
 (
     cd "${PROJECT_ROOT}"
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo clippy -p down-healthd --offline --locked --no-deps --all-targets -- -D warnings
     TEST_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1)"
     echo "${TEST_OUT}"
     for req_test in \
@@ -39,6 +40,15 @@ echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep chec
         enforces_consecutive_samples_and_hysteresis_without_oscillation \
         handles_ipc_failures_quarantined_units_and_invalid_proc_unknown_state \
         rate_limits_repeated_conditions_and_handles_missing_logd_safely \
+        validates_valid_list_responses_including_all_states_and_empty_list \
+        validates_valid_loaded_and_rejected_status_responses \
+        rejects_missing_required_fields_across_ping_list_and_status \
+        rejects_invalid_numeric_fields_and_out_of_range_values \
+        rejects_duplicate_required_fields \
+        rejects_invalid_service_state_and_malformed_service_identifiers \
+        rejects_unexpected_response_opcode \
+        incomplete_status_after_list_cannot_preserve_list_or_previous_healthy_state \
+        preserves_missing_optional_service_while_clearing_stale_list_and_rejecting_other_errors \
         nonblocking_probe_queries_ping_list_status_and_handles_missing_socket \
         encodes_decodes_dh_frames_and_enforces_mode_and_client_cap \
         executable_starts_with_ready_serves_ctl_and_stops_on_sigterm_and_sigint \
@@ -50,7 +60,7 @@ echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep chec
     echo "${TREE_OUT}"
     ! echo "${TREE_OUT}" | grep -E ' v[0-9]' | grep -qvE 'down-(healthd|info|logd|runtime|svcmgr) ' || fail "Unexpected external crate found in cargo tree"
 )
-pass "Workspace fmt, warnings-as-errors tests, and zero external dependencies verified"
+pass "Workspace fmt, down-healthd Clippy, warnings-as-errors tests, and zero external dependencies verified"
 
 echo "=== 2. BR2_EXTERNAL down-healthd packaging and overlay checks ==="
 for f in \

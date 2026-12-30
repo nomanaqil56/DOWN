@@ -166,7 +166,7 @@ impl MockSvcmgr {
                                         &client,
                                         0x03,
                                         &format!(
-                                            "OK=1\nSERVICE=down-logd\nSTATE={state}\nPID={pid}\nREQUIRED={required}\n"
+                                            "OK=1\nSERVICE=down-logd\nSTATE={state}\nPID={pid}\nPGID={pid}\nRESTARTS=0\nEXIT=none\nREQUIRED={required}\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n"
                                         ),
                                     ),
                                     _ => break,
@@ -243,11 +243,12 @@ monitored_services=
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready_ok = false;
         while Instant::now() < deadline {
-            if let Some((state, _, creds)) = notify_rx.recv(&mut nbuf).unwrap() {
-                if state == Some(NotifyState::Ready) && creds.pid == child.id() as i32 {
-                    ready_ok = true;
-                    break;
-                }
+            if let Some((state, _, creds)) = notify_rx.recv(&mut nbuf).unwrap()
+                && state == Some(NotifyState::Ready)
+                && creds.pid == child.id() as i32
+            {
+                ready_ok = true;
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -323,18 +324,20 @@ fn handles_unavailable_logd_and_svcmgr_and_recovers_after_ipc_restoration() {
     let notify_sock = dir.join("notify.sock");
     let notify_rx = NotifyReceiver::bind(&notify_sock).unwrap();
 
-    let mut cfg = HealthdConfig::default();
-    cfg.socket_path = sock.clone();
-    cfg.svcmgr_socket = svcmgr_sock.clone();
-    cfg.log_socket = log_sock.clone();
-    cfg.sample_interval_ms = 5_000;
-    cfg.ipc_timeout_ms = 300;
-    cfg.ipc_failure_degraded_samples = 1;
-    cfg.ipc_failure_critical_samples = 3;
-    cfg.recovery_samples = 2;
-    cfg.svcmgr_required = true;
-    cfg.logd_required = true;
-    cfg.log_repeat_cooldown_ms = 0;
+    let cfg = HealthdConfig {
+        socket_path: sock.clone(),
+        svcmgr_socket: svcmgr_sock.clone(),
+        log_socket: log_sock.clone(),
+        sample_interval_ms: 5_000,
+        ipc_timeout_ms: 300,
+        ipc_failure_degraded_samples: 1,
+        ipc_failure_critical_samples: 3,
+        recovery_samples: 2,
+        svcmgr_required: true,
+        logd_required: true,
+        log_repeat_cooldown_ms: 0,
+        ..HealthdConfig::default()
+    };
 
     let mut daemon = DownHealthd::bind_with_paths(
         &cfg,
@@ -437,20 +440,22 @@ fn transitions_thresholds_hysteresis_quarantined_unit_and_invalid_proc_to_unknow
     let svcmgr_sock = dir.join("svcmgr.sock");
     let log_rx = UnixDgramSocket::bind(&log_sock, true).unwrap();
 
-    let mut cfg = HealthdConfig::default();
-    cfg.socket_path = sock.clone();
-    cfg.svcmgr_socket = svcmgr_sock.clone();
-    cfg.log_socket = log_sock.clone();
-    cfg.mem_warn_percent = 80;
-    cfg.mem_crit_percent = 92;
-    cfg.hysteresis_percent = 5; // warn clears < 75%, crit clears < 87%
-    cfg.degraded_samples = 2;
-    cfg.critical_samples = 2;
-    cfg.recovery_samples = 2;
-    cfg.svcmgr_required = false;
-    cfg.logd_required = true;
-    cfg.log_repeat_cooldown_ms = 60_000;
-    cfg.monitored_services = vec![];
+    let cfg = HealthdConfig {
+        socket_path: sock.clone(),
+        svcmgr_socket: svcmgr_sock.clone(),
+        log_socket: log_sock.clone(),
+        mem_warn_percent: 80,
+        mem_crit_percent: 92,
+        hysteresis_percent: 5, // warn clears < 75%, crit clears < 87%
+        degraded_samples: 2,
+        critical_samples: 2,
+        recovery_samples: 2,
+        svcmgr_required: false,
+        logd_required: true,
+        log_repeat_cooldown_ms: 60_000,
+        monitored_services: vec![],
+        ..HealthdConfig::default()
+    };
 
     let mut daemon =
         DownHealthd::bind_with_paths(&cfg, None, &HealthPaths::with_proc_root(&proc_dir)).unwrap();
