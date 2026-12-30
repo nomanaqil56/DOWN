@@ -55,28 +55,44 @@ Reads optional `KEY=VALUE` configuration via `--config <PATH>`, `DOWN_LOGD_CONFI
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `socket_path` | `/run/down/log.sock` | Bound `AF_UNIX` `SOCK_DGRAM` socket path (`<= 107` bytes) |
-| `log_file` | `/var/log/down.log` | Append-only log file output path |
-| `log_file_mode` | `0640` | Restrictive octal file mode (execute bits and world bits rejected) |
-| `max_file_bytes` | `524288` (`512 KiB`) | Upper append bound to protect `tmpfs` RAM (`>= 256` bytes) |
+| `log_file` | `/var/log/down.log` | Active append-only log file output path (backup uses `<log_file>.1`, e.g. `/var/log/down.log.1`) |
+| `log_file_mode` | `0640` | Restrictive octal file mode (`0600` owner rw required; execute bits and world bits rejected) |
+| `max_file_bytes` | `262144` (`256 KiB`) | Per-file size cap (`>= 256` bytes), updated in Milestone 3.3.3B from the prior single-file `512 KiB` default so `active` + `.1` remain `<= 512 KiB` combined |
+| `backup_count` | `1` | Fixed single-backup rotation depth (`backup_count=1` only; `0`, `>= 2`, and invalid values are rejected cleanly) |
 
-Unknown configuration keys and insecure permissions (such as `0644` or `0755`) are rejected.
+Unknown configuration keys, invalid `log_file` names, insecure permissions (such as `0644`, `0400`, or `0755`), and unsupported `backup_count` values are rejected.
 
-## Socket & File Lifecycle, Shutdown Behavior
+## Storage Policy, Rotation Design & Crash-Recovery Semantics
 
-- **Non-destructive bind**: Binding never unlinks an existing path; an active/stale socket, regular file, directory, or symlink fails atomically with `AddrInUse` (`EADDRINUSE`).
-- **No automatic destructor unlinking**: Dropping `UnixDgramSocket` closes only its kernel FD and leaves `/run/down/log.sock` intact on disk. When `down-svcmgr` is introduced in Milestone 3.3.2, `down-svcmgr` owns `/run/down/` creation and pre-startup/post-shutdown socket cleanup cleanly.
-- **Storage**: `LogWriter::open()` creates parent directories when permitted (`0750`), opens the output file with `O_NOFOLLOW` + `.append(true)` (never truncating existing logs), and tightens permissive pre-existing file mode bits (`current_mode & configured_mode`). File size overflow (`max_file_bytes`) and I/O write errors increment `write_errors` without crashing. Note that on minimal Linux `6.18.7`, kernel `net.unix.max_dgram_qlen` defaults to `10`, so senders remain non-blocking while `down-logd` drains batches continuously in `epoll`.
-- **Event loop & graceful shutdown**: Single-threaded `Epoll` + `SignalFd` (`SIGTERM`, `SIGINT`), no worker threads. Sends `READY=1` via `NOTIFY_SOCKET` once the socket and log file are ready; on `SIGTERM`/`SIGINT`, halts further datagram ingestion immediately, flushes/syncs storage, closes descriptors, and emits `STOPPING=1`.
+- **Non-destructive bind & explicit socket lifecycle**: Binding never unlinks an existing path; an active/stale socket, regular file, directory, or symlink fails atomically with `AddrInUse` (`EADDRINUSE`). Dropping `UnixDgramSocket` closes only its kernel FD and leaves `/run/down/log.sock` intact on disk (`down-svcmgr` owns `/run/down/` cleanup across service restarts).
+- **Single-backup rotation (`256 KiB` active + `256 KiB` `.1` = `512 KiB` max)**:
+  1. Before writing a formatted record, `LogWriter` verifies `line.len() <= max_file_bytes` first; records exceeding an empty active file are rejected immediately (`LimitExceeded`, incrementing `write_errors`) without rotating existing logs away.
+  2. When `bytes_written + line.len() <= max_file_bytes`, the record is appended directly without splitting across files.
+  3. When appending would exceed `max_file_bytes`, `LogWriter`:
+     - Re-inspects active and `.1` backup entries anchored at the parent `dir_fd` using `O_NOFOLLOW` + regular-file verification (and matching active `(dev, ino)`).
+     - Flushes and data-syncs (`sync_data`) the active file, then **closes the active handle** before renaming.
+     - Atomically renames `active -> <log_file>.1` via `renameat(dir_fd, ...)`, avoiding any window where old `.1` is unlinked before `active` replaces it.
+     - Syncs parent directory metadata (`fsync(dir_fd)` on ext4; tolerated when `EINVAL`/`EOPNOTSUPP`).
+     - Creates the new empty active file atomically via `openat(dir_fd, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode)`, tightens permissions, syncs the directory again, and writes the pending record.
+- **Startup recovery state machine & fail-closed bounds**:
+  - `(absent, absent)` / `(active <= limit, absent)` / `(active <= limit, backup <= limit)`: preserves valid existing active and backup files without truncating, tightens overly permissive modes via `fchmod`, and appends from existing size.
+  - `(absent, backup <= limit)` *(interrupted rotation after `renameat` before creating new active file, or active creation failure)*: preserves `.1` intact, creates a fresh restrictive active file, syncs the directory, and resumes logging safely.
+  - Any symlink (active or `.1`), non-regular file (directory, FIFO, socket), or pre-existing oversized `active` / `.1` (`> max_file_bytes`) fails closed on startup and before rotation without silently truncating or deleting logs.
+- **Parent-directory trust boundary**:
+  - In Buildroot target rootfs, `/var/log -> ../tmp` resolves to `tmpfs` (`1777`, sticky `root:root`). `down-logd` resolves the parent directory once (`O_RDONLY | O_DIRECTORY`), validates it is owned by `root` (`uid=0`) or effective UID without world-writable non-sticky bits, and anchors every active/backup inspection, rename, and `O_NOFOLLOW` open directly to that directory descriptor so unprivileged processes cannot unlink/replace `root`-owned log entries or trick path lookups through symlinks.
+- **Event loop & graceful shutdown**: Single-threaded `Epoll` + `SignalFd` (`SIGTERM`, `SIGINT`), no worker threads or async runtimes, and no recursive logging through `down-logd` itself. Emits `READY=1` via `NOTIFY_SOCKET` after socket and log storage initialize; on `SIGTERM`/`SIGINT`, halts further datagram ingestion immediately, flushes/syncs active data + directory metadata, and emits `STOPPING=1`. Note that on minimal Linux `6.18.7`, kernel `net.unix.max_dgram_qlen` defaults to `10`.
 
-## Measured Artifacts & Resource Limits (Milestone 3.3.1B)
+## Measured Artifacts & Resource Limits (Milestone 3.3.3B)
 
 - **Workspace dependency graph (`cargo tree --workspace --offline`)**: `down-logd v0.1.0 -> down-runtime v0.1.0` (`0` external dependencies, `0` worker threads).
-- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `299,656` bytes (`text=284077, data=9896, bss=232`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
-- **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup`)**:
+- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `307,848` bytes (`text=293395, data=9952, bss=232, dec=303579`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
+- **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup` under `down-svcmgr`)**:
   - `Threads`: `1`
-  - `VmSize`: `4,056 kB` (`VmStk`: `132 kB`)
-  - `VmRSS` / `VmHWM`: `1,604 kB`
-  - `Pss`: **`588 kB`** (`Private_Dirty`: `104 kB`, `Private_Clean`: `316 kB`, `Shared_Clean`: `1,184 kB`)
+  - `VmSize`: `2,992 kB` (`VmStk`: `132 kB`)
+  - `VmRSS` / `VmHWM`: `1,736 kB`
+  - `Pss`: **`541 kB`** (`Private_Dirty`: `108 kB`, `Private_Clean`: `276 kB`, `Shared_Clean`: `1,352 kB`)
+- **Measured QEMU ARM64 rotation burst (`1,400` records, `262,144 B` active + `262,144 B` `.1`)**:
+  - Active `/var/log/down.log`: `163,994 B` (`0640`, `0:0`), rotated `/var/log/down.log.1`: `261,703 B` (`0640`, `0:0`), combined: `425,697 B <= 524,288 B` (`512 KiB`), zero `.log.2`, preserved across `down-svcmgr` restart and subsequent append (`164,170 B`).
 
 ## Build & Testing Commands
 
@@ -84,8 +100,10 @@ From workspace root (`/mnt/d/DOWN/PROJECT` in WSL):
 
 ```bash
 cargo fmt --all -- --check
-RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked
+cargo clippy -p down-logd --offline --locked --no-deps --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1
 RUSTFLAGS="-D warnings" cargo build --release --offline --locked --target aarch64-unknown-linux-gnu --workspace
 /mnt/d/DOWN/PROJECT/down-system/scripts/build-down.sh
 /mnt/d/DOWN/PROJECT/tests/verify-milestone-3.2.sh
+/mnt/d/DOWN/PROJECT/tests/verify-milestone-3.3.3B.sh
 ```

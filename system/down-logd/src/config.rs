@@ -13,7 +13,9 @@ pub const CONFIG_PATH_ENV: &str = "DOWN_LOGD_CONFIG";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/down/log.sock";
 pub const DEFAULT_LOG_FILE: &str = "/var/log/down.log";
 pub const DEFAULT_LOG_FILE_MODE: u32 = 0o640;
-pub const DEFAULT_MAX_FILE_BYTES: usize = 512 * 1024;
+pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_BACKUP_COUNT: usize = 1;
+pub const SUPPORTED_BACKUP_COUNT: usize = 1;
 pub const MIN_MAX_FILE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub struct LogdConfig {
     pub log_file: PathBuf,
     pub log_file_mode: u32,
     pub max_file_bytes: usize,
+    pub backup_count: usize,
 }
 
 impl Default for LogdConfig {
@@ -31,11 +34,36 @@ impl Default for LogdConfig {
             log_file: PathBuf::from(DEFAULT_LOG_FILE),
             log_file_mode: DEFAULT_LOG_FILE_MODE,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            backup_count: DEFAULT_BACKUP_COUNT,
         }
     }
 }
 
 impl LogdConfig {
+    pub fn backup_file(&self) -> PathBuf {
+        crate::storage::backup_path_for(&self.log_file)
+    }
+
+    pub fn max_combined_bytes(&self) -> usize {
+        self.max_file_bytes.saturating_mul(2)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_socket_path(
+            self.socket_path
+                .to_str()
+                .ok_or(DownError::InvalidInput("socket_path must be valid UTF-8"))?,
+        )?;
+        validate_log_file_path(
+            self.log_file
+                .to_str()
+                .ok_or(DownError::InvalidInput("log_file must be valid UTF-8"))?,
+        )?;
+        validate_restrictive_mode(self.log_file_mode, "configured")?;
+        validate_max_file_bytes(self.max_file_bytes)?;
+        validate_backup_count(self.backup_count)?;
+        Ok(())
+    }
     /// Loads configuration from an optional explicit path, falling back to `DOWN_LOGD_CONFIG`
     /// or `DEFAULT_CONFIG_PATH`. When no explicit override is supplied and the default file does
     /// not exist, safe built-in defaults are returned.
@@ -66,12 +94,7 @@ impl LogdConfig {
                     cfg.socket_path = PathBuf::from(value);
                 }
                 "log_file" => {
-                    if value.is_empty() {
-                        return Err(DownError::Config {
-                            line: 1,
-                            message: "log_file cannot be empty".to_string(),
-                        });
-                    }
+                    validate_log_file_path(value)?;
                     cfg.log_file = PathBuf::from(value);
                 }
                 "log_file_mode" => {
@@ -82,15 +105,16 @@ impl LogdConfig {
                         source: "down-logd configuration",
                         detail: format!("invalid max_file_bytes '{value}'"),
                     })?;
-                    if parsed < MIN_MAX_FILE_BYTES {
-                        return Err(DownError::Parse {
-                            source: "down-logd configuration",
-                            detail: format!(
-                                "max_file_bytes must be at least {MIN_MAX_FILE_BYTES} bytes"
-                            ),
-                        });
-                    }
+                    validate_max_file_bytes(parsed)?;
                     cfg.max_file_bytes = parsed;
+                }
+                "backup_count" => {
+                    let parsed = value.parse::<usize>().map_err(|_| DownError::Parse {
+                        source: "down-logd configuration",
+                        detail: format!("invalid backup_count '{value}'"),
+                    })?;
+                    validate_backup_count(parsed)?;
+                    cfg.backup_count = parsed;
                 }
                 other => {
                     return Err(DownError::Config {
@@ -101,8 +125,66 @@ impl LogdConfig {
             }
         }
 
+        cfg.validate()?;
         Ok(cfg)
     }
+}
+
+fn validate_log_file_path(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Err(DownError::Config {
+            line: 1,
+            message: "log_file cannot be empty".to_string(),
+        });
+    }
+    if raw.ends_with('/') {
+        return Err(DownError::Config {
+            line: 1,
+            message: "log_file cannot end with '/'".to_string(),
+        });
+    }
+    let path = Path::new(raw);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(DownError::Config {
+            line: 1,
+            message: "log_file must include a valid file name".to_string(),
+        });
+    };
+    if matches!(name, "." | "..") {
+        return Err(DownError::Config {
+            line: 1,
+            message: "log_file must name a regular file".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_max_file_bytes(bytes: usize) -> Result<()> {
+    if bytes < MIN_MAX_FILE_BYTES {
+        return Err(DownError::Parse {
+            source: "down-logd configuration",
+            detail: format!("max_file_bytes must be at least {MIN_MAX_FILE_BYTES} bytes"),
+        });
+    }
+    if bytes.checked_mul(2).is_none() {
+        return Err(DownError::Parse {
+            source: "down-logd configuration",
+            detail: "max_file_bytes overflows combined two-file storage bound".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_backup_count(count: usize) -> Result<()> {
+    if count != SUPPORTED_BACKUP_COUNT {
+        return Err(DownError::Parse {
+            source: "down-logd configuration",
+            detail: format!(
+                "unsupported backup_count '{count}'; only backup_count={SUPPORTED_BACKUP_COUNT} is supported"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_socket_path(raw: &str) -> Result<()> {
@@ -125,15 +207,20 @@ fn parse_restrictive_mode(raw: &str) -> Result<u32> {
         source: "down-logd configuration",
         detail: format!("log_file_mode '{raw}' is not a valid octal permission"),
     })?;
-    if mode > 0o777 || (mode & 0o117) != 0 {
+    validate_restrictive_mode(mode, raw)?;
+    Ok(mode)
+}
+
+fn validate_restrictive_mode(mode: u32, raw: &str) -> Result<()> {
+    if mode > 0o777 || (mode & 0o117) != 0 || (mode & 0o600) != 0o600 {
         return Err(DownError::Parse {
             source: "down-logd configuration",
             detail: format!(
-                "log_file_mode '{raw}' must be restrictive (no execute bits or world permissions)"
+                "log_file_mode '{raw}' must allow owner rw (0600) with no execute bits or world permissions"
             ),
         });
     }
-    Ok(mode)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -155,12 +242,19 @@ mod tests {
 
     #[test]
     fn parses_valid_and_default_config_and_rejects_bad_keys_or_modes() {
+        let def = LogdConfig::default();
+        assert_eq!(def.max_file_bytes, 262_144);
+        assert_eq!(def.backup_count, 1);
+        assert_eq!(def.max_combined_bytes(), 524_288);
+        assert_eq!(def.backup_file(), Path::new("/var/log/down.log.1"));
+
         let kv = KeyValueConfig::parse_str(
             "\
 socket_path=/tmp/test-log.sock
 log_file=/tmp/test-down.log
 log_file_mode=0600
 max_file_bytes=4096
+backup_count=1
 ",
         )
         .unwrap();
@@ -169,6 +263,8 @@ max_file_bytes=4096
         assert_eq!(cfg.log_file, Path::new("/tmp/test-down.log"));
         assert_eq!(cfg.log_file_mode, 0o600);
         assert_eq!(cfg.max_file_bytes, 4096);
+        assert_eq!(cfg.backup_count, 1);
+        assert_eq!(cfg.backup_file(), Path::new("/tmp/test-down.log.1"));
 
         let unknown = KeyValueConfig::parse_str("bogus=1\n").unwrap();
         assert!(matches!(
@@ -182,12 +278,29 @@ max_file_bytes=4096
             Err(DownError::Parse { .. })
         ));
 
+        for bad_cfg in [
+            "backup_count=0\n",
+            "backup_count=2\n",
+            "backup_count=many\n",
+            "max_file_bytes=255\n",
+            "log_file=/var/log/\n",
+            "log_file_mode=0400\n",
+        ] {
+            let parsed = KeyValueConfig::parse_str(bad_cfg).unwrap();
+            assert!(
+                LogdConfig::from_key_values(&parsed).is_err(),
+                "expected config rejection for {bad_cfg:?}"
+            );
+        }
+
         let path = temp_conf_path("load");
         fs::write(&path, "log_file_mode=0640\n").unwrap();
         let loaded = LogdConfig::load(Some(&path)).unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(loaded.socket_path, Path::new(DEFAULT_SOCKET_PATH));
         assert_eq!(loaded.log_file_mode, 0o640);
+        assert_eq!(loaded.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
+        assert_eq!(loaded.backup_count, DEFAULT_BACKUP_COUNT);
 
         let missing = temp_conf_path("missing");
         assert!(matches!(

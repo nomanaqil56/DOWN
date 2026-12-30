@@ -48,13 +48,15 @@ pub struct DownLogd {
 
 impl DownLogd {
     pub fn bind(config: &LogdConfig, notify_socket: Option<&Path>) -> Result<Self> {
+        config.validate()?;
         ensure_socket_parent_dir(&config.socket_path)?;
         // Never unlinks an existing path before bind; existing paths fail cleanly with AddrInUse.
         let socket = UnixDgramSocket::bind(&config.socket_path, true)?;
-        let writer = LogWriter::open(
+        let writer = LogWriter::open_with_config(
             &config.log_file,
             config.log_file_mode,
             config.max_file_bytes,
+            config.backup_count,
         )?;
 
         let mut sigset = SignalSet::empty()?;
@@ -133,11 +135,11 @@ impl DownLogd {
 
         // Check signal FD first so a concurrent signal halts message intake immediately.
         for ev in &events[..count] {
-            if ev.token == TOKEN_SIGNAL {
-                if let Some(sig) = self.signal_fd.read_signal()? {
-                    self.stats.exit_signal = Some(sig.signo);
-                    return Ok(LoopAction::Stop(sig.signo));
-                }
+            if ev.token == TOKEN_SIGNAL
+                && let Some(sig) = self.signal_fd.read_signal()?
+            {
+                self.stats.exit_signal = Some(sig.signo);
+                return Ok(LoopAction::Stop(sig.signo));
             }
         }
 
@@ -271,6 +273,63 @@ mod tests {
         drop(daemon);
         fs::remove_file(&sock_path).unwrap();
         fs::remove_file(&log_path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotates_via_daemon_accounts_errors_and_survives_failed_rotation() {
+        let dir = test_temp_dir("daemon-rot-fault");
+        let sock_path = dir.join("log.sock");
+        let log_path = dir.join("down.log");
+        let cfg = LogdConfig {
+            socket_path: sock_path.clone(),
+            log_file: log_path.clone(),
+            log_file_mode: 0o640,
+            max_file_bytes: 256,
+            ..LogdConfig::default()
+        };
+
+        let mut daemon = DownLogd::bind(&cfg, None).unwrap();
+        let sender = UnixDgramSocket::unbound().unwrap();
+
+        // 1) Normal append + rotation via daemon counts both as accepted.
+        let pad = format!("INFO\0svc\0{}", "a".repeat(120));
+        sender.send_to(pad.as_bytes(), &sock_path).unwrap();
+        assert!(daemon.step(1000).unwrap());
+        sender.send_to(pad.as_bytes(), &sock_path).unwrap();
+        assert!(daemon.step(1000).unwrap());
+        assert_eq!(daemon.stats().accepted, 2);
+        assert_eq!(daemon.stats().write_errors, 0);
+        assert_eq!(daemon.writer().rotations(), 1);
+
+        // 2) Simulated active-creation failure during next rotation increments write_errors without crashing.
+        daemon.writer.set_fault(Some(
+            crate::storage::RotationFault::InterruptAfterRenameBeforeCreate(
+                io::ErrorKind::PermissionDenied,
+            ),
+        ));
+        sender.send_to(pad.as_bytes(), &sock_path).unwrap();
+        assert!(daemon.step(1000).unwrap());
+        assert_eq!(daemon.stats().accepted, 2);
+        assert_eq!(daemon.stats().write_errors, 1);
+        assert!(daemon.writer().backup_path().exists());
+
+        // 3) Next valid write after transient failure clears recovers cleanly and accepts the record.
+        sender
+            .send_to(b"INFO\0svc\0recovered-ok", &sock_path)
+            .unwrap();
+        assert!(daemon.step(1000).unwrap());
+        assert_eq!(daemon.stats().accepted, 3);
+        assert_eq!(daemon.stats().write_errors, 1);
+        assert!(
+            fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("recovered-ok")
+        );
+
+        // 4) Graceful flush/shutdown remains functional after rotation and fault recovery.
+        daemon.writer.flush().unwrap();
+        drop(daemon);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

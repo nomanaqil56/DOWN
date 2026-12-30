@@ -59,10 +59,17 @@
 
 ---
 
+### Milestone 3.3.3B: `down-logd` Bounded Log Rotation (Completed 2026-12-30)
+- Extended [`system/down-logd/`](file:///D:/DOWN/PROJECT/system/down-logd/README.md) (`config`, `storage`, `daemon`) with bounded single-backup rotation (`262,144 B` active `log_file` + single `262,144 B` `<log_file>.1` = `524,288 B` / `512 KiB` combined cap, explicit `backup_count=1` validation rejecting unsupported values, and `0600` restrictive mode validation), updating Buildroot [`logd.conf`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/logd.conf) without altering `down-runtime`, `down-svcmgr`, `down-healthd`, BusyBox PID 1, or the log wire protocol.
+- Anchored startup inspection and rotation inside a validated parent `dir_fd` (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`, owner `root`/euid, sticky check on `0o002`): refuses symlinks (`O_NOFOLLOW`/`ELOOP`) and non-regular files (FIFOs, directories, sockets) at active and `.1` paths, fails closed on pre-existing oversized files, rejects single oversized records (`> max_file_bytes`) before rotating, flushes + `sync_data()` + closes active FD before atomic `renameat` + directory `fsync` + `O_CREAT | O_EXCL | O_NOFOLLOW` active creation, and cleanly recovers interrupted `BackupOnly` rotations while preserving `.1`.
+- Verified `108/108` host workspace tests (`18/18` in `down-logd` under `RUSTFLAGS="-D warnings"`, zero external crates, `clippy -p down-logd -- -D warnings`), all four milestone scripts (`3.2`, `3.3.2B`, `3.3.3A`, [`verify-milestone-3.3.3B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3B.sh)), clean `down-logd-dirclean` + `build-down.sh` ARM64 build (`307,848 B` stripped ELF), and live ARM64 QEMU execution (`541 kB` `Pss`, `1,736 kB` `VmRSS`, `1,400`-record multi-rotation burst `163,994 B` + `261,703 B` `0640` `root:root`, restart retention + append `164,170 B`, clean shutdown & `poweroff`).
+
+---
+
 ## Next Up
 
-### Milestone 3.3.3B+: Log Rotation, Cgroup v2 & `down-init` Coexistence
-- Implement `down-logd` ring/rotation, verified cgroup v2 containment (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation), and gated `init=/usr/bin/down-init` QEMU acceptance + BusyBox recovery tests before replacing `/sbin/init`.
+### Milestone 3.3.3C+: Cgroup v2 & `down-init` Coexistence
+- Implement verified cgroup v2 containment (pre-exec cgroup placement, anti-escape confinement, `cgroup.kill`, empty `cgroup.procs`, and QEMU descendant-escape tests unlocking automated post-`execve()` restarts & `MANAGED_SOCKET` reclamation), plus gated `init=/usr/bin/down-init` QEMU acceptance and BusyBox recovery tests before replacing `/sbin/init`.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

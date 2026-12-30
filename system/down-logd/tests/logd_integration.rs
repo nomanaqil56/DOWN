@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use down_logd::protocol::MAX_DATAGRAM_BYTES;
-use down_logd::storage::file_mode_bits;
+use down_logd::storage::{backup_path_for, file_mode_bits};
 use down_logd::{DownLogd, LogdConfig, Severity};
 use down_runtime::error::DownError;
 use down_runtime::event::{Epoll, EpollEvent, EventMask, signals};
@@ -57,6 +57,7 @@ fn end_to_end_logging_all_severities_multi_client_spoof_rejection_sigterm_and_no
         log_file: log_path.clone(),
         log_file_mode: 0o640,
         max_file_bytes: 16 * 1024,
+        ..LogdConfig::default()
     };
 
     let mut daemon = DownLogd::bind(&config, Some(&notify_path)).unwrap();
@@ -190,6 +191,7 @@ fn handles_sigint_write_bounds_and_bind_conflict_safely() {
         log_file: log_path.clone(),
         log_file_mode: 0o640,
         max_file_bytes: 1024,
+        ..LogdConfig::default()
     };
     let bind_err = DownLogd::bind(&conflict_cfg, None).err().unwrap();
     assert!(matches!(bind_err, DownError::Io(ref e) if e.kind() == io::ErrorKind::AddrInUse));
@@ -211,22 +213,22 @@ fn handles_sigint_write_bounds_and_bind_conflict_safely() {
     // Missing NOTIFY_SOCKET target must not break bind() or graceful SIGINT shutdown.
     let missing_notify = dir.join("absent-notify.sock");
 
-    // 2. Write cap saturation records write_errors safely and SIGINT exits cleanly.
+    // 2. Single-record overflow beyond active cap records write_errors safely without rotating,
+    //    and SIGINT exits cleanly.
     let tiny_cap_cfg = LogdConfig {
         socket_path: sock_path.clone(),
         log_file: log_path.clone(),
         log_file_mode: 0o600,
-        max_file_bytes: 120,
+        max_file_bytes: 256,
+        ..LogdConfig::default()
     };
     let mut daemon = DownLogd::bind(&tiny_cap_cfg, Some(&missing_notify)).unwrap();
     let client = UnixDgramSocket::unbound().unwrap();
 
     client.send_to(b"INFO\0svc\0first-ok", &sock_path).unwrap();
+    let oversized_msg = format!("INFO\0svc\0{}", "x".repeat(260));
     client
-        .send_to(
-            b"INFO\0svc\0second-message-exceeds-120-byte-file-cap-cleanly-without-panic",
-            &sock_path,
-        )
+        .send_to(oversized_msg.as_bytes(), &sock_path)
         .unwrap();
 
     assert!(daemon.step(1000).unwrap());
@@ -236,7 +238,8 @@ fn handles_sigint_write_bounds_and_bind_conflict_safely() {
     assert_eq!(unsafe { raise(signals::SIGINT) }, 0);
     let stats = daemon.run().unwrap();
     assert_eq!(stats.exit_signal, Some(signals::SIGINT as u32));
-    assert!(fs::metadata(&log_path).unwrap().len() <= 120);
+    assert!(fs::metadata(&log_path).unwrap().len() <= 256);
+    assert!(!backup_path_for(&log_path).exists());
     assert!(
         fs::symlink_metadata(&sock_path)
             .unwrap()
@@ -265,23 +268,33 @@ fn down_logd_bin() -> PathBuf {
     if compiled.exists() {
         return compiled;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("down-logd");
-            if sibling.exists() {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("down-logd");
+        if sibling.exists() {
+            return sibling;
         }
     }
     PathBuf::from("/usr/bin/down-logd")
 }
 
 fn write_test_conf(dir: &Path, sock_path: &Path, log_path: &Path) -> PathBuf {
+    write_test_conf_with_limit(dir, sock_path, log_path, 65536)
+}
+
+fn write_test_conf_with_limit(
+    dir: &Path,
+    sock_path: &Path,
+    log_path: &Path,
+    max_file_bytes: usize,
+) -> PathBuf {
     let conf_path = dir.join("logd.conf");
     let body = format!(
-        "socket_path={}\nlog_file={}\nlog_file_mode=0640\nmax_file_bytes=65536\n",
+        "socket_path={}\nlog_file={}\nlog_file_mode=0640\nmax_file_bytes={}\nbackup_count=1\n",
         sock_path.display(),
-        log_path.display()
+        log_path.display(),
+        max_file_bytes
     );
     fs::write(&conf_path, body).unwrap();
     conf_path
@@ -328,10 +341,10 @@ fn send_log_and_wait_persisted(sock_path: &Path, log_path: &Path, wire: &[u8], m
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(log_path) {
-            if content.contains(marker) {
-                return;
-            }
+        if let Ok(content) = fs::read_to_string(log_path)
+            && content.contains(marker)
+        {
+            return;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -465,6 +478,114 @@ fn executable_handles_unset_and_unavailable_notify_socket_safely() {
 
         fs::remove_file(&sock_path).unwrap();
         fs::remove_file(&log_path).unwrap();
+        fs::remove_file(&conf_path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn rotates_over_multiple_cycles_across_restart_and_graceful_shutdown() {
+    for (label, sig) in [
+        ("rot-sigterm", signals::SIGTERM),
+        ("rot-sigint", signals::SIGINT),
+    ] {
+        let dir = test_workspace(label);
+        let sock_path = dir.join("log.sock");
+        let notify_path = dir.join("notify.sock");
+        let log_path = dir.join("down.log");
+        let backup_path = backup_path_for(&log_path);
+        let conf_path = write_test_conf_with_limit(&dir, &sock_path, &log_path, 512);
+
+        let notify_rx = NotifyReceiver::bind(&notify_path).unwrap();
+        let child = Command::new(down_logd_bin())
+            .arg("--config")
+            .arg(&conf_path)
+            .env(NOTIFY_ENV_VAR, &notify_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i32;
+        let guard = ChildGuard(Some(child));
+
+        let (ready_state, creds) = wait_for_notify(&notify_rx, 3000);
+        assert_eq!(ready_state, Some(NotifyState::Ready));
+        assert_eq!(creds.pid, child_pid);
+
+        let sender = UnixDgramSocket::unbound().unwrap();
+        for idx in 0..16 {
+            let msg = format!("INFO\0rot-svc\0entry-{idx:02}-{}", "m".repeat(120));
+            sender.send_to(msg.as_bytes(), &sock_path).unwrap();
+            let marker = format!("entry-{idx:02}-");
+            // Wait until each record lands cleanly in active or backup so no batch overflows net.unix.max_dgram_qlen.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let act = fs::read_to_string(&log_path).unwrap_or_default();
+                let bak = fs::read_to_string(&backup_path).unwrap_or_default();
+                if act.contains(&marker) || bak.contains(&marker) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let act_len = fs::metadata(&log_path).unwrap().len();
+        let bak_len = fs::metadata(&backup_path).unwrap().len();
+        assert!(act_len <= 512 && bak_len <= 512 && act_len + bak_len <= 1024);
+
+        let status = signal_and_wait(guard, sig);
+        assert!(status.success(), "{label}: expected clean exit on signal");
+        let (stop_state, _) = wait_for_notify(&notify_rx, 3000);
+        assert_eq!(stop_state, Some(NotifyState::Stopping));
+
+        let pre_restart_active = fs::read_to_string(&log_path).unwrap();
+        let pre_restart_backup = fs::read_to_string(&backup_path).unwrap();
+        assert!(pre_restart_active.contains("entry-15-"));
+
+        // Remove stale socket explicitly (service-manager lifecycle) and restart down-logd;
+        // retained active + backup files must stay intact and append cleanly.
+        fs::remove_file(&sock_path).unwrap();
+        let child2 = Command::new(down_logd_bin())
+            .arg("--config")
+            .arg(&conf_path)
+            .env(NOTIFY_ENV_VAR, &notify_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard2 = ChildGuard(Some(child2));
+        let (ready2, _) = wait_for_notify(&notify_rx, 3000);
+        assert_eq!(ready2, Some(NotifyState::Ready));
+
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            pre_restart_backup
+        );
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), pre_restart_active);
+
+        send_log_and_wait_persisted(
+            &sock_path,
+            &log_path,
+            b"NOTICE\0rot-svc\0after-restart-ok",
+            "after-restart-ok",
+        );
+
+        let status2 = signal_and_wait(guard2, sig);
+        assert!(status2.success());
+        let (stop2, _) = wait_for_notify(&notify_rx, 3000);
+        assert_eq!(stop2, Some(NotifyState::Stopping));
+
+        let final_act = fs::metadata(&log_path).unwrap().len();
+        let final_bak = fs::metadata(&backup_path).unwrap().len();
+        assert!(final_act <= 512 && final_bak <= 512 && final_act + final_bak <= 1024);
+
+        drop(notify_rx);
+        fs::remove_file(&notify_path).unwrap();
+        fs::remove_file(&sock_path).unwrap();
+        fs::remove_file(&log_path).unwrap();
+        fs::remove_file(&backup_path).unwrap();
         fs::remove_file(&conf_path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,9 +1,9 @@
 # DOWN Resource Budget & Measurement Strategy
 
-- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B / 3.3.3A — Core Services Resource Baseline & Measurement Strategy
-- **Important**: Baseline figures below include directly measured target ARM64/QEMU data for `down-info`, `down-logd`, `down-svcmgr`, and `down-healthd` (Milestone 3.3.3A). Unimplemented components (`down-init`, `down-logd` ring/rotation, cgroup v2 enforcement) and unmeasured future totals remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked in QEMU. See [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md), [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6, and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for bounded allocations across core daemons.
+- **Milestone**: 3.3.0 / 3.3.1A / 3.3.1B / 3.3.2B / 3.3.3A / 3.3.3B — Core Services Resource Baseline & Measurement Strategy
+- **Important**: Baseline figures below include directly measured target ARM64/QEMU data for `down-info`, `down-logd`, `down-svcmgr`, and `down-healthd`. Unimplemented components (`down-init`, `down-logd` in-memory ring buffer, cgroup v2 enforcement) and unmeasured future totals remain **PROPOSED TARGETS (NOT MEASURED)** until implemented and benchmarked in QEMU. See [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md), [`service-manager.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-manager.md) Section 6, and [`service-supervision.md`](file:///D:/DOWN/PROJECT/docs/architecture/service-supervision.md) for bounded allocations across core daemons.
 
-## 1. Measured Current Baseline (Milestones 3.1 – 3.3.3A)
+## 1. Measured Current Baseline (Milestones 3.1 – 3.3.3B)
 
 | Metric | Observed Baseline | Source / Condition |
 | :--- | :--- | :--- |
@@ -14,8 +14,8 @@
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
 | **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | `aarch64-linux-size`: `text=305305, data=10328, bss=200`; `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` |
 | **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `528,524` bytes (`516 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
-| **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=284077, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
-| **`down-logd` Supervised QEMU Memory (`smaps_rollup` / `status`)** | `549–558 kB` `Pss` (`1,724 kB` `VmRSS`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`) running under `down-svcmgr` (`588 KiB Pss` standalone in M3.3.1B) |
+| **`down-logd` Stripped ARM64 Binary (Milestone 3.3.3B)** | `307,848` bytes (`300.6 KiB`) | `aarch64-linux-size`: `text=293395, data=9952, bss=232, dec=303579`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` (`299,656 B` prior to `.1` rotation) |
+| **`down-logd` Supervised QEMU Memory (`smaps_rollup` / `status`)** | `541 kB` `Pss` (`1,736 kB` `VmRSS`, `108 kB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 2,992 kB`, `VmStk: 132 kB`) running under `down-svcmgr` (`549–558 kB Pss` in M3.3.2B; `588 kB Pss` standalone in M3.3.1B) |
 | **`down-svcmgr` Stripped ARM64 Binary (Milestone 3.3.2B)** | `504,472` bytes (`492.6 KiB`) | `aarch64-linux-size`: `text=483057, data=17808, bss=256`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
 | **`down-svcmgr` Idle QEMU Memory & CPU (`smaps_rollup` / `/proc/<pid>/stat`)** | `753–800 kB` `Pss` (`1,980–2,000 kB` `VmRSS`, `160 kB` `Private_Dirty`), `0` CPU ticks (`2s` idle) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmStk: 132 kB`) |
 | **`down-healthd` Stripped ARM64 Binary (Milestone 3.3.3A)** | `389,784` bytes (`380.6 KiB`) | `aarch64-linux-size`: `text=372971, data=11472, bss=256`, `dec=384699`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
@@ -29,9 +29,9 @@ All aggregate/future daemon budgets below remain **design budgets (proposed, not
 | :--- | :--- | :--- | :--- | :--- |
 | **`down-init`** (future PID 1) | `<= 400 KiB` | `<= 1.0 MiB` (`Pss`) | `0.0%` (blocked in `wait`/`epoll_wait`) | **Proposed (Not Measured)** |
 | **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Measured within target**: `504,472 B` binary (`492.6 KiB`), `800 kB Pss` (`2,000 kB VmRSS`), `0` CPU ticks in 2s QEMU idle check |
-| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & supervised `557 kB Pss` measured; future ring/rotation & long-window CPU **Not Measured** |
+| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | **Measured within target (Milestone 3.3.3B)**: `307,848 B` binary (`300.6 KiB`), `541 kB Pss` (`1,736 kB VmRSS`) in QEMU under `down-svcmgr`; future ring buffer & long-window CPU **Not Measured** |
 | **`down-healthd`** (`10s` tick) | `<= 450 KiB` | `<= 1.2 MiB` (`Pss`) | `< 0.2%` averaged over 60s | **Measured within target**: `389,784 B` binary (`380.6 KiB`), `706 kB Pss` (`1,932 kB VmRSS`), `0` CPU ticks in 5s idle and `< 1` tick on sample+query (60s long-window CPU not yet measured) |
-| **Log Storage (`tmpfs` `/run/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Proposed (Not Measured)** |
+| **Log Storage (`tmpfs` `/var/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Measured in live QEMU**: `163,994 B` active + `261,703 B` `.1` = `425,697 B` across `1,400`-record burst (`0640` `root:root`, zero `.log.2`, `<= 524,288 B` cap), preserved across restart & append (`164,170 B` + `261,703 B`) |
 | **Total Core Services Overhead** | `<= 1.8 MiB` flash | **`<= 6.0 MiB` total RAM (`Pss` + `tmpfs` logs)** | **`< 0.5%` aggregate idle CPU** | **Proposed (Not Measured)** |
 
 ### Proposed Boot Timing Budget (Not Measured)

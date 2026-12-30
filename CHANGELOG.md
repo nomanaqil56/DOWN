@@ -2,6 +2,20 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.3B] - 2026-12-30
+
+### Added
+- **Bounded Single-Backup Log Rotation ([`storage.rs`](file:///D:/DOWN/PROJECT/system/down-logd/src/storage.rs), [`config.rs`](file:///D:/DOWN/PROJECT/system/down-logd/src/config.rs), [`daemon.rs`](file:///D:/DOWN/PROJECT/system/down-logd/src/daemon.rs))**:
+  - Updated default `max_file_bytes` from `512 KiB` to `262,144` bytes (`256 KiB`) per file with explicit `backup_count=1` (`2 x 256 KiB = 512 KiB` combined cap) and `Config::validate()`, rejecting invalid `backup_count != 1`, unsafe modes (missing `0600` or world/exec bits), missing parent directories, or empty filenames while keeping wire protocol, `SCM_CREDENTIALS` auth, single-threaded `epoll`/`signalfd` event loop, and zero-dependency guarantees unchanged.
+  - Added trusted parent `dir_fd` opening (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`, owner `root`/euid, sticky check when `0o002` is set as with `/var/log -> ../tmp` `1777` `tmpfs`) and `openat(..., O_NOFOLLOW | O_NONBLOCK)` inspection of active (`<log_file>`) and backup (`<log_file>.1`) paths, rejecting symlinks and non-regular files (directories, FIFOs, sockets) and failing closed on pre-existing oversized active/backup files without truncation or data loss.
+  - Implemented record-boundary pre-flight sizing (rejecting records `> max_file_bytes` before rotating so valid `.1`/active logs are never rotated needlessly), `flush` + `sync_data` + active FD closure prior to atomic `renameat` + parent directory `fsync` + `openat(O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC)` active creation, plus clean startup recovery for interrupted `BackupOnly` rotations.
+  - Added storage, daemon fault-injection, and multi-cycle restart/shutdown integration tests (`storage::tests`, `daemon::tests::rotates_via_daemon_accounts_errors_and_survives_failed_rotation`, `logd_integration::rotates_over_multiple_cycles_across_restart_and_graceful_shutdown`) and Buildroot rootfs config update ([`logd.conf`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/logd.conf)).
+- **Milestone 3.3.3B Verification & Documentation**: Added [`verify-milestone-3.3.3B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3B.sh) and updated [`system/down-logd/README.md`](file:///D:/DOWN/PROJECT/system/down-logd/README.md), [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md), [`resource-budget.md`](file:///D:/DOWN/PROJECT/docs/architecture/resource-budget.md), and [`ROADMAP.md`](file:///D:/DOWN/PROJECT/ROADMAP.md).
+
+### Verified
+- **Host Workspace & Regression Scripts**: `cargo fmt --all -- --check` (`0`), `cargo clippy -p down-logd --offline --locked --no-deps --all-targets -- -D warnings` (`0`), `108/108` workspace tests (`RUSTFLAGS="-D warnings"`, `18/18` in `down-logd`, `0` external crates), and all four milestone scripts (`verify-milestone-3.2.sh`, `verify-milestone-3.3.2B.sh`, `verify-milestone-3.3.3A.sh`, `verify-milestone-3.3.3B.sh`, all exit `0`).
+- **ARM64 Buildroot & Live QEMU (`Linux 6.18.7`, `cortex-a53`)**: Clean `down-logd-dirclean` + `build-down.sh` (`307,848` B stripped `/usr/bin/down-logd`, `text=293395 data=9952 bss=232 dec=303579`, `/sbin/init -> ../bin/busybox` preserved) and isolated QEMU runtime test confirming BusyBox PID 1, `541 kB` `Pss` (`1,736 kB` `VmRSS`, `Threads: 1`), `SCM_CREDENTIALS` spoof attribution & malformed datagram rejection, `1,400`-record multi-rotation burst (`163,994 B` active + `261,703 B` `.1` = `425,697 B`, `0640` `root:root`, zero `.log.2`), supervised restart retention & append (`164,170 B`), clean shutdown, and `poweroff` (`0`).
+
 ## [Milestone 3.3.3A Protocol & Capacity Hardening] - 2026-12-30
 
 ### Fixed
