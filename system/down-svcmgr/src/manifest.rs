@@ -24,6 +24,7 @@ pub const MAX_ARGS: usize = 16;
 pub const MAX_ARGS_BYTES: usize = 512;
 pub const MAX_DEPS: usize = 16;
 pub const MAX_MANAGED_SOCKETS: usize = 16;
+pub const MAX_SUPPLEMENTARY_GROUPS: usize = 64;
 
 pub const MIN_START_TIMEOUT_MS: u64 = 100;
 pub const MAX_START_TIMEOUT_MS: u64 = 60_000;
@@ -167,6 +168,7 @@ pub struct ServiceManifest {
     pub group: String,
     pub uid: u32,
     pub gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub managed_sockets: Vec<String>,
 }
 
@@ -203,6 +205,7 @@ struct PasswdEntry {
 struct GroupEntry {
     name: String,
     gid: u32,
+    members: Vec<String>,
 }
 
 /// Validates a `SERVICE_ID` according to `service-manifest.md`.
@@ -743,6 +746,8 @@ fn parse_service_manifest_str(
         Some(raw_sockets) => parse_managed_sockets(raw_sockets)?,
     };
 
+    let supplementary_gids = resolve_supplementary_gids(&user_entry.name, gid, groups)?;
+
     Ok(ServiceManifest {
         service_id,
         exec,
@@ -761,6 +766,7 @@ fn parse_service_manifest_str(
         group: group_name,
         uid: user_entry.uid,
         gid,
+        supplementary_gids,
         managed_sockets,
     })
 }
@@ -938,23 +944,31 @@ fn validate_account_token(raw: &str, key: &str) -> Result<()> {
 fn load_passwd(path: &Path) -> Result<Vec<PasswdEntry>> {
     let raw = read_regular_nofollow_checked(path, 65_536, None, None, None, "passwd database")?;
     let mut entries = Vec::new();
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut fields = trimmed.split(':');
-        let Some(name) = fields.next() else { continue };
-        let _pw = fields.next();
-        let Some(uid_s) = fields.next() else { continue };
-        let Some(gid_s) = fields.next() else { continue };
-        if let (Ok(uid), Ok(primary_gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
-            entries.push(PasswdEntry {
-                name: name.to_string(),
-                uid,
-                primary_gid,
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() < 4 || parts[0].is_empty() {
+            return Err(DownError::Config {
+                line: idx + 1,
+                message: "malformed passwd entry".to_string(),
             });
         }
+        let uid = parts[2].parse::<u32>().map_err(|_| DownError::Config {
+            line: idx + 1,
+            message: format!("invalid uid in passwd database for '{}'", parts[0]),
+        })?;
+        let primary_gid = parts[3].parse::<u32>().map_err(|_| DownError::Config {
+            line: idx + 1,
+            message: format!("invalid gid in passwd database for '{}'", parts[0]),
+        })?;
+        entries.push(PasswdEntry {
+            name: parts[0].to_string(),
+            uid,
+            primary_gid,
+        });
     }
     Ok(entries)
 }
@@ -962,23 +976,65 @@ fn load_passwd(path: &Path) -> Result<Vec<PasswdEntry>> {
 fn load_group(path: &Path) -> Result<Vec<GroupEntry>> {
     let raw = read_regular_nofollow_checked(path, 65_536, None, None, None, "group database")?;
     let mut entries = Vec::new();
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut fields = trimmed.split(':');
-        let Some(name) = fields.next() else { continue };
-        let _pw = fields.next();
-        let Some(gid_s) = fields.next() else { continue };
-        if let Ok(gid) = gid_s.parse::<u32>() {
-            entries.push(GroupEntry {
-                name: name.to_string(),
-                gid,
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() != 4 || parts[0].is_empty() {
+            return Err(DownError::Config {
+                line: idx + 1,
+                message: "malformed group entry".to_string(),
             });
         }
+        let gid = parts[2].parse::<u32>().map_err(|_| DownError::Config {
+            line: idx + 1,
+            message: format!("invalid gid in group database for '{}'", parts[0]),
+        })?;
+        let mut members = Vec::new();
+        if !parts[3].is_empty() {
+            for member in parts[3].split(',') {
+                let m = member.trim();
+                if m.is_empty() {
+                    return Err(DownError::Config {
+                        line: idx + 1,
+                        message: format!("empty member entry in group '{}'", parts[0]),
+                    });
+                }
+                members.push(m.to_string());
+            }
+        }
+        entries.push(GroupEntry {
+            name: parts[0].to_string(),
+            gid,
+            members,
+        });
     }
     Ok(entries)
+}
+
+fn resolve_supplementary_gids(
+    username: &str,
+    primary_gid: u32,
+    groups: &[GroupEntry],
+) -> Result<Vec<u32>> {
+    let mut gids = Vec::new();
+    gids.push(primary_gid);
+    for entry in groups {
+        if entry.members.iter().any(|m| m == username) && !gids.contains(&entry.gid) {
+            gids.push(entry.gid);
+        }
+    }
+    gids.sort_unstable();
+    if gids.len() > MAX_SUPPLEMENTARY_GROUPS {
+        return Err(DownError::LimitExceeded {
+            what: "supplementary groups",
+            actual: gids.len(),
+            limit: MAX_SUPPLEMENTARY_GROUPS,
+        });
+    }
+    Ok(gids)
 }
 
 fn resolve_user<'a>(raw: &str, passwd: &'a [PasswdEntry]) -> Result<&'a PasswdEntry> {
@@ -1291,5 +1347,76 @@ mod tests {
         let rep = discover_services(&fx.services_dir, &pol).unwrap();
         assert!(rep.valid.is_empty());
         assert_eq!(rep.invalid.len(), 1);
+    }
+
+    #[test]
+    fn resolves_supplementary_groups_without_root_leak_and_rejects_bad_group_db() {
+        let fx = TestFixture::new("supgroups");
+        fs::write(
+            &fx.passwd_path,
+            "root:x:0:0:root:/root:/bin/sh\nmedia:x:1001:1001:media:/:/bin/false\n",
+        )
+        .unwrap();
+        fs::write(
+            &fx.group_path,
+            "root:x:0:\nwheel:x:10:root\nvideo:x:28:media\naudio:x:29:media\nnetdev:x:82:\nusers:x:100:media\nmedia:x:1001:\n",
+        )
+        .unwrap();
+
+        let svc1 = fx.write_service(
+            "media-svc",
+            &format!(
+                "SERVICE_ID=media-svc\nEXEC={}\nUSER=media\n",
+                fx.exec_path.display()
+            ),
+        );
+        let m1 = parse_service_manifest(&svc1, &fx.policy()).unwrap();
+        assert_eq!(m1.uid, 1001);
+        assert_eq!(m1.gid, 1001);
+        assert_eq!(m1.supplementary_gids, vec![28, 29, 100, 1001]);
+        assert!(!m1.supplementary_gids.contains(&0));
+        assert!(!m1.supplementary_gids.contains(&10));
+
+        // Explicit GROUP=netdev includes selected primary GID + user supplementary memberships.
+        let svc2 = fx.write_service(
+            "media-net",
+            &format!(
+                "SERVICE_ID=media-net\nEXEC={}\nUSER=media\nGROUP=netdev\n",
+                fx.exec_path.display()
+            ),
+        );
+        let m2 = parse_service_manifest(&svc2, &fx.policy()).unwrap();
+        assert_eq!(m2.uid, 1001);
+        assert_eq!(m2.gid, 82);
+        assert_eq!(m2.supplementary_gids, vec![28, 29, 82, 100]);
+
+        // Root service resolves root + wheel explicitly.
+        let svc_root = fx.write_service(
+            "root-svc",
+            &format!(
+                "SERVICE_ID=root-svc\nEXEC={}\nUSER=root\n",
+                fx.exec_path.display()
+            ),
+        );
+        let mroot = parse_service_manifest(&svc_root, &fx.policy()).unwrap();
+        assert_eq!(mroot.supplementary_gids, vec![0, 10]);
+
+        // Corrupt group database entry MUST reject manifest load explicitly.
+        fs::write(&fx.group_path, "media:x:1001:\nbroken:x:NOT_A_GID:media\n").unwrap();
+        assert!(parse_service_manifest(&svc1, &fx.policy()).is_err());
+
+        // Exceeding MAX_SUPPLEMENTARY_GROUPS fails explicitly.
+        let mut many_groups = String::from("media:x:1001:\n");
+        for g in 2000..(2000 + MAX_SUPPLEMENTARY_GROUPS + 2) {
+            many_groups.push_str(&format!("g{g}:x:{g}:media\n"));
+        }
+        fs::write(&fx.group_path, &many_groups).unwrap();
+        assert!(matches!(
+            parse_service_manifest(&svc1, &fx.policy()),
+            Err(DownError::LimitExceeded {
+                what: "supplementary groups",
+                ..
+            })
+        ));
     }
 }

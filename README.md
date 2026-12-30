@@ -40,7 +40,7 @@ DOWN OS is an independent, lightweight, Linux-based operating system designed pr
 - **Dynamic Linking & Measured Sizes**:
   - `/usr/bin/down-info`: `320,136` bytes stripped ARM64 PIE ELF (`text=305273, data=10328, bss=200`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
   - `/usr/bin/down-logd`: `299,656` bytes stripped ARM64 PIE ELF (`text=284077, data=9896, bss=232`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
-  - `/usr/bin/down-svcmgr`: `496,280` bytes stripped ARM64 PIE ELF (`text=472379, data=17320, bss=256`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
+  - `/usr/bin/down-svcmgr`: `504,472` bytes stripped ARM64 PIE ELF (`text=482361, data=17808, bss=256`), dynamically linking `/lib/ld-linux-aarch64.so.1`, `libgcc_s.so.1`, and `libc.so.6`.
   - Workspace `0` external crates in `cargo tree --workspace --offline`.
 
 ## Build Instructions
@@ -87,11 +87,11 @@ make -C /home/down/DOWN-BUILDS/qemu-aarch64-clean -j6 BR2_JLEVEL=6
 
 ### Automated & Workspace Verification (Milestone 3.3.2B)
 
-- **Formatting & Workspace Unit/Integration Tests (Host)**: `cargo fmt --all -- --check` passed; `66/66` tests passed (`26` in `down-runtime`, `7` lib + `1` bin + `4` integration in `down-logd`, `2` in `down-info`, `20` unit + `6` subprocess integration tests in `down-svcmgr`), with `RUSTFLAGS="-D warnings"` and `cargo tree --workspace --offline` confirming zero external crates.
+- **Formatting & Workspace Unit/Integration Tests (Host)**: `cargo fmt --all -- --check` passed; `72/72` tests passed (`26` in `down-runtime`, `7` lib + `1` bin + `4` integration in `down-logd`, `2` in `down-info`, `25` unit + `7` subprocess integration tests in `down-svcmgr`), with `RUSTFLAGS="-D warnings"` and `cargo tree --workspace --offline` confirming zero external crates.
 - **QEMU ARM64 Runtime Verification (`Linux 6.18.7`, glibc `2.44`)**:
-  - Booted rebuilt rootfs on temporary image copy, verified `/proc/1/comm` == `init` (BusyBox PID 1 preserved), verified `down-info` output (`Linux 6.18.7`, `DOWN OS`), verified `/etc/init.d/S15down-svcmgr` launched `/usr/bin/down-svcmgr` (`Threads: 1`, `Pss: 788 kB`, `VmRSS: 1,956 kB`, `Private_Dirty: 156 kB`, `0` CPU ticks across 2s idle window) supervising `/usr/bin/down-logd` (`Threads: 1`, `Pss: 562 kB`, `VmRSS: 1,624 kB`, `Private_Dirty: 100 kB`, `STATE=Ready`, `PHASE=running` in `/run/down/state/down-logd.meta`).
-  - Verified `/run/down/` permissions (`svcmgr.sock` `0600`, `notify.sock` `0666`, `state/` `0700`, `.meta` `0600`), dynamic `ctl reload`/`start`/`stop`/`reset` lifecycle with unprivileged `USER=nobody`/`GROUP=netdev` (`Uid: 65534`, `Gid: 82`), fail-closed Phase 1 quarantine (`[PROCESS_TREE_UNVERIFIED_PHASE1]`), mandatory `ACK_UNVERIFIED_TREE=1` override check (`--ack-unverified-tree`), and clean `poweroff` (`Stopping down-svcmgr: ... OK`, QEMU exit `0`).
-- **Buildroot & RootFS Verification ([`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh) & [`tests/verify-milestone-3.3.2B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.2B.sh))**: All `5/5` Milestone 3.2 checks and `5/5` Milestone 3.3.2B checks pass alongside `build-down.sh` rootfs verification.
+  - Booted rebuilt rootfs on temporary image copy, verified `/proc/1/comm` == `init` (BusyBox PID 1 preserved), verified `down-info` output (`Linux 6.18.7`, `DOWN OS`), verified `/etc/init.d/S15down-svcmgr` launched `/usr/bin/down-svcmgr` (`Threads: 1`, `Pss: 800 kB`, `VmRSS: 2,000 kB`, `Private_Dirty: 160 kB`, `0` CPU ticks across 2s idle window) supervising `/usr/bin/down-logd` (`Threads: 1`, `Pss: 557 kB`, `VmRSS: 1,744 kB`, `Private_Dirty: 104 kB`, `Groups: 0 10`, `STATE=Ready`, `PHASE=running` in `/run/down/state/down-logd.meta`).
+  - Verified `/run/down/` permissions (`svcmgr.sock` `0600`, `notify.sock` `0666`, `state/` `0700`, `.meta` `0600`), dynamic `ctl reload`/`start`/`stop`/`reset` lifecycle with unprivileged `USER=nobody`/`GROUP=netdev` (`Uid: 65534`, `Gid: 82`, `Groups: 82`) and multi-group `USER=nobody2`/`GROUP=netdev` (`id -G` == `82 28 29`, zero root groups leaked), fail-closed Phase 1 quarantine (`[PROCESS_TREE_UNVERIFIED_PHASE1]`), mandatory `ACK_UNVERIFIED_TREE=1` override check (`--ack-unverified-tree`), and clean `poweroff` (`Stopping down-svcmgr: ... OK`, QEMU exit `0`).
+- **Buildroot & RootFS Verification ([`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh) & [`tests/verify-milestone-3.3.2B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.2B.sh))**: All `5/5` Milestone 3.2 checks and `5/5` Milestone 3.3.2B checks pass (including regression audit checking FD `>= 1050` cleanup, supplementary groups, and zero production `thread::sleep`) alongside `build-down.sh` rootfs verification.
 
 ## Known Limitations
 

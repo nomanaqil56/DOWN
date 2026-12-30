@@ -8,16 +8,16 @@
 | Metric | Observed Baseline | Source / Condition |
 | :--- | :--- | :--- |
 | **QEMU Total Usable RAM (`MemTotal`)** | `114,684 kB` (`112.0 MiB`) | `/proc/meminfo` in QEMU ARM64 `virt` (`1` CPU `cortex-a53`) |
-| **Available RAM After Boot (`MemAvailable`)** | `98,328 kB` (`96.0 MiB`) | `/proc/meminfo` at `1.09s` uptime in QEMU with BusyBox init + `S15down-svcmgr` + `down-logd` active (`98,424–98,440 kB` prior to `down-svcmgr`) |
-| **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,356 kB` (`~16.0 MiB`) | Includes kernel image/slabs/buffers, BusyBox userspace, `down-svcmgr`, and `down-logd` |
-| **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2 baseline; grows by `~496 KiB` with `down-svcmgr`) |
+| **`Available RAM After Boot (MemAvailable)`** | `98,208 kB` (`95.9 MiB`) | `/proc/meminfo` at `1.09s` uptime in QEMU with BusyBox init + `S15down-svcmgr` + `down-logd` active (`98,424–98,440 kB` prior to `down-svcmgr`) |
+| **Base OS Footprint in RAM (`MemTotal - MemAvailable`)** | `~16,476 kB` (`~16.1 MiB`) | Includes kernel image/slabs/buffers, BusyBox userspace, `down-svcmgr`, and `down-logd` |
+| **Uncompressed Target RootFS Size** | `4.9 MiB` | `du -sh /home/down/DOWN-BUILDS/qemu-aarch64/target` (Milestone 3.2 baseline; grows by `~504 KiB` with `down-svcmgr`) |
 | **Shared Runtime Libraries (`libc.so.6` + `libgcc_s.so.1`)** | `1.6 MiB` + `123 KiB` | Target `/lib/` (glibc `2.44` + GCC `15.3.0`) |
 | **`down-info` Stripped ARM64 Binary** | `320,136` bytes (`313 KiB`) | `aarch64-linux-size`: `text=305273, data=10328, bss=200`; `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` |
 | **`libdown_runtime.rlib` (Workspace ARM64 Release)** | `528,524` bytes (`516 KiB`) | Static Rust library crate (`0` external crates); unused symbols eliminated via LTO in final binaries |
 | **`down-logd` Stripped ARM64 Binary (Milestone 3.3.1B)** | `299,656` bytes (`293 KiB`) | `aarch64-linux-size`: `text=284077, data=9896, bss=232`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
-| **`down-logd` Supervised QEMU Memory (`smaps_rollup` / `status`)** | `562 kB` `Pss` (`1,624 kB` `VmRSS`, `100 kB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 3,448 kB`, `VmStk: 132 kB`) running under `down-svcmgr` (`588 KiB Pss` standalone in M3.3.1B) |
-| **`down-svcmgr` Stripped ARM64 Binary (Milestone 3.3.2B)** | `496,280` bytes (`484.6 KiB`) | `aarch64-linux-size`: `text=472379, data=17320, bss=256`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
-| **`down-svcmgr` Idle QEMU Memory & CPU (`smaps_rollup` / `/proc/<pid>/stat`)** | `788 kB` `Pss` (`1,956 kB` `VmRSS`, `156 kB` `Private_Dirty`), `0` CPU ticks (`2s` idle) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 4,460 kB`, `VmStk: 132 kB`, `utime=2 stime=1` unchanged across `2s` sleep) |
+| **`down-logd` Supervised QEMU Memory (`smaps_rollup` / `status`)** | `557 kB` `Pss` (`1,744 kB` `VmRSS`, `104 kB` `Private_Dirty`) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 2,960 kB`, `VmStk: 132 kB`) running under `down-svcmgr` (`588 KiB Pss` standalone in M3.3.1B) |
+| **`down-svcmgr` Stripped ARM64 Binary (Milestone 3.3.2B)** | `504,472` bytes (`492.6 KiB`) | `aarch64-linux-size`: `text=482361, data=17808, bss=256`; `NEEDED`: `libgcc_s.so.1`, `libc.so.6` |
+| **`down-svcmgr` Idle QEMU Memory & CPU (`smaps_rollup` / `/proc/<pid>/stat`)** | `800 kB` `Pss` (`2,000 kB` `VmRSS`, `160 kB` `Private_Dirty`), `0` CPU ticks (`2s` idle) | Measured live in QEMU (`Linux 6.18.7`, `Threads: 1`, `VmSize: 3,792 kB`, `VmStk: 132 kB`, `utime=1 stime=2` unchanged across `2s` sleep) |
 
 ## 2. Proposed Resource Budgets vs. Measured Progress
 
@@ -26,8 +26,8 @@ All aggregate/future daemon budgets below remain **design budgets (proposed, not
 | Component | Proposed Binary Size | Proposed RSS (`VmRSS` / `Pss`) | Proposed Idle CPU | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **`down-init`** (future PID 1) | `<= 400 KiB` | `<= 1.0 MiB` (`Pss`) | `0.0%` (blocked in `wait`/`epoll_wait`) | **Proposed (Not Measured)** |
-| **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Measured within target**: `496,280 B` binary, `788 kB Pss` (`1,956 kB VmRSS`), `0` CPU ticks in 2s QEMU idle check |
-| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & supervised `562 kB Pss` measured; future ring/rotation & long-window CPU **Not Measured** |
+| **`down-svcmgr`** | `<= 500 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (event-driven via `signalfd`/`epoll`) | **Measured within target**: `504,472 B` binary (`492.6 KiB`), `800 kB Pss` (`2,000 kB VmRSS`), `0` CPU ticks in 2s QEMU idle check |
+| **`down-logd`** (incl. future `128 KiB` ring) | `<= 450 KiB` | `<= 1.5 MiB` (`Pss`) | `< 0.1%` (quiet system) | Binary `299,656 B` & supervised `557 kB Pss` measured; future ring/rotation & long-window CPU **Not Measured** |
 | **`down-healthd`** (`10s` tick) | `<= 450 KiB` | `<= 1.2 MiB` (`Pss`) | `< 0.2%` averaged over 60s | **Proposed (Not Measured)** |
 | **Log Storage (`tmpfs` `/run/log`)** | N/A | `<= 512 KiB` hard cap (`2 x 256 KiB`) | N/A | **Proposed (Not Measured)** |
 | **Total Core Services Overhead** | `<= 1.8 MiB` flash | **`<= 6.0 MiB` total RAM (`Pss` + `tmpfs` logs)** | **`< 0.5%` aggregate idle CPU** | **Proposed (Not Measured)** |

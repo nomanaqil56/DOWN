@@ -20,8 +20,8 @@ use crate::manifest::{
 };
 use crate::notify::{LogForwarder, LogLevel, SendLogOutcome, bind_notify_receiver};
 use crate::process::{
-    self, EXEC_CONFIRM_TIMEOUT_MS, ExecConfirmOutcome, FINAL_DRAIN_CAP_BYTES, LaunchResult,
-    PIPE_READ_QUANTUM_BYTES, STOP_KILL_REAP_GRACE_MS,
+    self, EXEC_CONFIRM_TIMEOUT_MS, ExecConfirmOutcome, FINAL_DRAIN_CAP_BYTES, LaunchOptions,
+    LaunchResult, PIPE_READ_QUANTUM_BYTES, STOP_KILL_REAP_GRACE_MS,
 };
 use crate::state::{
     MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths, RuntimeStore,
@@ -276,6 +276,27 @@ impl DownSvcmgr {
         })
     }
 
+    /// Queues an `Inactive` or pre-exec `Stopped` unit with explicit `LaunchOptions`
+    /// and immediately evaluates dependency queues cleanly inside the event loop.
+    pub fn queue_with_launch_options(&mut self, service_id: &str, options: LaunchOptions) -> bool {
+        let Some(&idx) = self.unit_index.get(service_id) else {
+            return false;
+        };
+        if !matches!(
+            self.units[idx].state,
+            ServiceState::Inactive | ServiceState::Stopped
+        ) {
+            return false;
+        }
+        self.units[idx].pending_launch_options = options;
+        self.units[idx].state = ServiceState::Queued;
+        self.advance_queues(sys::monotonic_now_ms());
+        let _ = self
+            .timers
+            .sync_timerfd(&self.timerfd, sys::monotonic_now_ms());
+        true
+    }
+
     pub fn run(&mut self) -> Result<()> {
         let mut events = [EpollEvent::default(); 64];
         while !self.shutdown_complete {
@@ -525,11 +546,13 @@ impl DownSvcmgr {
     }
 
     fn launch_index(&mut self, idx: usize, now_ms: u64) {
-        let res = process::launch_unit(
+        let opts = std::mem::take(&mut self.units[idx].pending_launch_options);
+        let res = process::launch_unit_with_options(
             &mut self.units[idx],
             &self.store,
             &self.config.manifest_policy,
             self.devnull_fd.as_raw_fd(),
+            opts,
         );
         match res {
             LaunchResult::PendingExecConfirm => {
@@ -584,6 +607,19 @@ impl DownSvcmgr {
                 self.timers.schedule(
                     TimerTarget::ExecConfirm(idx),
                     now_ms + EXEC_CONFIRM_TIMEOUT_MS,
+                );
+            }
+            LaunchResult::PendingPreGateAbort { detail } => {
+                self.log_fwd.log_manager(LogLevel::Error, &detail, true);
+                if let Some(ref pfd) = self.units[idx].pidfd {
+                    let tok = TOKEN_UNIT_PIDFD_BASE + idx as u64;
+                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                self.timers.schedule(
+                    TimerTarget::StopKillReapTimeout(idx),
+                    now_ms + STOP_KILL_REAP_GRACE_MS,
                 );
             }
             LaunchResult::PreExecFailure { detail } => {
@@ -1109,10 +1145,12 @@ impl DownSvcmgr {
                         }
 
                         self.unregister_unit_pipe_tokens(idx);
+                        let timed_out_pre_gate = self.units[idx].pre_gate_abort_pending;
                         self.units[idx].clear_process_handles();
-                        if self.shutting_down {
+                        if self.shutting_down && !timed_out_pre_gate {
                             self.units[idx].state = ServiceState::Stopped;
                         } else {
+                            // Never delete `.meta` if child reap was never confirmed!
                             self.units[idx].state = ServiceState::Quarantined;
                             self.units[idx].quarantine_reason =
                                 QuarantineReason::ProcessTreeUnverifiedPhase1;
@@ -1863,6 +1901,11 @@ impl DownSvcmgr {
                         self.timers.schedule(
                             TimerTarget::RecoveryStopTimeout(pos),
                             now_ms + u.manifest.stop_timeout_ms,
+                        );
+                    } else if u.stop_sigkill_sent || u.pre_gate_abort_pending {
+                        self.timers.schedule(
+                            TimerTarget::StopKillReapTimeout(pos),
+                            now_ms + STOP_KILL_REAP_GRACE_MS,
                         );
                     } else {
                         self.timers.schedule(

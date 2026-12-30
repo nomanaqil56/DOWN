@@ -377,6 +377,7 @@ mod tests {
             group: "root".to_string(),
             uid: 0,
             gid: 0,
+            supplementary_gids: vec![0],
             managed_sockets: Vec::new(),
         }
     }

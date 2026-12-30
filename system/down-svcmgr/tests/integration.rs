@@ -1,6 +1,7 @@
 //! End-to-end integration tests for `down-svcmgr` event loop, supervision, IPC, and recovery.
 
 use std::fs::{self, Permissions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use down_runtime::ipc::{DEFAULT_MAX_MSG_BYTES, UnixDgramSocket, UnixSeqpacketStr
 use down_svcmgr::ipc::{FLAG_ERROR, RpcOp, decode_frame, encode_frame};
 use down_svcmgr::manager::{DownSvcmgr, ManagerConfig};
 use down_svcmgr::manifest::ManifestPolicy;
+use down_svcmgr::process::{LaunchOptions, open_dev_null};
 use down_svcmgr::state::{MetaPhase, MetaStatus, QuarantineReason, RuntimePaths, ServiceState};
-use down_svcmgr::sys;
+use down_svcmgr::sys::{self, FdSanitizeMode};
 
 /// Compiles one tiny standalone C helper binary once per test process (zero dependencies).
 fn helper_binary() -> &'static PathBuf {
@@ -156,7 +158,13 @@ impl EnvFx {
         let uid = sys::current_uid();
         let gid = sys::current_egid();
         fs::write(&passwd, format!("tester:x:{uid}:{gid}:test:/:/bin/sh\n")).unwrap();
-        fs::write(&group, format!("tester:x:{gid}:\n")).unwrap();
+        let mut group_lines = format!("tester:x:{gid}:tester\n");
+        for sg in sys::current_supplementary_groups().unwrap_or_default() {
+            if sg != gid {
+                group_lines.push_str(&format!("sup_{sg}:x:{sg}:tester\n"));
+            }
+        }
+        fs::write(&group, group_lines).unwrap();
 
         let helper = root.join("helper");
         fs::copy(helper_binary(), &helper).unwrap();
@@ -619,4 +627,125 @@ fn case_g_recycled_pid_never_signals_unrelated_process() {
 
     let _ = unrelated.kill();
     let _ = unrelated.wait();
+}
+
+#[test]
+fn manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort() {
+    let fx = EnvFx::new("highfd-async-abort");
+    fs::create_dir_all(&fx.paths.run_dir).unwrap();
+    let log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+    log_dgram.set_nonblocking(true).unwrap();
+
+    // Open a non-CLOEXEC descriptor strictly >= 1050 before starting the manager!
+    let devnull = open_dev_null().unwrap();
+    let high_fd = sys::dup_fd_no_cloexec_at(&devnull, 1050).unwrap();
+    let high_num = high_fd.as_raw_fd();
+    assert!(high_num >= 1050);
+
+    let fd_probe = fx.root.join("fd-probe.sh");
+    fs::write(
+        &fd_probe,
+        format!(
+            "#!/bin/sh\n\
+            exec 2>&1\n\
+            if [ -e \"/proc/$$/fd/{high_num}\" ]; then echo CHILD_SAW_FD_{high_num}; exit 9; fi\n\
+            echo HIGH_FD_{high_num}_CLOSED\n\
+            echo STDERR_PROBE >&2\n\
+            sleep 10\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fd_probe, Permissions::from_mode(0o755)).unwrap();
+
+    let abort_marker = fx.root.join("aborted-in-mgr-marker");
+    let abort_exec = fx.root.join("abort-svc.sh");
+    fs::write(
+        &abort_exec,
+        format!("#!/bin/sh\necho ran > '{}'\n", abort_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&abort_exec, Permissions::from_mode(0o755)).unwrap();
+
+    fx.write_unit(
+        "fd-svc",
+        &format!(
+            "SERVICE_ID=fd-svc\nEXEC={}\nUSER=tester\nREADINESS_MODE=none\nSTOP_TIMEOUT=500\n",
+            fd_probe.display()
+        ),
+    );
+    fx.write_unit(
+        "abort-svc",
+        &format!(
+            "SERVICE_ID=abort-svc\nEXEC={}\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            abort_exec.display()
+        ),
+    );
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+
+    // 1. Verify high FD >= 1050 is closed cleanly (ProcFdOnly fallback path too!) while logs & Ready work.
+    assert!(mgr.queue_with_launch_options(
+        "fd-svc",
+        LaunchOptions {
+            sanitize_mode: FdSanitizeMode::ProcFdOnly,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("fd-svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+
+    let mut log_capture = String::new();
+    let mut lbuf = [0u8; 1024];
+    for _ in 0..20 {
+        let _ = mgr.step_once(Some(Duration::from_millis(10)));
+        while let Ok(Some((n, _))) = log_dgram.recv_authenticated(&mut lbuf) {
+            log_capture.push_str(&String::from_utf8_lossy(&lbuf[..n]));
+            log_capture.push('\n');
+        }
+        if log_capture.contains(&format!("HIGH_FD_{high_num}_CLOSED")) {
+            break;
+        }
+    }
+    assert!(
+        log_capture.contains(&format!("HIGH_FD_{high_num}_CLOSED")),
+        "expected stdout confirmation after high FD close, got: {log_capture:?}"
+    );
+    assert!(!log_capture.contains(&format!("CHILD_SAW_FD_{high_num}")));
+
+    // 2. Inject pre-gate metadata failure inside live DownSvcmgr:
+    //    must not sleep, must stay responsive to PING immediately, and must clean .meta asynchronously upon reap.
+    let t0 = Instant::now();
+    assert!(mgr.queue_with_launch_options(
+        "abort-svc",
+        LaunchOptions {
+            sanitize_mode: FdSanitizeMode::CloseRangeThenProcFd,
+            simulate_pre_gate_meta_fail: true,
+            simulate_gate_write_fail: false,
+            skip_sync_reap_probe: true,
+        },
+    ));
+    assert!(
+        t0.elapsed() < Duration::from_millis(25),
+        "queue_with_launch_options blocked for {:?}",
+        t0.elapsed()
+    );
+    let (fp, pong) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Ping, "");
+    assert_eq!(fp, 0);
+    assert!(pong.contains("OK=1"));
+
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("abort-svc")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
+    assert!(!fx.paths.state_dir.join("abort-svc.meta").exists());
+    assert!(!abort_marker.exists());
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+    drop(high_fd);
 }

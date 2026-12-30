@@ -10,19 +10,41 @@ use crate::manifest::{ManifestPolicy, ReadinessMode, RestartPolicy, verify_exec_
 use crate::state::{
     MetaPhase, QuarantineReason, RuntimeStore, ServiceState, StateMetaRecord, UnitSlot,
 };
-use crate::sys::{self, ExitDisposition, O_CLOEXEC, O_RDWR, SIGKILL, SIGTERM};
+use crate::sys::{self, ExitDisposition, FdSanitizeMode, O_CLOEXEC, O_RDWR, SIGKILL, SIGTERM};
 
 pub const EXEC_CONFIRM_TIMEOUT_MS: u64 = 2_000;
 pub const STOP_KILL_REAP_GRACE_MS: u64 = 1_000;
 pub const PIPE_READ_QUANTUM_BYTES: usize = 4 * 1024;
 pub const FINAL_DRAIN_CAP_BYTES: usize = 16 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub sanitize_mode: FdSanitizeMode,
+    pub simulate_pre_gate_meta_fail: bool,
+    pub simulate_gate_write_fail: bool,
+    pub skip_sync_reap_probe: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            sanitize_mode: FdSanitizeMode::CloseRangeThenProcFd,
+            simulate_pre_gate_meta_fail: false,
+            simulate_gate_write_fail: false,
+            skip_sync_reap_probe: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchResult {
     /// Child spawned, `PHASE=forked` committed on disk, and `'G'` sent over `gate_pipe`.
     /// Caller must register `exec_rd`, `stdout_rd`, `stderr_rd` in `Epoll` and arm `EXEC_CONFIRM_TIMEOUT_MS`.
     PendingExecConfirm,
-    /// Failed before `execve()` ran (pre-launch validation, pre-fork meta error, or pre-'G' abort).
+    /// Pre-gate abort initiated asynchronously (gate closed + SIGKILL sent);
+    /// caller must monitor `pidfd` / `SIGCHLD` + bounded reap timer and retain `.meta` until confirmed exit.
+    PendingPreGateAbort { detail: String },
+    /// Failed before `execve()` ran (pre-launch validation, pre-fork meta error, or pre-'G' child confirmed reaped).
     PreExecFailure { detail: String },
     /// Failed closed before spawning due to existing unowned `MANAGED_SOCKET` or `.meta` conflict.
     Quarantined {
@@ -65,6 +87,17 @@ pub fn launch_unit(
     store: &RuntimeStore,
     policy: &ManifestPolicy,
     devnull_fd: RawFd,
+) -> LaunchResult {
+    launch_unit_with_options(unit, store, policy, devnull_fd, LaunchOptions::default())
+}
+
+/// Configurable internal launcher supporting deterministic fault-injection testing of sanitization and pre-gate abort.
+pub fn launch_unit_with_options(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    policy: &ManifestPolicy,
+    devnull_fd: RawFd,
+    options: LaunchOptions,
 ) -> LaunchResult {
     if let Err(err) = verify_exec_file(&unit.manifest.exec, policy.trusted_exec_uid, true) {
         unit.state = ServiceState::Failed;
@@ -168,13 +201,35 @@ pub fn launch_unit(
         return abort_pre_fork(unit, store, "fcntl(O_NONBLOCK) on parent read ends failed");
     }
 
+    if unit.manifest.supplementary_gids.is_empty() {
+        unit.state = ServiceState::Failed;
+        unit.execution_may_have_occurred = false;
+        return LaunchResult::PreExecFailure {
+            detail: format!(
+                "group-resolution missing for '{}': refusing launch without supplementary groups",
+                unit.manifest.service_id
+            ),
+        };
+    }
+
     let cur_euid = sys::current_euid();
     let cur_egid = sys::current_egid();
-    let drop_privs = if cur_euid == 0 {
-        unit.manifest.uid != 0 || unit.manifest.gid != 0
+    let apply_credentials = if cur_euid == 0 {
+        // Privileged root manager MUST always apply setgroups -> setgid -> setuid (even for uid=0)
+        // so inherited root groups cannot leak.
+        true
     } else {
-        unit.manifest.uid != cur_euid || unit.manifest.gid != cur_egid
+        let Ok(mut cur_sup) = sys::current_supplementary_groups() else {
+            return abort_pre_fork(unit, store, "cannot read caller supplementary groups");
+        };
+        cur_sup.sort_unstable();
+        cur_sup.dedup();
+        unit.manifest.uid != cur_euid
+            || unit.manifest.gid != cur_egid
+            || unit.manifest.supplementary_gids != cur_sup
     };
+    let sup_groups_ptr = unit.manifest.supplementary_gids.as_ptr();
+    let sup_groups_len = unit.manifest.supplementary_gids.len();
 
     let child_pid = match sys::fork_process() {
         Ok(Some(pid)) => pid,
@@ -183,7 +238,7 @@ pub fn launch_unit(
             drop(stderr_rd);
             drop(exec_rd);
             drop(gate_wr);
-            // SAFETY: Single-threaded parent; `prepared` buffers remain valid up to `execve`.
+            // SAFETY: Single-threaded parent; `prepared` & `unit.manifest.supplementary_gids` remain valid until `execve`.
             unsafe {
                 sys::child_exec_trampoline(
                     store.mgr_pid,
@@ -194,7 +249,10 @@ pub fn launch_unit(
                     gate_rd.as_raw_fd(),
                     unit.manifest.uid,
                     unit.manifest.gid,
-                    drop_privs,
+                    apply_credentials,
+                    sup_groups_ptr,
+                    sup_groups_len,
+                    options.sanitize_mode,
                     prepared.exec_cstr.as_ptr().cast::<u8>(),
                     prepared.argv_ptrs.as_ptr(),
                     prepared.envp_ptrs.as_ptr(),
@@ -224,6 +282,7 @@ pub fn launch_unit(
             pidfd,
             gate_wr,
             "failed reading child /proc/<pid>/stat starttime prior to gate release",
+            options.skip_sync_reap_probe,
         );
     };
 
@@ -234,18 +293,32 @@ pub fn launch_unit(
         starttime: Some(starttime),
         ..launching_rec
     };
-    if let Err(err) = store.write_meta_atomic(&forked_rec) {
+    if let Err(err) = write_forked_res(options.simulate_pre_gate_meta_fail, || {
+        store.write_meta_atomic(&forked_rec)
+    }) {
         return abort_pre_gate_child(
             unit,
             store,
             child_pid,
             pidfd,
             gate_wr,
-            &format!("failed persisting PHASE=forked before gate release: {err}"),
+            &err,
+            options.skip_sync_reap_probe,
         );
     }
 
     // Release 1-byte `'G'` gate to allow child `execve()`.
+    if options.simulate_gate_write_fail {
+        return abort_pre_gate_child(
+            unit,
+            store,
+            child_pid,
+            pidfd,
+            gate_wr,
+            "simulated gate_pipe release failure before execve",
+            options.skip_sync_reap_probe,
+        );
+    }
     if let Err(err) = sys::write_all_raw(gate_wr.as_raw_fd(), b"G") {
         return abort_pre_gate_child(
             unit,
@@ -254,6 +327,7 @@ pub fn launch_unit(
             pidfd,
             gate_wr,
             &format!("failed writing gate_pipe release byte: {err}"),
+            options.skip_sync_reap_probe,
         );
     }
     drop(gate_wr);
@@ -266,6 +340,7 @@ pub fn launch_unit(
     unit.execution_may_have_occurred = true;
     unit.exec_eof_observed = false;
     unit.exec_timeout_triggered = false;
+    unit.pre_gate_abort_pending = false;
     unit.stop_sigkill_sent = false;
     unit.exec_errno_len = 0;
     unit.exec_errno_buf = [0; 4];
@@ -296,6 +371,18 @@ fn abort_pre_fork(unit: &mut UnitSlot, store: &RuntimeStore, reason: &str) -> La
     }
 }
 
+fn write_forked_res(
+    simulate_fail: bool,
+    write_fn: impl FnOnce() -> down_runtime::error::Result<()>,
+) -> Result<(), String> {
+    if simulate_fail {
+        return Err(
+            "simulated PHASE=forked .meta persistence failure before gate release".to_string(),
+        );
+    }
+    write_fn().map_err(|err| format!("failed persisting PHASE=forked before gate release: {err}"))
+}
+
 fn abort_pre_gate_child(
     unit: &mut UnitSlot,
     store: &RuntimeStore,
@@ -303,23 +390,37 @@ fn abort_pre_gate_child(
     pidfd: Option<OwnedFd>,
     gate_wr: OwnedFd,
     reason: &str,
+    skip_sync_reap_probe: bool,
 ) -> LaunchResult {
+    // Close gate first so trampoline cannot enter execve() even if signaled slightly later.
     drop(gate_wr);
     if let Some(ref pfd) = pidfd {
         let _ = sys::pidfd_send_signal(pfd, SIGKILL);
     } else {
         let _ = sys::kill_raw(child_pid, SIGKILL);
     }
-    // Brief bounded reap of the un-exec'd trampoline child before leaving `launch_unit`.
-    for _ in 0..50 {
-        match sys::waitpid_nohang(child_pid) {
-            Ok(Some(_)) => break,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            Err(_) => break,
-        }
+    unit.execution_may_have_occurred = false;
+
+    // Single nonblocking probe unless test requests deterministic async handoff;
+    // never sleep or block waiting for child exit.
+    if !skip_sync_reap_probe && matches!(sys::waitpid_nohang(child_pid), Ok(Some(_))) {
+        unit.pre_gate_abort_pending = false;
+        unit.clear_process_handles();
+        return abort_pre_fork(unit, store, reason);
     }
-    unit.clear_process_handles();
-    abort_pre_fork(unit, store, reason)
+
+    unit.exec_rd = None;
+    unit.stdout_rd = None;
+    unit.stderr_rd = None;
+    unit.pid = Some(child_pid);
+    unit.pgid = Some(child_pid);
+    unit.pidfd = pidfd;
+    unit.stop_sigkill_sent = true;
+    unit.pre_gate_abort_pending = true;
+    unit.state = ServiceState::Stopping;
+    LaunchResult::PendingPreGateAbort {
+        detail: reason.to_string(),
+    }
 }
 
 /// Drains `exec_rd` nonblocking up to 4 bytes without closing it until EOF/terminal state.
@@ -515,6 +616,34 @@ pub fn classify_reaped_exit(
     now_ms: u64,
 ) -> (ServiceState, Option<String>) {
     unit.last_exit = Some(disp);
+    let was_pre_gate_abort = unit.pre_gate_abort_pending;
+
+    if was_pre_gate_abort {
+        // Confirmed pre-gate termination: execution is known never to have occurred.
+        // Check MANAGED_SOCKET == ENOENT before removing `.meta`.
+        unit.execution_may_have_occurred = false;
+        unit.clear_process_handles();
+        if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
+            unit.state = ServiceState::Quarantined;
+            unit.quarantine_reason = QuarantineReason::UnownedManagedSocket;
+            return (
+                ServiceState::Quarantined,
+                Some(format!(
+                    "[UNOWNED_MANAGED_SOCKET] pre-gate abort reap found existing socket '{sock}'"
+                )),
+            );
+        }
+        let _ = store.remove_meta_if_present(&unit.manifest.service_id);
+        unit.meta_retained = false;
+        if shutting_down {
+            unit.state = ServiceState::Stopped;
+            return (
+                ServiceState::Stopped,
+                Some("pre-gate aborted child reaped cleanly during shutdown".to_string()),
+            );
+        }
+        return transition_pre_exec_failure(unit, 125 /* ECANCELED */, now_ms);
+    }
 
     if shutting_down {
         // Ordinary SHUTDOWN: retain uncertain post-exec .meta/sockets untouched until tmpfs clears on reboot.
@@ -751,6 +880,12 @@ mod tests {
         ) -> ServiceManifest {
             let uid = sys::current_uid();
             let gid = sys::current_egid();
+            let mut sup = sys::current_supplementary_groups().unwrap_or_default();
+            if !sup.contains(&gid) {
+                sup.push(gid);
+            }
+            sup.sort_unstable();
+            sup.dedup();
             ServiceManifest {
                 service_id: id.into(),
                 exec: exec.to_string_lossy().into_owned(),
@@ -769,6 +904,7 @@ mod tests {
                 group: "tester".into(),
                 uid,
                 gid,
+                supplementary_gids: sup,
                 managed_sockets: sockets.iter().map(|s| s.to_string()).collect(),
             }
         }
@@ -968,5 +1104,267 @@ mod tests {
             }
         ));
         assert!(sock_path.exists());
+    }
+
+    #[test]
+    fn closes_inherited_fds_above_1023_via_close_range_and_proc_fallback_and_fails_on_error() {
+        let fx = SubprocFx::new("high-fds");
+        // Open real non-CLOEXEC inherited FD >= 1050 in the parent!
+        let high_fd = sys::dup_fd_no_cloexec_at(&fx.devnull, 1050).unwrap();
+        let high_num = high_fd.as_raw_fd();
+        assert!(high_num >= 1050);
+
+        let marker = fx.root.join("should-never-exist");
+        let check_script = fx.make_exec(
+            "check_high_fd.sh",
+            &format!(
+                "#!/bin/sh\n\
+                if [ -e \"/proc/$$/fd/{high_num}\" ]; then echo LEAKED_FD_{high_num}; else echo CLEAN_FD_{high_num}; fi\n\
+                echo ERR_OK >&2\n\
+                sleep 1\n"
+            ),
+        );
+        let touch_script = fx.make_exec(
+            "touch_fail.sh",
+            &format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+        );
+
+        // 1. Default close_range closes FD >= 1050 and preserves stdout/stderr & exec confirmation.
+        for mode in [
+            FdSanitizeMode::CloseRangeThenProcFd,
+            FdSanitizeMode::ProcFdOnly,
+        ] {
+            let mut unit = UnitSlot::new(fx.manifest("svc-fd", &check_script, &[], &[]));
+            let res = launch_unit_with_options(
+                &mut unit,
+                &fx.store,
+                &fx.policy,
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    sanitize_mode: mode,
+                    ..LaunchOptions::default()
+                },
+            );
+            assert_eq!(res, LaunchResult::PendingExecConfirm);
+
+            let mut confirmed = ExecConfirmOutcome::StillPending;
+            for _ in 0..100 {
+                confirmed = handle_exec_pipe_ready(&mut unit, &fx.store, 100);
+                if confirmed != ExecConfirmOutcome::StillPending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(confirmed, ExecConfirmOutcome::ConfirmedRunning);
+
+            let mut buf = [0u8; 256];
+            let mut out_text = String::new();
+            let mut err_text = String::new();
+            for _ in 0..50 {
+                if let Some(ref fd) = unit.stdout_rd
+                    && let Ok(Some(n)) = sys::read_nonblocking(fd.as_raw_fd(), &mut buf)
+                    && n > 0
+                {
+                    out_text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                if let Some(ref fd) = unit.stderr_rd
+                    && let Ok(Some(n)) = sys::read_nonblocking(fd.as_raw_fd(), &mut buf)
+                    && n > 0
+                {
+                    err_text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                if out_text.contains(&format!("CLEAN_FD_{high_num}")) && err_text.contains("ERR_OK")
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                out_text.contains(&format!("CLEAN_FD_{high_num}")),
+                "mode={mode:?} out={out_text:?}"
+            );
+            assert!(
+                err_text.contains("ERR_OK"),
+                "mode={mode:?} err={err_text:?}"
+            );
+
+            signal_unit_kill(&mut unit);
+            let pid = unit.pid.unwrap();
+            for _ in 0..100 {
+                if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                    let _ = classify_reaped_exit(&mut unit, &fx.store, disp, false, None, 200);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fx.store.remove_meta_if_present("svc-fd").unwrap();
+            unit.meta_retained = false;
+            unit.quarantine_reason = QuarantineReason::None;
+            unit.execution_may_have_occurred = false;
+        }
+
+        // 2. Simulated sanitization failure fails closed over exec_pipe (ENOSYS=38), never executes target!
+        let mut fail_unit = UnitSlot::new(fx.manifest("svc-fdfail", &touch_script, &[], &[]));
+        assert_eq!(
+            launch_unit_with_options(
+                &mut fail_unit,
+                &fx.store,
+                &fx.policy,
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    sanitize_mode: FdSanitizeMode::FailSimulated,
+                    ..LaunchOptions::default()
+                },
+            ),
+            LaunchResult::PendingExecConfirm
+        );
+        let mut outcome = ExecConfirmOutcome::StillPending;
+        for _ in 0..100 {
+            outcome = handle_exec_pipe_ready(&mut fail_unit, &fx.store, 300);
+            if outcome != ExecConfirmOutcome::StillPending {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            outcome,
+            ExecConfirmOutcome::ConfirmedPreExecErrno { errno: 38 }
+        );
+        assert!(!marker.exists());
+        let pid = fail_unit.pid.unwrap();
+        for _ in 0..100 {
+            if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                let _ = classify_reaped_exit(&mut fail_unit, &fx.store, disp, false, Some(38), 350);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(high_fd);
+    }
+
+    #[test]
+    fn refuses_empty_or_mismatched_supplementary_groups_preventing_bypass() {
+        let fx = SubprocFx::new("groups-guard");
+        let marker = fx.root.join("priv-bypass-marker");
+        let exec = fx.make_exec(
+            "touch.sh",
+            &format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+        );
+
+        // 1. Empty supplementary_gids fails before fork().
+        let mut empty_unit = UnitSlot::new(fx.manifest("no-groups", &exec, &[], &[]));
+        empty_unit.manifest.supplementary_gids.clear();
+        assert!(matches!(
+            launch_unit(
+                &mut empty_unit,
+                &fx.store,
+                &fx.policy,
+                fx.devnull.as_raw_fd()
+            ),
+            LaunchResult::PreExecFailure { .. }
+        ));
+        assert!(!marker.exists());
+
+        // 2. Mismatched supplementary_gids refuses bypass (runs setgroups -> EPERM when non-root).
+        if sys::current_euid() != 0 {
+            let mut mismatch_unit = UnitSlot::new(fx.manifest("bad-groups", &exec, &[], &[]));
+            mismatch_unit.manifest.supplementary_gids.push(999_991);
+            assert_eq!(
+                launch_unit(
+                    &mut mismatch_unit,
+                    &fx.store,
+                    &fx.policy,
+                    fx.devnull.as_raw_fd()
+                ),
+                LaunchResult::PendingExecConfirm
+            );
+            let mut outcome = ExecConfirmOutcome::StillPending;
+            for _ in 0..100 {
+                outcome = handle_exec_pipe_ready(&mut mismatch_unit, &fx.store, 100);
+                if outcome != ExecConfirmOutcome::StillPending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                outcome,
+                ExecConfirmOutcome::ConfirmedPreExecErrno {
+                    errno: 1 /* EPERM */
+                }
+            );
+            assert!(!marker.exists());
+            let pid = mismatch_unit.pid.unwrap();
+            for _ in 0..100 {
+                if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                    let _ = classify_reaped_exit(
+                        &mut mismatch_unit,
+                        &fx.store,
+                        disp,
+                        false,
+                        Some(1),
+                        120,
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn pre_gate_abort_returns_without_sleeping_and_retains_meta_until_confirmed_reap() {
+        let fx = SubprocFx::new("async-abort");
+        let marker = fx.root.join("aborted-exec-marker");
+        let exec = fx.make_exec(
+            "marker.sh",
+            &format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+        );
+
+        for (name, meta_fail, gate_fail) in
+            [("abort-meta", true, false), ("abort-gate", false, true)]
+        {
+            let mut unit = UnitSlot::new(fx.manifest(name, &exec, &[], &[]));
+            let t0 = std::time::Instant::now();
+            let res = launch_unit_with_options(
+                &mut unit,
+                &fx.store,
+                &fx.policy,
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    sanitize_mode: FdSanitizeMode::CloseRangeThenProcFd,
+                    simulate_pre_gate_meta_fail: meta_fail,
+                    simulate_gate_write_fail: gate_fail,
+                    skip_sync_reap_probe: true,
+                },
+            );
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(25),
+                "pre-gate abort blocked for {elapsed:?}"
+            );
+            assert!(matches!(res, LaunchResult::PendingPreGateAbort { .. }));
+            assert_eq!(unit.state, ServiceState::Stopping);
+            assert!(unit.pre_gate_abort_pending);
+            assert!(!unit.execution_may_have_occurred);
+            // `.meta` MUST NOT be deleted before confirmed child termination!
+            assert!(matches!(fx.store.meta_status(name), MetaStatus::Valid(_)));
+
+            let pid = unit.pid.unwrap();
+            let mut disp = None;
+            for _ in 0..100 {
+                if let Ok(Some((_, d))) = sys::waitpid_nohang(pid) {
+                    disp = Some(d);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (st, _) =
+                classify_reaped_exit(&mut unit, &fx.store, disp.unwrap(), false, None, 100);
+            assert_eq!(st, ServiceState::Restarting);
+            assert!(!unit.pre_gate_abort_pending);
+            // `.meta` deleted cleanly AFTER confirmed pre-gate termination!
+            assert_eq!(fx.store.meta_status(name), MetaStatus::Absent);
+            assert!(!marker.exists(), "aborted child must never execute binary");
+        }
     }
 }

@@ -2,6 +2,17 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.2B Review Corrections] - 2026-12-30
+
+### Fixed
+- **Complete Child FD Sanitization Above 1023 ([`system/down-svcmgr/src/sys.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/sys.rs))**: Replaced the bounded `4..1024` fallback loop inside `child_exec_trampoline()` with a zero-heap `/proc/self/fd` (`SYS_getdents64` + `lseek`) sweep when `SYS_close_range(4, UINT_MAX, 0)` fails, failing closed via `exec_pipe` (`FD 3`) rather than executing with leaked descriptors if cleanup cannot be guaranteed.
+- **Pre-Resolved Supplementary Group Handling ([`manifest.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/manifest.rs), [`process.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/process.rs), [`sys.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/sys.rs))**: Replaced `setgroups(0, NULL)` with parent-side `/etc/passwd` + `/etc/group` supplementary group resolution (including selected primary GID, strict validation failing closed on corrupt group entries or `> 64` groups), always normalized pre-`execve` via `setgroups -> setgid -> setuid` when running as root (`uid=0`) or whenever any credential differs from caller.
+- **Asynchronous Non-Blocking Pre-Gate Child Abort ([`process.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/process.rs), [`state.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/state.rs), [`manager.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/manager.rs))**: Removed the `50 x 1ms` `std::thread::sleep` loop from `abort_pre_gate_child()`, handing un-reaped pre-gate kills off cleanly as `LaunchResult::PendingPreGateAbort` (`Stopping` + `pre_gate_abort_pending`) monitored via `pidfd`/`SIGCHLD` + bounded kill-reap timeout while retaining `.meta` until confirmed exit.
+
+### Verified
+- **Host Workspace**: `72/72` tests passing (`RUSTFLAGS="-D warnings"`, `26` `down-runtime`, `12` `down-logd`, `2` `down-info`, `25` `down-svcmgr` lib + `7` [`integration.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/tests/integration.rs)), plus [`tests/verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh) (`5/5`) and [`tests/verify-milestone-3.3.2B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.2B.sh) (`5/5`).
+- **QEMU ARM64 (`Linux 6.18.7`)**: Rebuilt `rootfs.ext4` (`504,472` B stripped `down-svcmgr`), verified `down-svcmgr` (`Threads: 1`, `Pss: 800 kB`, `VmRSS: 2,000 kB`, `Private_Dirty: 160 kB`, `0` CPU ticks across 2s idle), supervised `down-logd` (`Pss: 557 kB`, `VmRSS: 1,744 kB`, `Groups: 0 10`), `nobody`/`netdev` (`Groups: 82`), `nobody2`/`netdev` multi-group (`id -G` == `82 28 29`, zero root group leak), quarantine/reset rules, and clean `poweroff`.
+
 ## [Milestone 3.3.2B] - 2026-12-30
 
 ### Added

@@ -13,6 +13,7 @@ use down_runtime::error::{DownError, Result};
 use down_runtime::sysinfo::read_proc_starttime;
 
 use crate::manifest::{MAX_SERVICE_ID_LEN, ServiceManifest, validate_service_id};
+use crate::process::LaunchOptions;
 use crate::sys::{
     self, ExitDisposition, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY,
@@ -404,7 +405,9 @@ pub struct UnitSlot {
     pub execution_may_have_occurred: bool,
     pub exec_eof_observed: bool,
     pub exec_timeout_triggered: bool,
+    pub pre_gate_abort_pending: bool,
     pub stop_sigkill_sent: bool,
+    pub pending_launch_options: LaunchOptions,
     pub exec_errno_buf: [u8; 4],
     pub exec_errno_len: usize,
     pub exec_rd: Option<OwnedFd>,
@@ -438,7 +441,9 @@ impl UnitSlot {
             execution_may_have_occurred: false,
             exec_eof_observed: false,
             exec_timeout_triggered: false,
+            pre_gate_abort_pending: false,
             stop_sigkill_sent: false,
+            pending_launch_options: LaunchOptions::default(),
             exec_errno_buf: [0; 4],
             exec_errno_len: 0,
             exec_rd: None,
@@ -461,6 +466,7 @@ impl UnitSlot {
         self.pgid = None;
         self.starttime = None;
         self.exec_eof_observed = false;
+        self.pre_gate_abort_pending = false;
         self.exec_errno_len = 0;
         self.exec_errno_buf = [0; 4];
         self.ready_since_ms = None;
@@ -925,6 +931,7 @@ mod tests {
             group: "root".to_string(),
             uid: 0,
             gid: 0,
+            supplementary_gids: vec![0],
             managed_sockets: sockets.iter().map(|s| s.to_string()).collect(),
         }
     }

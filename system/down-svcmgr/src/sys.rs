@@ -35,6 +35,7 @@ pub const O_NOFOLLOW: c_int = 0o400_000;
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: c_int = 0o100_000;
 
+pub const F_DUPFD: c_int = 0;
 pub const F_GETFD: c_int = 1;
 pub const F_SETFD: c_int = 2;
 pub const FD_CLOEXEC: c_int = 1;
@@ -59,7 +60,19 @@ pub const SYS_PIDFD_SEND_SIGNAL: isize = 424;
 pub const SYS_PIDFD_OPEN: isize = 434;
 pub const SYS_CLOSE_RANGE: isize = 436;
 
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS64: isize = 217;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_GETDENTS64: isize = 61;
+
 pub const CLOCK_MONOTONIC: c_int = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdSanitizeMode {
+    CloseRangeThenProcFd,
+    ProcFdOnly,
+    FailSimulated,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -108,6 +121,8 @@ unsafe extern "C" {
     fn waitpid(pid: pid_t, wstatus: *mut c_int, options: c_int) -> pid_t;
     fn kill(pid: pid_t, sig: c_int) -> c_int;
     fn fsync(fd: c_int) -> c_int;
+    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+    fn getgroups(size: c_int, list: *mut gid_t) -> c_int;
     fn chdir(path: *const u8) -> c_int;
     fn sigemptyset(set: *mut SigSet) -> c_int;
     fn pthread_sigmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
@@ -395,6 +410,35 @@ pub fn current_egid() -> u32 {
     unsafe { getegid() }
 }
 
+pub fn current_supplementary_groups() -> io::Result<Vec<u32>> {
+    // SAFETY: Querying size `0` does not dereference `null_mut`.
+    let n = unsafe { getgroups(0, core::ptr::null_mut()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut gids = vec![0u32; n as usize];
+    // SAFETY: `gids` holds `n` writable `gid_t` slots.
+    let actual = unsafe { getgroups(n, gids.as_mut_ptr()) };
+    if actual < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    gids.truncate(actual as usize);
+    Ok(gids)
+}
+
+pub fn dup_fd_no_cloexec_at(fd: &impl AsRawFd, min_fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD` allocates the lowest free FD `>= min_fd` without `FD_CLOEXEC`.
+    let raw = unsafe { fcntl(fd.as_raw_fd(), F_DUPFD, min_fd) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh owned FD.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 pub fn swap_umask(new_mask: mode_t) -> mode_t {
     // SAFETY: `umask` sets process mask atomically and returns previous mask.
     unsafe { umask(new_mask) }
@@ -431,6 +475,9 @@ pub unsafe fn child_exec_trampoline(
     uid: u32,
     gid: u32,
     drop_privs: bool,
+    sup_groups_ptr: *const gid_t,
+    sup_groups_len: usize,
+    sanitize_mode: FdSanitizeMode,
     exec_cstr_ptr: *const u8,
     argv_ptrs: *const *const u8,
     envp_ptrs: *const *const u8,
@@ -493,16 +540,17 @@ pub unsafe fn child_exec_trampoline(
             report_errno_and_exit(3, if err > 0 { err } else { 9 });
         }
 
-        if syscall(SYS_CLOSE_RANGE, 4usize, u32::MAX as usize, 0usize) != 0 {
-            for fd in 4..1024 {
-                let _ = close(fd);
-            }
+        if let Err(err) = sanitize_fds_above_three(sanitize_mode) {
+            report_errno_and_exit(3, if err > 0 { err } else { 38 });
         }
 
         let _ = chdir(b"/\0".as_ptr());
 
         if drop_privs {
-            if setgroups(0, core::ptr::null()) != 0 {
+            if sup_groups_len == 0 || sup_groups_ptr.is_null() {
+                report_errno_and_exit(3, 22 /* EINVAL */);
+            }
+            if setgroups(sup_groups_len, sup_groups_ptr) != 0 {
                 let err = last_errno();
                 report_errno_and_exit(3, if err > 0 { err } else { 1 });
             }
@@ -519,6 +567,158 @@ pub unsafe fn child_exec_trampoline(
         execve(exec_cstr_ptr, argv_ptrs, envp_ptrs);
         let err = last_errno();
         report_errno_and_exit(3, if err > 0 { err } else { 2 });
+    }
+}
+
+unsafe fn sanitize_fds_above_three(mode: FdSanitizeMode) -> Result<(), i32> {
+    match mode {
+        FdSanitizeMode::CloseRangeThenProcFd => {
+            if unsafe { syscall(SYS_CLOSE_RANGE, 4usize, u32::MAX as usize, 0usize) } == 0 {
+                Ok(())
+            } else {
+                unsafe { close_fds_from_proc_self_fd(4) }
+            }
+        }
+        FdSanitizeMode::ProcFdOnly => unsafe { close_fds_from_proc_self_fd(4) },
+        FdSanitizeMode::FailSimulated => Err(38 /* ENOSYS */),
+    }
+}
+
+/// Closes every open FD `>= min_fd` using `/proc/self/fd` and `SYS_getdents64` with zero heap allocation.
+/// Fails closed if `/proc/self/fd` cannot be read reliably.
+unsafe fn close_fds_from_proc_self_fd(min_fd: RawFd) -> Result<(), i32> {
+    let dir_fd = unsafe {
+        openat(
+            AT_FDCWD,
+            b"/proc/self/fd\0".as_ptr(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            0,
+        )
+    };
+    if dir_fd < 0 {
+        let err = last_errno();
+        return Err(if err > 0 { err } else { 2 });
+    }
+
+    let mut buf = [0u8; 2048];
+    let mut batch = [0i32; 128];
+
+    loop {
+        let mut closed_any = false;
+        loop {
+            let n = unsafe {
+                syscall(
+                    SYS_GETDENTS64,
+                    dir_fd as isize,
+                    buf.as_mut_ptr() as isize,
+                    buf.len() as isize,
+                )
+            };
+            if n < 0 {
+                let err = last_errno();
+                if err == 4
+                /* EINTR */
+                {
+                    continue;
+                }
+                let _ = unsafe { close(dir_fd) };
+                return Err(if err > 0 { err } else { 5 });
+            }
+            let total = n as usize;
+            if total == 0 {
+                break;
+            }
+
+            let mut off = 0usize;
+            let mut batch_len = 0usize;
+            while off < total {
+                if off + 20 > total {
+                    let _ = unsafe { close(dir_fd) };
+                    return Err(5 /* EIO */);
+                }
+                let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                if reclen < 20 || off + reclen > total {
+                    let _ = unsafe { close(dir_fd) };
+                    return Err(5 /* EIO */);
+                }
+                let name_bytes = &buf[off + 19..off + reclen];
+                let nul_pos = name_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_bytes.len());
+                let entry_name = &name_bytes[..nul_pos];
+                if let Some(fd) = parse_positive_fd_name(entry_name)
+                    && fd >= min_fd
+                    && fd != dir_fd
+                {
+                    batch[batch_len] = fd;
+                    batch_len += 1;
+                    if batch_len == batch.len() {
+                        for &target in &batch[..batch_len] {
+                            let _ = unsafe { close(target) };
+                        }
+                        closed_any = true;
+                        batch_len = 0;
+                    }
+                }
+                off += reclen;
+            }
+
+            for &target in &batch[..batch_len] {
+                let _ = unsafe { close(target) };
+            }
+            if batch_len > 0 {
+                closed_any = true;
+            }
+        }
+
+        if !closed_any {
+            break;
+        }
+        if unsafe {
+            lseek(dir_fd, 0, 0 /* SEEK_SET */)
+        } < 0
+        {
+            let err = last_errno();
+            let _ = unsafe { close(dir_fd) };
+            return Err(if err > 0 { err } else { 5 });
+        }
+    }
+
+    let _ = unsafe { close(dir_fd) };
+    Ok(())
+}
+
+fn parse_positive_fd_name(name: &[u8]) -> Option<RawFd> {
+    if name.is_empty() || name == b"." || name == b".." {
+        return None;
+    }
+    let mut val: i32 = 0;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    }
+    Some(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_fd_entry_names_and_reads_caller_groups() {
+        assert_eq!(parse_positive_fd_name(b"0"), Some(0));
+        assert_eq!(parse_positive_fd_name(b"1050"), Some(1050));
+        assert_eq!(parse_positive_fd_name(b"65535"), Some(65535));
+        assert_eq!(parse_positive_fd_name(b"."), None);
+        assert_eq!(parse_positive_fd_name(b".."), None);
+        assert_eq!(parse_positive_fd_name(b""), None);
+        assert_eq!(parse_positive_fd_name(b"abc"), None);
+
+        let g = current_supplementary_groups().unwrap();
+        assert!(!g.is_empty());
     }
 }
 

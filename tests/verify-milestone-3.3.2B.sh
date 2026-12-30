@@ -26,12 +26,25 @@ echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep chec
 (
     cd "${PROJECT_ROOT}"
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
-    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1
+    TEST_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1)"
+    echo "${TEST_OUT}"
+    for req_test in \
+        closes_inherited_fds_above_1023_via_close_range_and_proc_fallback_and_fails_on_error \
+        resolves_supplementary_groups_without_root_leak_and_rejects_bad_group_db \
+        refuses_empty_or_mismatched_supplementary_groups_preventing_bypass \
+        pre_gate_abort_returns_without_sleeping_and_retains_meta_until_confirmed_reap \
+        manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort; do
+        echo "${TEST_OUT}" | grep -q "test .*${req_test} \.\.\. ok" || fail "Missing or failed regression test: ${req_test}"
+    done
+    for src_rs in "${PROJECT_ROOT}/system/down-svcmgr/src/"*.rs; do
+        PROD_CODE="$(awk '/^#\[cfg\(test\)\]/{exit} {print}' "${src_rs}")"
+        ! echo "${PROD_CODE}" | grep -qE 'thread::sleep|4\.\.1024|setgroups\(0,' || fail "Disallowed pattern found in production source ${src_rs}"
+    done
     TREE_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo tree --workspace --offline)"
     echo "${TREE_OUT}"
     ! echo "${TREE_OUT}" | grep -E ' v[0-9]' | grep -qvE 'down-(info|logd|runtime|svcmgr) ' || fail "Unexpected external crate found in cargo tree"
 )
-pass "Workspace fmt, tests (-D warnings), and zero external dependencies verified"
+pass "Workspace fmt, tests (-D warnings), review regression assertions, and zero external dependencies verified"
 
 echo "=== 2. BR2_EXTERNAL down-svcmgr packaging and overlay checks ==="
 for f in \
