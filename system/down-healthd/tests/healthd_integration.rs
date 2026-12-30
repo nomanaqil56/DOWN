@@ -534,3 +534,135 @@ fn transitions_thresholds_hysteresis_quarantined_unit_and_invalid_proc_to_unknow
     drop(log_rx);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn monitors_service_absent_from_truncated_list_and_fails_probe_on_capacity_exhaustion() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = test_workspace("trunc-cap-int");
+    let proc_dir = dir.join("proc");
+    fs::create_dir_all(&proc_dir).unwrap();
+    write_proc_fixture(&proc_dir, 100, 900, 100_000, 80_000, "10.00 8.00\n");
+    write_pid_fixture(&proc_dir, std::process::id(), "down-healthd", 1500, 600, 5);
+    write_pid_fixture(&proc_dir, 4100, "down-svcmgr", 2000, 800, 20);
+
+    let sock = dir.join("healthd.sock");
+    let log_sock = dir.join("log.sock");
+    let svcmgr_sock = dir.join("svcmgr.sock");
+    let _log_rx = UnixDgramSocket::bind(&log_sock, true).unwrap();
+
+    let list_count = Arc::new(AtomicUsize::new(60));
+    let list_count_srv = Arc::clone(&list_count);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = UnixSeqpacketListener::bind(&svcmgr_sock).unwrap();
+
+    let srv_handle = thread::spawn(move || {
+        let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+        while !stop_srv.load(Ordering::Relaxed) {
+            if let Ok(Some(client)) = listener.accept() {
+                let _ = client.set_nonblocking(true);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    match client.recv(&mut buf) {
+                        Ok(Some(0)) => break,
+                        Ok(Some(n)) if n >= 8 => {
+                            let op = buf[3];
+                            match op {
+                                0x01 => send_ds_reply(
+                                    &client,
+                                    0x01,
+                                    "OK=1\nMANAGER_PID=4100\nUPTIME_MS=1200\n",
+                                ),
+                                0x02 => {
+                                    let count = list_count_srv.load(Ordering::Relaxed);
+                                    let mut payload = String::from("OK=1\n");
+                                    for i in 0..count {
+                                        let _ = writeln!(
+                                            payload,
+                                            "UNIT=u-{i:02} STATE=Ready PID={} RESTARTS=0",
+                                            500 + i
+                                        );
+                                    }
+                                    let mut frame = Vec::with_capacity(8 + payload.len());
+                                    frame.extend_from_slice(b"DS");
+                                    frame.push(1);
+                                    frame.push(0x02);
+                                    frame.extend_from_slice(&0x0001u16.to_le_bytes()); // FLAG_TRUNCATED
+                                    frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                                    frame.extend_from_slice(payload.as_bytes());
+                                    client.send_bounded(&frame, DEFAULT_MAX_MSG_BYTES).unwrap();
+                                }
+                                0x03 => send_ds_reply(
+                                    &client,
+                                    0x03,
+                                    "OK=1\nSERVICE=svc-tail-81\nSTATE=Quarantined\nPID=0\nPGID=0\nRESTARTS=1\nEXIT=exit:1\nREQUIRED=true\nQUARANTINE_REASON=PROCESS_TREE_UNVERIFIED_PHASE1\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                                ),
+                                _ => break,
+                            }
+                        }
+                        Ok(_) | Err(_) => thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let cfg = HealthdConfig {
+        socket_path: sock,
+        svcmgr_socket: svcmgr_sock,
+        log_socket: log_sock,
+        sample_interval_ms: 5_000,
+        ipc_timeout_ms: 400,
+        ipc_failure_degraded_samples: 1,
+        ipc_failure_critical_samples: 3,
+        svcmgr_required: true,
+        logd_required: false,
+        monitored_services: vec!["svc-tail-81".to_string()],
+        ..HealthdConfig::default()
+    };
+
+    let mut daemon =
+        DownHealthd::bind_with_paths(&cfg, None, &HealthPaths::with_proc_root(&proc_dir)).unwrap();
+    if daemon.snapshot().sample_count == 0 {
+        let deadline1 = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline1 && daemon.snapshot().sample_count == 0 {
+            daemon.step(20).unwrap();
+        }
+    }
+    assert!(daemon.snapshot().svcmgr_available);
+    assert_eq!(daemon.snapshot().eval.state, HealthState::Critical);
+    assert!(daemon.snapshot().reasons.contains("service_unhealthy"));
+    assert!(
+        daemon
+            .snapshot()
+            .procs
+            .iter()
+            .any(|p| p.name == "svc-tail-81" && p.service_state == "Quarantined"),
+        "monitored service absent from truncated LIST (>20 items) must still be tracked in procs"
+    );
+
+    // Next sample: truncated LIST saturates MAX_LIST_UNITS (80) without svc-tail-81 -> capacity
+    // exhaustion must fail the probe cleanly rather than silently omitting svc-tail-81.
+    list_count.store(80, Ordering::Relaxed);
+    let target2 = daemon.snapshot().sample_count + 1;
+    daemon.force_sample_now().unwrap();
+    let deadline2 = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline2 && daemon.snapshot().sample_count < target2 {
+        daemon.step(20).unwrap();
+    }
+    assert!(!daemon.snapshot().svcmgr_available);
+    assert_eq!(
+        daemon.snapshot().svcmgr_reason.as_deref(),
+        Some("svcmgr_unit_capacity_exhausted")
+    );
+    assert_eq!(daemon.snapshot().eval.state, HealthState::Degraded);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+    drop(daemon);
+    fs::remove_dir_all(&dir).unwrap();
+}

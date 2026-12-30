@@ -2,6 +2,16 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [Milestone 3.3.3A Protocol & Capacity Hardening] - 2026-12-30
+
+### Fixed
+- **Prevented Silent Monitored-Service Omission & Capacity Exhaustion Masks ([`svcmgr_client.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/svcmgr_client.rs), [`daemon.rs`](file:///D:/DOWN/PROJECT/system/down-healthd/src/daemon.rs))**:
+  - Audited `down-svcmgr` (`graph::MAX_UNITS = 64` valid units, uncapped `discover_services` invalid manifests, `4,088`-byte `FLAG_TRUNCATED` `LIST`) and aligned `down-healthd`'s bounded probe table to `80` units (`64` valid + `MAX_MONITORED_SERVICES = 16`).
+  - Removed the silent skip in `apply_status_payload()`: adding an unrepresented unit when `units.len() >= MAX_LIST_UNITS` now fails explicitly (`Err("svcmgr_unit_capacity_exhausted")`), while in-place updates of units already present in `LIST` continue to succeed.
+  - Added an explicit completion invariant inside `advance_status_or_finish()` refusing `SvcmgrProbeResult::Available` (`Err("omitted_monitored_service")`) if any queried `monitored_services` target is missing from both `units` and explicit `unknown_service` tracking (`missing_optional`).
+  - Updated `DownHealthd::finalize_sample()` to track configured `monitored_services` in `snapshot.procs` before unmonitored `LIST` entries (`MAX_TRACKED_PROCS = 20`) so monitored units past index `18` retain `/proc/<pid>` existence and telemetry checks.
+  - Updated [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md) and [`verify-milestone-3.3.3A.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3A.sh).
+
 ## [Milestone 3.3.3A Quality Hardening] - 2026-12-30
 
 ### Fixed

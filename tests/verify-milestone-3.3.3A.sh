@@ -49,11 +49,16 @@ echo "=== 1. Workspace fmt, Clippy (-p down-healthd --no-deps), warnings-as-erro
         rejects_unexpected_response_opcode \
         incomplete_status_after_list_cannot_preserve_list_or_previous_healthy_state \
         preserves_missing_optional_service_while_clearing_stale_list_and_rejecting_other_errors \
+        handles_truncated_list_and_recovers_missing_monitored_service_via_status \
+        fails_closed_when_monitored_service_absent_from_truncated_list_cannot_be_recovered \
+        rejects_capacity_exhaustion_without_silently_omitting_services \
+        no_false_available_when_monitored_service_is_omitted \
         nonblocking_probe_queries_ping_list_status_and_handles_missing_socket \
         encodes_decodes_dh_frames_and_enforces_mode_and_client_cap \
         executable_starts_with_ready_serves_ctl_and_stops_on_sigterm_and_sigint \
         handles_unavailable_logd_and_svcmgr_and_recovers_after_ipc_restoration \
-        transitions_thresholds_hysteresis_quarantined_unit_and_invalid_proc_to_unknown; do
+        transitions_thresholds_hysteresis_quarantined_unit_and_invalid_proc_to_unknown \
+        monitors_service_absent_from_truncated_list_and_fails_probe_on_capacity_exhaustion; do
         echo "${TEST_OUT}" | grep -q "test .*${req_test} \.\.\. ok" || fail "Missing or failed test: ${req_test}"
     done
     TREE_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo tree --workspace --offline)"

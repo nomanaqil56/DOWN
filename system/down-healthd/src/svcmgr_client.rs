@@ -19,7 +19,11 @@ const OP_LIST: u8 = 0x02;
 const OP_STATUS: u8 = 0x03;
 
 const MAX_SERVICE_ID_LEN: usize = 32;
-const MAX_LIST_UNITS: usize = 128;
+/// `down-svcmgr` enforces `DependencyGraph::MAX_UNITS = 64` valid units (`graph.rs`).
+const SVCMGR_MAX_VALID_UNITS: usize = 64;
+/// Maximum represented units in one health probe: covers all `64` valid supervisor units plus
+/// `MAX_MONITORED_SERVICES` (`16`) additional slots for rejected/truncated monitored units.
+const MAX_LIST_UNITS: usize = SVCMGR_MAX_VALID_UNITS + crate::config::MAX_MONITORED_SERVICES;
 const MAX_PING_LINES: usize = 16;
 const MAX_STATUS_LINES: usize = 24;
 
@@ -66,6 +70,12 @@ enum ProbeStage {
     WaitStatus(usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusTarget {
+    service_id: String,
+    missing_optional: bool,
+}
+
 pub struct SvcmgrProbe {
     stream: UnixSeqpacketStream,
     stage: ProbeStage,
@@ -73,7 +83,7 @@ pub struct SvcmgrProbe {
     manager_pid: Option<u32>,
     uptime_ms: Option<u64>,
     units: Vec<SvcmgrUnitInfo>,
-    status_targets: Vec<String>,
+    status_targets: Vec<StatusTarget>,
     registered_in_epoll: bool,
 }
 
@@ -111,7 +121,13 @@ impl SvcmgrProbe {
             manager_pid: None,
             uptime_ms: None,
             units: Vec::new(),
-            status_targets: monitored_services.to_vec(),
+            status_targets: monitored_services
+                .iter()
+                .map(|s| StatusTarget {
+                    service_id: s.clone(),
+                    missing_optional: false,
+                })
+                .collect(),
             registered_in_epoll: false,
         };
 
@@ -208,6 +224,9 @@ impl SvcmgrProbe {
     pub fn into_timeout_result(mut self, epoll: &Epoll) -> SvcmgrProbeResult {
         self.unregister(epoll);
         self.units.clear();
+        for target in &mut self.status_targets {
+            target.missing_optional = false;
+        }
         SvcmgrProbeResult::Unavailable {
             reason: "ipc_timeout".to_string(),
         }
@@ -216,6 +235,9 @@ impl SvcmgrProbe {
     fn fail(&mut self, reason: &str, epoll: &Epoll) -> ProbeStep {
         self.unregister(epoll);
         self.units.clear();
+        for target in &mut self.status_targets {
+            target.missing_optional = false;
+        }
         ProbeStep::Completed(SvcmgrProbeResult::Unavailable {
             reason: reason.to_string(),
         })
@@ -263,8 +285,10 @@ impl SvcmgrProbe {
             if let ProbeStage::WaitStatus(idx) = self.stage
                 && is_missing_unit_error_payload(payload)
             {
-                if let Some(target) = self.status_targets.get(idx) {
-                    self.units.retain(|u| u.service_id != *target);
+                if let Some(target) = self.status_targets.get_mut(idx) {
+                    let target_id = target.service_id.clone();
+                    target.missing_optional = true;
+                    self.units.retain(|u| u.service_id != target_id);
                 }
                 return self.advance_status_or_finish(idx + 1);
             }
@@ -297,8 +321,13 @@ impl SvcmgrProbe {
                 let expected_service = self
                     .status_targets
                     .get(idx)
-                    .ok_or_else(|| "missing_status_target".to_string())?;
-                apply_status_payload(payload, expected_service, &mut self.units)?;
+                    .map(|t| t.service_id.as_str())
+                    .ok_or_else(|| "missing_status_target".to_string())?
+                    .to_string();
+                apply_status_payload(payload, &expected_service, &mut self.units)?;
+                if let Some(target) = self.status_targets.get_mut(idx) {
+                    target.missing_optional = false;
+                }
                 self.advance_status_or_finish(idx + 1)
             }
             ProbeStage::Connecting => Err("unexpected_svcmgr_opcode".to_string()),
@@ -309,15 +338,21 @@ impl SvcmgrProbe {
         &mut self,
         next_idx: usize,
     ) -> Result<Option<SvcmgrProbeResult>, String> {
-        if let Some(svc_id) = self.status_targets.get(next_idx) {
+        if let Some(target) = self.status_targets.get(next_idx) {
             let mut body = String::with_capacity(64);
             body.push_str("SERVICE=");
-            body.push_str(svc_id);
+            body.push_str(&target.service_id);
             body.push('\n');
             self.send_query(OP_STATUS, &body)?;
             self.stage = ProbeStage::WaitStatus(next_idx);
             Ok(None)
         } else {
+            for target in &self.status_targets {
+                let represented = self.units.iter().any(|u| u.service_id == target.service_id);
+                if !represented && !target.missing_optional {
+                    return Err("omitted_monitored_service".to_string());
+                }
+            }
             Ok(Some(SvcmgrProbeResult::Available {
                 manager_pid: self.manager_pid,
                 uptime_ms: self.uptime_ms,
@@ -737,9 +772,12 @@ fn apply_status_payload(
     let parsed = parse_status_payload(payload, expected_service)?;
     if let Some(existing) = units.iter_mut().find(|u| u.service_id == parsed.service_id) {
         *existing = parsed;
-    } else if units.len() < MAX_LIST_UNITS {
-        units.push(parsed);
+        return Ok(());
     }
+    if units.len() >= MAX_LIST_UNITS {
+        return Err("svcmgr_unit_capacity_exhausted");
+    }
+    units.push(parsed);
     Ok(())
 }
 
@@ -1406,6 +1444,392 @@ ERROR=\"missing EXEC\"
         assert!(n >= 8);
 
         drop(srv);
+        drop(listener);
+        fs::remove_file(&sock).unwrap();
+    }
+
+    fn build_list_payload(prefix: &str, count: usize, state: &str, pid: u32) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("OK=1\n");
+        for i in 0..count {
+            let _ = writeln!(
+                out,
+                "UNIT={prefix}-{i:02} STATE={state} PID={pid} RESTARTS=0"
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn handles_truncated_list_and_recovers_missing_monitored_service_via_status() {
+        // 59 units with 30-char IDs (69 B/line) lands at 4,076 bytes <= 4,088; a 60th line would
+        // exceed DS MAX_PAYLOAD_BYTES and sets FLAG_TRUNCATED in down-svcmgr's RpcOp::List.
+        let mut truncated_list = String::from("OK=1\n");
+        for i in 0..59 {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                truncated_list,
+                "UNIT=svc-{i:02}-long-unit-identifier-xx STATE=Running PID=100 RESTARTS=0"
+            );
+        }
+        assert!(truncated_list.len() <= 4088);
+        assert!(truncated_list.len() + 69 > 4088);
+
+        let res = drive_probe_exchange(
+            "trunc-recover",
+            &[
+                "svc-00-long-unit-identifier-xx",
+                "svc-tail-quarantined-unit-xx",
+            ],
+            |srv, epoll, probe| {
+                let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let n_list = srv.recv(&mut buf).unwrap().unwrap();
+                assert!(n_list >= 8 && buf[3] == OP_LIST);
+                send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, &truncated_list);
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                // Target 0: present in truncated LIST, upgraded by STATUS.
+                let n_s0 = srv.recv(&mut buf).unwrap().unwrap();
+                assert!(
+                    std::str::from_utf8(&buf[8..n_s0])
+                        .unwrap()
+                        .contains("SERVICE=svc-00-long-unit-identifier-xx")
+                );
+                send_ds_reply(
+                    srv,
+                    OP_STATUS,
+                    "OK=1\nSERVICE=svc-00-long-unit-identifier-xx\nSTATE=Ready\nPID=100\nPGID=100\nRESTARTS=0\nEXIT=none\nREQUIRED=true\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                );
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                // Target 1: omitted from truncated LIST, recovered via STATUS.
+                let n_s1 = srv.recv(&mut buf).unwrap().unwrap();
+                assert!(
+                    std::str::from_utf8(&buf[8..n_s1])
+                        .unwrap()
+                        .contains("SERVICE=svc-tail-quarantined-unit-xx")
+                );
+                send_ds_reply(
+                    srv,
+                    OP_STATUS,
+                    "OK=1\nSERVICE=svc-tail-quarantined-unit-xx\nSTATE=Quarantined\nPID=0\nPGID=0\nRESTARTS=3\nEXIT=sig:15\nREQUIRED=true\nQUARANTINE_REASON=PROCESS_TREE_UNVERIFIED_PHASE1\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                );
+                match wait_and_step(epoll, probe) {
+                    ProbeStep::Completed(done) => done,
+                    ProbeStep::Pending => panic!("expected completion after 2nd STATUS"),
+                }
+            },
+        );
+
+        let SvcmgrProbeResult::Available { units, .. } = res else {
+            panic!("expected Available after recovering absent monitored unit from truncated LIST");
+        };
+        assert_eq!(units.len(), 60);
+        let first = units
+            .iter()
+            .find(|u| u.service_id == "svc-00-long-unit-identifier-xx")
+            .unwrap();
+        assert_eq!(first.state, "Ready");
+        assert!(first.required);
+        let recovered = units
+            .iter()
+            .find(|u| u.service_id == "svc-tail-quarantined-unit-xx")
+            .unwrap();
+        assert_eq!(recovered.state, "Quarantined");
+        assert_eq!(recovered.pid, None);
+        assert_eq!(recovered.restarts, 3);
+        assert!(recovered.required);
+
+        // Even an empty FLAG_TRUNCATED LIST payload must recover monitored targets via STATUS.
+        let empty_trunc = drive_probe_exchange(
+            "trunc-empty",
+            &["svc-tail-only"],
+            |srv, epoll, probe| {
+                let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, "OK=1\n");
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(
+                    srv,
+                    OP_STATUS,
+                    "OK=1\nSERVICE=svc-tail-only\nSTATE=Ready\nPID=777\nPGID=777\nRESTARTS=0\nEXIT=none\nREQUIRED=false\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                );
+                match wait_and_step(epoll, probe) {
+                    ProbeStep::Completed(done) => done,
+                    ProbeStep::Pending => panic!("expected completion"),
+                }
+            },
+        );
+        assert!(matches!(
+            empty_trunc,
+            SvcmgrProbeResult::Available { ref units, .. }
+                if units.len() == 1 && units[0].service_id == "svc-tail-only"
+        ));
+
+        // Corrupt mid-line cut with FLAG_TRUNCATED must still fail strictly.
+        let mid_cut = drive_probe_exchange("trunc-midcut", &["down-logd"], |srv, epoll, probe| {
+            let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+            let _ = srv.recv(&mut buf).unwrap().unwrap();
+            send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+            assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+            let _ = srv.recv(&mut buf).unwrap().unwrap();
+            send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, "OK=1\nUNIT=broken");
+            match wait_and_step(epoll, probe) {
+                ProbeStep::Completed(done) => done,
+                ProbeStep::Pending => panic!("expected rejection on malformed truncated line"),
+            }
+        });
+        assert!(matches!(mid_cut, SvcmgrProbeResult::Unavailable { .. }));
+    }
+
+    #[test]
+    fn fails_closed_when_monitored_service_absent_from_truncated_list_cannot_be_recovered() {
+        let trunc_list = build_list_payload("svc", 40, "Ready", 100);
+
+        for (case_idx, mode) in ["rpc_err", "malformed"].iter().enumerate() {
+            let res = drive_probe_exchange(
+                &format!("trunc-unrec-{case_idx}"),
+                &["svc-tail"],
+                |srv, epoll, probe| {
+                    let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+                    let _ = srv.recv(&mut buf).unwrap().unwrap();
+                    send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+                    assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                    let _ = srv.recv(&mut buf).unwrap().unwrap();
+                    send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, &trunc_list);
+                    assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                    let _ = srv.recv(&mut buf).unwrap().unwrap();
+                    match *mode {
+                        "rpc_err" => {
+                            send_ds_frame(
+                                srv,
+                                OP_STATUS,
+                                FLAG_ERROR,
+                                "OK=0\nERROR=internal_failure\n",
+                            );
+                        }
+                        "malformed" => {
+                            send_ds_reply(
+                                srv,
+                                OP_STATUS,
+                                "OK=1\nSERVICE=svc-tail\nSTATE=Ready\nPID=10\n",
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    match wait_and_step(epoll, probe) {
+                        ProbeStep::Completed(done) => done,
+                        ProbeStep::Pending => panic!("expected terminal failure"),
+                    }
+                },
+            );
+            assert!(
+                matches!(res, SvcmgrProbeResult::Unavailable { .. }),
+                "unrecoverable STATUS ({mode}) must fail closed rather than returning Available: {res:?}"
+            );
+        }
+
+        // Peer close (EOF/HUP) while awaiting STATUS for service absent from truncated LIST.
+        let sock = temp_sock("trunc-unrec-eof");
+        let epoll = Epoll::new().unwrap();
+        let listener = UnixSeqpacketListener::bind(&sock).unwrap();
+        let targets = vec!["svc-tail".to_string()];
+        let ProbeStart::Pending(mut probe) = SvcmgrProbe::start(&sock, &targets, 100, 500, &epoll)
+        else {
+            panic!("expected pending probe");
+        };
+        let srv = listener.accept().unwrap().unwrap();
+        let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+        let _ = srv.recv(&mut buf).unwrap().unwrap();
+        send_ds_reply(&srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+        assert!(matches!(
+            wait_and_step(&epoll, &mut probe),
+            ProbeStep::Pending
+        ));
+
+        let _ = srv.recv(&mut buf).unwrap().unwrap();
+        send_ds_frame(&srv, OP_LIST, FLAG_TRUNCATED, &trunc_list);
+        assert!(matches!(
+            wait_and_step(&epoll, &mut probe),
+            ProbeStep::Pending
+        ));
+
+        let _ = srv.recv(&mut buf).unwrap().unwrap();
+        drop(srv);
+        let eof_res = match wait_and_step(&epoll, &mut probe) {
+            ProbeStep::Completed(done) => done,
+            ProbeStep::Pending => panic!("peer close must fail probe"),
+        };
+        assert!(matches!(eof_res, SvcmgrProbeResult::Unavailable { .. }));
+
+        drop(listener);
+        fs::remove_file(&sock).unwrap();
+    }
+
+    #[test]
+    fn rejects_capacity_exhaustion_without_silently_omitting_services() {
+        // 1) Over-IPC capacity exhaustion: truncated LIST already fills MAX_LIST_UNITS (80)
+        // unmonitored entries, then STATUS returns valid data for an 81st monitored unit.
+        let full_list = build_list_payload("u", MAX_LIST_UNITS, "Ready", 200);
+        assert!(full_list.len() <= 4088);
+
+        let cap_exhausted = drive_probe_exchange(
+            "cap-exhaust",
+            &["svc-overflow"],
+            |srv, epoll, probe| {
+                let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, &full_list);
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(
+                    srv,
+                    OP_STATUS,
+                    "OK=1\nSERVICE=svc-overflow\nSTATE=Quarantined\nPID=0\nPGID=0\nRESTARTS=1\nEXIT=exit:1\nREQUIRED=true\nQUARANTINE_REASON=PROCESS_TREE_UNVERIFIED_PHASE1\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                );
+                match wait_and_step(epoll, probe) {
+                    ProbeStep::Completed(done) => done,
+                    ProbeStep::Pending => {
+                        panic!("expected terminal Unavailable on capacity exhaustion")
+                    }
+                }
+            },
+        );
+        assert_eq!(
+            cap_exhausted,
+            SvcmgrProbeResult::Unavailable {
+                reason: "svcmgr_unit_capacity_exhausted".to_string()
+            }
+        );
+
+        // 2) LIST payload containing > MAX_LIST_UNITS entries also fails explicitly.
+        let too_many_list = build_list_payload("u", MAX_LIST_UNITS + 1, "Ready", 200);
+        assert!(too_many_list.len() <= 4088);
+        let over_list = drive_probe_exchange("cap-over-list", &["u-00"], |srv, epoll, probe| {
+            let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+            let _ = srv.recv(&mut buf).unwrap().unwrap();
+            send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+            assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+            let _ = srv.recv(&mut buf).unwrap().unwrap();
+            send_ds_frame(srv, OP_LIST, 0, &too_many_list);
+            match wait_and_step(epoll, probe) {
+                ProbeStep::Completed(done) => done,
+                ProbeStep::Pending => panic!("expected LIST cap failure"),
+            }
+        });
+        assert_eq!(
+            over_list,
+            SvcmgrProbeResult::Unavailable {
+                reason: "too_many_list_units".to_string()
+            }
+        );
+
+        // 3) Direct apply_status_payload at capacity: existing unit updates cleanly; unrepresented
+        // unit returns Err rather than silently dropping the record.
+        let mut units = Vec::new();
+        parse_list_units(&full_list, &mut units).unwrap();
+        assert_eq!(units.len(), MAX_LIST_UNITS);
+        apply_status_payload(
+            "OK=1\nSERVICE=u-00\nSTATE=Quarantined\nPID=0\nPGID=0\nRESTARTS=5\nEXIT=exit:1\nREQUIRED=true\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+            "u-00",
+            &mut units,
+        )
+        .unwrap();
+        assert_eq!(units[0].state, "Quarantined");
+        assert!(units[0].required);
+        assert_eq!(
+            apply_status_payload(
+                "OK=1\nSERVICE=svc-extra\nSTATE=Ready\nPID=123\nPGID=123\nRESTARTS=0\nEXIT=none\nREQUIRED=false\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                "svc-extra",
+                &mut units,
+            ),
+            Err("svcmgr_unit_capacity_exhausted")
+        );
+        assert_eq!(units.len(), MAX_LIST_UNITS);
+
+        // 4) Optional missing service (ERROR=unknown_service) stays valid even when LIST is full.
+        let opt_at_cap = drive_probe_exchange(
+            "cap-opt-missing",
+            &["u-00", "opt-absent"],
+            |srv, epoll, probe| {
+                let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES];
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(srv, OP_PING, "OK=1\nMANAGER_PID=4242\nUPTIME_MS=900\n");
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_frame(srv, OP_LIST, FLAG_TRUNCATED, &full_list);
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_reply(
+                    srv,
+                    OP_STATUS,
+                    "OK=1\nSERVICE=u-00\nSTATE=Ready\nPID=200\nPGID=200\nRESTARTS=0\nEXIT=none\nREQUIRED=true\nQUARANTINE_REASON=NONE\nDROPPED_LOG_LINES=0\nDROPPED_LOG_BYTES=0\n",
+                );
+                assert!(matches!(wait_and_step(epoll, probe), ProbeStep::Pending));
+
+                let _ = srv.recv(&mut buf).unwrap().unwrap();
+                send_ds_frame(srv, OP_STATUS, FLAG_ERROR, "OK=0\nERROR=unknown_service\n");
+                match wait_and_step(epoll, probe) {
+                    ProbeStep::Completed(done) => done,
+                    ProbeStep::Pending => panic!("expected completion"),
+                }
+            },
+        );
+        assert!(matches!(
+            opt_at_cap,
+            SvcmgrProbeResult::Available { ref units, .. }
+                if units.len() == MAX_LIST_UNITS && !units.iter().any(|u| u.service_id == "opt-absent")
+        ));
+    }
+
+    #[test]
+    fn no_false_available_when_monitored_service_is_omitted() {
+        let sock = temp_sock("omit-guard");
+        let epoll = Epoll::new().unwrap();
+        let listener = UnixSeqpacketListener::bind(&sock).unwrap();
+        let targets = vec!["svc-omitted".to_string()];
+        let mut probe = match SvcmgrProbe::start(&sock, &targets, 100, 500, &epoll) {
+            ProbeStart::Pending(p) => p,
+            ProbeStart::Completed(_) => panic!("expected pending probe"),
+        };
+        let _srv = listener.accept().unwrap().unwrap();
+
+        // Simulate completing status iterations without svc-omitted present in either `units`
+        // or marked missing_optional -> post-condition invariant MUST refuse Available.
+        probe.manager_pid = Some(4242);
+        probe.uptime_ms = Some(900);
+        probe.units.clear();
+        probe.status_targets[0].missing_optional = false;
+        let check = probe.advance_status_or_finish(targets.len());
+        assert_eq!(check, Err("omitted_monitored_service".to_string()));
+
+        // Marking svc-omitted as missing_optional permits Available (legitimate unknown_service).
+        probe.status_targets[0].missing_optional = true;
+        let ok = probe.advance_status_or_finish(targets.len());
+        assert!(matches!(ok, Ok(Some(SvcmgrProbeResult::Available { .. }))));
+
+        drop(probe);
         drop(listener);
         fs::remove_file(&sock).unwrap();
     }

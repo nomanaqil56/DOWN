@@ -458,7 +458,7 @@ impl DownHealthd {
 
         let mut eval_inputs: Vec<ServiceEvalInput<'_>> = Vec::with_capacity(units.len() + 1);
 
-        if units.is_empty()
+        if !units.iter().any(|u| u.service_id == "down-logd")
             && self
                 .config
                 .monitored_services
@@ -480,29 +480,36 @@ impl DownHealthd {
                 threads: None,
                 cpu_pct_x10: None,
             });
-        } else {
-            for unit in &units {
-                if self.snapshot.procs.len() >= MAX_TRACKED_PROCS {
-                    break;
-                }
-                let mut p = ProcessHealthSample {
-                    name: unit.service_id.clone(),
-                    service_state: unit.state.clone(),
-                    pid: unit.pid,
-                    exists: None,
-                    responsive: if unit.service_id == "down-logd" {
-                        Some(pending.logd_reachable)
-                    } else {
-                        None
-                    },
-                    vm_rss_kb: None,
-                    pss_kb: None,
-                    threads: None,
-                    cpu_pct_x10: None,
-                };
-                self.collector.sample_process(&mut p, now_ms);
-                self.snapshot.procs.push(p);
+        }
+
+        // Prioritize configured monitored services in snapshot.procs before unmonitored LIST
+        // entries so MAX_TRACKED_PROCS never drops a monitored service's /proc existence check.
+        for svc in &self.config.monitored_services {
+            if self.snapshot.procs.len() >= MAX_TRACKED_PROCS {
+                break;
             }
+            if let Some(unit) = units.iter().find(|u| &u.service_id == svc) {
+                push_tracked_unit(
+                    &mut self.snapshot.procs,
+                    &mut self.collector,
+                    unit,
+                    pending.logd_reachable,
+                    now_ms,
+                );
+            }
+        }
+
+        for unit in &units {
+            if self.snapshot.procs.len() >= MAX_TRACKED_PROCS {
+                break;
+            }
+            push_tracked_unit(
+                &mut self.snapshot.procs,
+                &mut self.collector,
+                unit,
+                pending.logd_reachable,
+                now_ms,
+            );
         }
 
         for svc in &self.config.monitored_services {
@@ -855,6 +862,35 @@ impl DownHealthd {
 
 fn units_count_helper(_units: &[SvcmgrUnitInfo]) -> usize {
     _units.len()
+}
+
+fn push_tracked_unit(
+    procs: &mut Vec<ProcessHealthSample>,
+    collector: &mut TelemetryCollector,
+    unit: &SvcmgrUnitInfo,
+    logd_reachable: bool,
+    now_ms: u64,
+) {
+    if procs.iter().any(|p| p.name == unit.service_id) {
+        return;
+    }
+    let mut p = ProcessHealthSample {
+        name: unit.service_id.clone(),
+        service_state: unit.state.clone(),
+        pid: unit.pid,
+        exists: None,
+        responsive: if unit.service_id == "down-logd" {
+            Some(logd_reachable)
+        } else {
+            None
+        },
+        vm_rss_kb: None,
+        pss_kb: None,
+        threads: None,
+        cpu_pct_x10: None,
+    };
+    collector.sample_process(&mut p, now_ms);
+    procs.push(p);
 }
 
 fn write_opt_u64(buf: &mut String, key: &str, val: Option<u64>) {

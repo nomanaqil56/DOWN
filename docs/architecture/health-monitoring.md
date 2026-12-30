@@ -20,7 +20,7 @@ Before designing metrics, the running QEMU `virt` (`cortex-a53`, `Linux 6.18.7`)
 | **`/proc/loadavg`** | Present (`0.00 0.00 0.00 1/45 <pid>`) | 1m / 5m / 15m load averages and runnable/total scheduling entities | Reported alongside core metrics (`Unavailable` if missing/corrupt). |
 | **`/proc/<pid>/status`, `/stat`, `/smaps_rollup`** | Present (`Name`, `State`, `Threads`, `VmSize`, `VmRSS`, `utime`, `stime`, `starttime`, `Pss`) | Per-process existence, `VmRSS`, `Pss` (where readable), thread count, interval process CPU % | Identity validated by `(pid, starttime)` so PID reuse never produces bogus deltas; unreadable `smaps_rollup` reports `none`, distinct from `0 kB`. |
 | **`/sys/class/thermal`, `/sys/class/hwmon`** | Present as empty directories (`total 0`) on QEMU `virt` | **None on QEMU `virt`** | No synthetic thermal/fan/voltage values may be fabricated; hardware sensors remain omitted/`Unavailable`. |
-| **`/run/down/svcmgr.sock`** | Active (`SOCK_SEQPACKET`, `0600` `root:root`, `DS` v1) | `down-svcmgr` responsiveness (`PING`), manager PID/uptime, unit states/PIDs/restarts (`LIST`, `STATUS`) | Queried strictly read-only (`PING`/`LIST`/`STATUS`); IPC failure marks `svcmgr` `Unavailable`, never proof of termination. |
+| **`/run/down/svcmgr.sock`** | Active (`SOCK_SEQPACKET`, `0600` `root:root`, `DS` v1) | `down-svcmgr` responsiveness (`PING`), manager PID/uptime, unit states/PIDs/restarts (`LIST`, `STATUS`) | Queried strictly read-only (`PING`/`LIST`/`STATUS`); recovers monitored services past `FLAG_TRUNCATED` via `STATUS`, fails probe cleanly on capacity exhaustion (`> 80` units) or omission instead of silently discarding records, and marks `Unavailable` without assuming PID termination. |
 | **`/run/down/log.sock`** | Active (`SOCK_DGRAM`, `0666`, `SO_PASSCRED`) | `down-logd` datagram listener presence (`connect()` probe without emitting log spam) + supervisor status when `down-svcmgr` is up | Zero-datagram `SOCK_DGRAM` `connect()` distinguishes bound listener (`Ok`) vs. `ENOENT`/`ECONNREFUSED` without polluting `/var/log/down.log`. |
 
 ---
@@ -75,7 +75,7 @@ Parsed via `KeyValueConfig::parse_file_nofollow()` bounded to **`8,192` bytes**,
 | `svcmgr_required` | `true` | `true\|false` | Whether unreachable `down-svcmgr` escalates overall health. |
 | `logd_required` | `true` | `true\|false` | Whether unreachable `down-logd` escalates overall health. |
 | `log_repeat_cooldown_ms` | `300000` | `0 ..= 86400000` | Cooldown before re-logging an unchanged active issue (`0` = state changes only). |
-| `monitored_services` | `down-logd` | Comma-separated valid IDs (`<= 16` units) or empty | Managed service IDs queried via `down-svcmgr` `STATUS`. |
+| `monitored_services` | `down-logd` | Comma-separated valid IDs (`<= 16` units) or empty | Managed service IDs queried via `down-svcmgr` `STATUS` (prioritized inside `<= 20` tracked `procs` and recovered even when `LIST` sets `FLAG_TRUNCATED`; optional missing units `ERROR=unknown_service` remain non-fatal). |
 
 ---
 
@@ -94,6 +94,7 @@ Parsed via `KeyValueConfig::parse_file_nofollow()` bounded to **`8,192` bytes**,
 - **Threshold Debouncing**: Single-sample spikes increment the raw breach streak (`0 -> 1`) without toggling state when `degraded_samples > 1` or `critical_samples > 1`. A healthy sample resets the escalation streak to `0`.
 - **Hysteresis Band**: Once a numeric subsystem enters `CRITICAL`, a sample only clears critical severity when `value_pct_x10 < (crit_pct - hysteresis) * 10`. Once `DEGRADED`, recovery only counts when `value_pct_x10 < (warn_pct - hysteresis) * 10` for `recovery_samples` consecutive ticks.
 - **No Unfounded Termination Inference**: When `/run/down/svcmgr.sock` or `/run/down/log.sock` cannot be reached, daemon availability transitions to `Unavailable` (`errno`/timeout recorded) without inferring that the target PID died or auto-triggering restarts.
+- **Truncated `LIST`, Bounded Unit Capacity & Zero Silent Omission**: `down-svcmgr` supports at most `64` valid DAG units (`graph::MAX_UNITS`, while `manifest.rs` `discover_services` leaves invalid rejected manifests uncapped) and caps `LIST` payloads at `4,088` bytes using `FLAG_TRUNCATED = 0x0001`. `down-healthd` parses valid complete entries from truncated `LIST` replies and queries every configured `monitored_services` target directly via `OP_STATUS` (`<= 80` probe unit records = `64` valid + `16` monitored/rejected headroom, prioritizing monitored entries inside `MAX_TRACKED_PROCS = 20`). Exceeding probe unit capacity (`too_many_list_units`, `svcmgr_unit_capacity_exhausted`), failing `OP_STATUS` recovery (other than explicit `OK=0\nERROR=unknown_service\n`), or failing the `Available` completeness check (`omitted_monitored_service`) marks the probe `Unavailable` rather than silently discarding records.
 - **Unavailable vs. Zero Distinction**: Initial pre-delta CPU utilization, counter-reset intervals, missing `SwapTotal`, permission-denied `smaps_rollup` `Pss`, or un-attributed PIDs emit `none` (`Unavailable`), never `0`.
 
 ---
