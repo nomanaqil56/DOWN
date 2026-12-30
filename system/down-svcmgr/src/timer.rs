@@ -7,10 +7,12 @@ use down_runtime::event::TimerFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerTarget {
+    PreGateTimeout(usize),
     ExecConfirm(usize),
     StartTimeout(usize),
     StopTermTimeout(usize),
     StopKillReapTimeout(usize),
+    CgroupDrainTimeout(usize),
     RestartBackoff(usize),
     HealthWindowReset(usize),
     RecoveryStopTimeout(usize),
@@ -64,10 +66,12 @@ impl TimerScheduler {
 
     pub fn cancel_all_for_unit(&mut self, unit_idx: usize) {
         self.entries.retain(|e| match e.target {
-            TimerTarget::ExecConfirm(u)
+            TimerTarget::PreGateTimeout(u)
+            | TimerTarget::ExecConfirm(u)
             | TimerTarget::StartTimeout(u)
             | TimerTarget::StopTermTimeout(u)
             | TimerTarget::StopKillReapTimeout(u)
+            | TimerTarget::CgroupDrainTimeout(u)
             | TimerTarget::RestartBackoff(u)
             | TimerTarget::HealthWindowReset(u)
             | TimerTarget::RecoveryStopTimeout(u)

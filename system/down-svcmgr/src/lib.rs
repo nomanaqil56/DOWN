@@ -1,5 +1,6 @@
 //! Shared crate exports for `down-svcmgr`.
 
+pub mod cgroup;
 pub mod graph;
 pub mod ipc;
 pub mod main_config {

@@ -225,29 +225,33 @@ impl ControlServer {
         }
     }
 
-    pub fn read_client_request(
-        &mut self,
-        client_id: u64,
-        now_ms: u64,
-    ) -> std::result::Result<Option<DecodedFrame>, ()> {
+    pub fn read_client_request(&mut self, client_id: u64, now_ms: u64) -> ClientRead {
         let Some(client) = self.clients.iter_mut().find(|c| c.id == client_id) else {
-            return Err(());
+            return ClientRead::ClosedOrInvalid;
         };
         let mut buf = [0u8; DEFAULT_MAX_MSG_BYTES + 1];
         match client.stream.recv(&mut buf) {
-            Ok(None) => Ok(None),
-            Ok(Some(0)) => Err(()), // EOF -> drop client cleanly
+            Ok(None) => ClientRead::Pending,
+            Ok(Some(0)) => ClientRead::ClosedOrInvalid,
             Ok(Some(n)) => {
                 client.last_activity_ms = now_ms;
                 match decode_frame(&buf[..n]) {
-                    Ok(frame) => Ok(Some(frame)),
-                    Err(_) => Err(()),
+                    Ok(frame) => ClientRead::Frame(frame),
+                    Err(_) => ClientRead::ClosedOrInvalid,
                 }
             }
-            Err(_) => Err(()),
+            Err(_) => ClientRead::ClosedOrInvalid,
         }
     }
+}
 
+pub enum ClientRead {
+    Pending,
+    Frame(DecodedFrame),
+    ClosedOrInvalid,
+}
+
+impl ControlServer {
     pub fn send_client_response(
         &mut self,
         client_id: u64,

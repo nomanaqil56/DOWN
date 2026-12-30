@@ -53,3 +53,11 @@ if [ -d "${TARGET_DIR}/etc/down/services" ]; then
 		fi
 	done
 fi
+
+# Mount unified cgroup v2 at /sys/fs/cgroup during BusyBox sysinit (`mount -a`) before rcS.
+if [ -f "${TARGET_DIR}/etc/fstab" ]; then
+	chmod 0644 "${TARGET_DIR}/etc/fstab"
+	if ! grep -q '^cgroup2[[:space:]]' "${TARGET_DIR}/etc/fstab"; then
+		printf 'cgroup2\t\t/sys/fs/cgroup\tcgroup2\tnosuid,nodev,noexec\t0\t0\n' >> "${TARGET_DIR}/etc/fstab"
+	fi
+fi

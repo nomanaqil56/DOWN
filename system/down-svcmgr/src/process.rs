@@ -1,4 +1,5 @@
-//! Process creation, `gate_pipe` barrier, correlated `exec_pipe` confirmation, and signaling.
+//! Process creation, `ack_pipe`/`gate_pipe` pre-`'G'` cgroup & capability verification,
+//! correlated `exec_pipe` confirmation, and `cgroup.kill` / fallback signaling.
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -6,23 +7,34 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use down_runtime::error::DownError;
 use down_runtime::sysinfo::read_proc_starttime;
 
+use crate::cgroup::{CgroupRoot, PrepareCgroupError};
 use crate::manifest::{ManifestPolicy, ReadinessMode, RestartPolicy, verify_exec_file};
 use crate::state::{
-    MetaPhase, QuarantineReason, RuntimeStore, ServiceState, StateMetaRecord, UnitSlot,
+    ConfinementClass, MetaPhase, QuarantineReason, RuntimeStore, ServiceState, StateMetaRecord,
+    UnitSlot,
 };
-use crate::sys::{self, ExitDisposition, FdSanitizeMode, O_CLOEXEC, O_RDWR, SIGKILL, SIGTERM};
+use crate::sys::{
+    self, CapDropFault, ChildCredConfig, EPERM, ExitDisposition, FdSanitizeMode, FileCapStatus,
+    O_CLOEXEC, O_RDWR, ProcSecurityStatus, SIGKILL, SIGTERM,
+};
 
+pub const PRE_GATE_TIMEOUT_MS: u64 = 2_000;
 pub const EXEC_CONFIRM_TIMEOUT_MS: u64 = 2_000;
 pub const STOP_KILL_REAP_GRACE_MS: u64 = 1_000;
 pub const PIPE_READ_QUANTUM_BYTES: usize = 4 * 1024;
 pub const FINAL_DRAIN_CAP_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub sanitize_mode: FdSanitizeMode,
     pub simulate_pre_gate_meta_fail: bool,
     pub simulate_gate_write_fail: bool,
     pub skip_sync_reap_probe: bool,
+    pub cap_fault: CapDropFault,
+    pub simulate_file_cap: Option<FileCapStatus>,
+    pub simulate_proc_status: Option<ProcSecurityStatus>,
+    pub simulate_setid_exec: bool,
+    pub require_verified_confined: bool,
 }
 
 impl Default for LaunchOptions {
@@ -32,21 +44,29 @@ impl Default for LaunchOptions {
             simulate_pre_gate_meta_fail: false,
             simulate_gate_write_fail: false,
             skip_sync_reap_probe: false,
+            cap_fault: CapDropFault::None,
+            simulate_file_cap: None,
+            simulate_proc_status: None,
+            simulate_setid_exec: false,
+            require_verified_confined: false,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchResult {
-    /// Child spawned, `PHASE=forked` committed on disk, and `'G'` sent over `gate_pipe`.
+    /// Child spawned inside cgroup (if active) and running pre-`'G'` privilege/capability prep.
+    /// Caller must watch `ack_rd`, `exec_rd`, `pidfd`, and `events_fd` nonblocking in `Epoll`.
+    PendingPreGateAck,
+    /// Child passed pre-`'G'` verification, `PHASE=forked` committed on disk, and `'G'` sent over `gate_pipe`.
     /// Caller must register `exec_rd`, `stdout_rd`, `stderr_rd` in `Epoll` and arm `EXEC_CONFIRM_TIMEOUT_MS`.
     PendingExecConfirm,
-    /// Pre-gate abort initiated asynchronously (gate closed + SIGKILL sent);
-    /// caller must monitor `pidfd` / `SIGCHLD` + bounded reap timer and retain `.meta` until confirmed exit.
+    /// Pre-gate abort initiated asynchronously (gate closed + SIGKILL / cgroup.kill sent);
+    /// caller must monitor `pidfd` / `SIGCHLD` + `cgroup.events` + bounded reap timer and retain `.meta` until confirmed exit.
     PendingPreGateAbort { detail: String },
-    /// Failed before `execve()` ran (pre-launch validation, pre-fork meta error, or pre-'G' child confirmed reaped).
+    /// Failed before execution ran (pre-launch validation, pre-fork meta error, or pre-'G' child confirmed reaped).
     PreExecFailure { detail: String },
-    /// Failed closed before spawning due to existing unowned `MANAGED_SOCKET` or `.meta` conflict.
+    /// Failed closed before spawning due to existing unowned `MANAGED_SOCKET`, occupied cgroup, or `.meta` conflict.
     Quarantined {
         reason: QuarantineReason,
         detail: String,
@@ -81,17 +101,26 @@ pub fn open_dev_null() -> down_runtime::error::Result<OwnedFd> {
     sys::openat_checked(sys::AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC, 0).map_err(DownError::Io)
 }
 
-/// Launches a service strictly following the two-phase `PHASE=launching -> forked` + `gate_pipe` protocol.
+/// Launches a service strictly following the two-phase `PHASE=launching -> forked`,
+/// cgroup placement, capability/NoNewPrivs verification, and `gate_pipe` protocol synchronously
+/// through `'G'` release (for standalone callers/tests without an `Epoll` event loop).
 pub fn launch_unit(
     unit: &mut UnitSlot,
     store: &RuntimeStore,
     policy: &ManifestPolicy,
     devnull_fd: RawFd,
 ) -> LaunchResult {
-    launch_unit_with_options(unit, store, policy, devnull_fd, LaunchOptions::default())
+    launch_unit_with_cgroup(
+        unit,
+        store,
+        policy,
+        None,
+        devnull_fd,
+        LaunchOptions::default(),
+    )
 }
 
-/// Configurable internal launcher supporting deterministic fault-injection testing of sanitization and pre-gate abort.
+/// Configurable internal launcher supporting deterministic fault-injection testing.
 pub fn launch_unit_with_options(
     unit: &mut UnitSlot,
     store: &RuntimeStore,
@@ -99,6 +128,68 @@ pub fn launch_unit_with_options(
     devnull_fd: RawFd,
     options: LaunchOptions,
 ) -> LaunchResult {
+    launch_unit_with_cgroup(unit, store, policy, None, devnull_fd, options)
+}
+
+pub fn launch_unit_with_cgroup(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    policy: &ManifestPolicy,
+    cg_root: Option<&CgroupRoot>,
+    devnull_fd: RawFd,
+    options: LaunchOptions,
+) -> LaunchResult {
+    match start_pre_gate_launch(unit, store, policy, cg_root, devnull_fd, &options) {
+        LaunchResult::PendingPreGateAck => {
+            wait_for_ack_and_complete_launch(unit, store, cg_root, &options)
+        }
+        other => other,
+    }
+}
+
+fn wait_for_ack_and_complete_launch(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
+    options: &LaunchOptions,
+) -> LaunchResult {
+    let deadline = sys::monotonic_now_ms().saturating_add(PRE_GATE_TIMEOUT_MS);
+    loop {
+        match complete_pre_gate_after_ack(unit, store, cg_root, options) {
+            LaunchResult::PendingPreGateAck => {
+                let now = sys::monotonic_now_ms();
+                if now >= deadline {
+                    return abort_pre_gate_timeout(
+                        unit,
+                        store,
+                        cg_root,
+                        options.skip_sync_reap_probe,
+                    );
+                }
+                let ack_raw = unit.ack_rd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+                let ex_raw = unit.exec_rd.as_ref().map(AsRawFd::as_raw_fd);
+                let rem = (deadline - now).min(50) as i32;
+                sys::poll_two_readable(ack_raw, ex_raw, rem);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Phase A of launch (Steps 1–6): pre-fork binary & file-cap audit, optional cgroup creation,
+/// `PHASE=launching` `.meta`, `fork()`, child cgroup placement, returns `PendingPreGateAck`
+/// while child drops caps/`PR_SET_NO_NEW_PRIVS` and writes `'R'` to `ack_wr`.
+pub fn start_pre_gate_launch(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    policy: &ManifestPolicy,
+    cg_root: Option<&CgroupRoot>,
+    devnull_fd: RawFd,
+    options: &LaunchOptions,
+) -> LaunchResult {
+    unit.clear_cgroup_and_security_state();
+    unit.pending_launch_options = options.clone();
+
     if let Err(err) = verify_exec_file(&unit.manifest.exec, policy.trusted_exec_uid, true) {
         unit.state = ServiceState::Failed;
         unit.execution_may_have_occurred = false;
@@ -106,6 +197,38 @@ pub fn launch_unit_with_options(
             detail: format!(
                 "executable check failed for '{}': {err}",
                 unit.manifest.service_id
+            ),
+        };
+    }
+
+    let (exec_fd, mut audit) =
+        match sys::inspect_exec_binary(&unit.manifest.exec, policy.trusted_exec_uid, true) {
+            Ok(res) => res,
+            Err(err) => {
+                unit.state = ServiceState::Failed;
+                unit.execution_may_have_occurred = false;
+                return LaunchResult::PreExecFailure {
+                    detail: format!(
+                        "pre-fork executable open/audit failed for '{}': {err}",
+                        unit.manifest.service_id
+                    ),
+                };
+            }
+        };
+    if let Some(fc) = options.simulate_file_cap {
+        audit.file_cap = fc;
+    }
+    if options.simulate_setid_exec {
+        audit.is_setid = true;
+    }
+
+    if unit.manifest.uid != 0 && !audit.is_elf && options.require_verified_confined {
+        unit.state = ServiceState::Failed;
+        unit.execution_may_have_occurred = false;
+        return LaunchResult::PreExecFailure {
+            detail: format!(
+                "[SCRIPT_UNSUPPORTED_FOR_VERIFIED_CONFINED] '{}' executable '{}' is not ELF; script execution is explicitly rejected on VerifiedConfined path",
+                unit.manifest.service_id, unit.manifest.exec
             ),
         };
     }
@@ -147,6 +270,88 @@ pub fn launch_unit_with_options(
         }
     }
 
+    if unit.manifest.supplementary_gids.is_empty() {
+        unit.state = ServiceState::Failed;
+        unit.execution_may_have_occurred = false;
+        return LaunchResult::PreExecFailure {
+            detail: format!(
+                "group-resolution missing for '{}': refusing launch without supplementary groups",
+                unit.manifest.service_id
+            ),
+        };
+    }
+
+    let cg_active = cg_root.is_some_and(CgroupRoot::is_active);
+    let mut service_cg = None;
+    if let Some(root) = cg_root.filter(|r| r.is_active()) {
+        match root.prepare_fresh_service_cgroup(&unit.manifest.service_id) {
+            Ok(cg) => {
+                unit.cgroup_rel_path = Some(cg.cgroup_rel_path.clone());
+                unit.contained = true;
+                service_cg = Some(cg);
+            }
+            Err(PrepareCgroupError::Occupied(msg)) => {
+                unit.state = ServiceState::Quarantined;
+                unit.quarantine_reason = QuarantineReason::CgroupOccupied;
+                return LaunchResult::Quarantined {
+                    reason: QuarantineReason::CgroupOccupied,
+                    detail: msg,
+                };
+            }
+            Err(PrepareCgroupError::Failed(msg)) => {
+                unit.state = ServiceState::Failed;
+                unit.execution_may_have_occurred = false;
+                return LaunchResult::PreExecFailure { detail: msg };
+            }
+        }
+    }
+
+    let cur_euid = sys::current_euid();
+    let cur_egid = sys::current_egid();
+    let has_root_group = unit.manifest.gid == 0 || unit.manifest.supplementary_gids.contains(&0);
+    let hierarchy_safe = cg_root.is_some_and(|r| r.verify_hierarchy_safe_for_confined());
+    let user_ns_disabled = cg_root.is_some_and(|r| r.user_ns_disabled);
+    let exec_fcaps_clean = !audit.is_setid && audit.file_cap.is_clean();
+
+    // Candidate VerifiedConfined eligibility BEFORE runtime child/parent status check.
+    // NEVER upgrades purely on `uid != 0`; requires all kernel/FS/executable conditions!
+    let candidate_verified = cg_active
+        && unit.manifest.uid != 0
+        && !has_root_group
+        && hierarchy_safe
+        && user_ns_disabled
+        && audit.is_clean_verified_elf()
+        && (cur_euid == 0 || options.simulate_proc_status.is_some());
+
+    if options.require_verified_confined && !candidate_verified {
+        unit.cgroup = service_cg;
+        return abort_pre_fork(
+            unit,
+            store,
+            cg_root,
+            &format!(
+                "[VERIFIED_CONFINEMENT_REQUIRED] '{}' failed pre-fork VerifiedConfined prerequisites (cg_active={cg_active}, uid={}, root_grp={has_root_group}, hierarchy_safe={hierarchy_safe}, user_ns_disabled={user_ns_disabled}, elf={}, script={}, setid={}, fcap={})",
+                unit.manifest.service_id,
+                unit.manifest.uid,
+                audit.is_elf,
+                audit.is_script,
+                audit.is_setid,
+                audit.file_cap.label()
+            ),
+        );
+    }
+
+    let initial_class = if !cg_active {
+        ConfinementClass::Uncontained
+    } else if unit.manifest.uid == 0 || has_root_group {
+        ConfinementClass::CooperativeRoot
+    } else {
+        // Starts conservative even for candidate VerifiedConfined until `'R'` + `/proc/<pid>/status` pass!
+        ConfinementClass::UnverifiedNonRoot
+    };
+    unit.confinement_class = initial_class;
+    unit.security_exec_fcaps_absent = exec_fcaps_clean;
+
     unit.generation = unit.generation.saturating_add(1);
     let launching_rec = StateMetaRecord {
         service_id: unit.manifest.service_id.clone(),
@@ -160,9 +365,19 @@ pub fn launch_unit_with_options(
         pid: None,
         pgid: None,
         starttime: None,
+        cgroup_path: unit.cgroup_rel_path.clone(),
+        contained: unit.contained,
+        confinement_class: Some(initial_class),
+        effective_uid: Some(unit.manifest.uid),
+        effective_gid: Some(unit.manifest.gid),
+        no_new_privs: Some(false),
+        caps_cleared: Some(false),
+        exec_fcaps_absent: Some(exec_fcaps_clean),
     };
 
     if let Err(err) = store.write_meta_atomic(&launching_rec) {
+        unit.cgroup = service_cg;
+        cleanup_unit_empty_cgroup(unit, cg_root);
         unit.state = ServiceState::Failed;
         unit.execution_may_have_occurred = false;
         return LaunchResult::PreExecFailure {
@@ -170,63 +385,78 @@ pub fn launch_unit_with_options(
         };
     }
     unit.meta_retained = true;
+    unit.cgroup = service_cg;
 
     let Ok(prepared) = PreparedExecArgs::build(unit, store) else {
-        let _ = store.remove_meta_if_present(&unit.manifest.service_id);
-        unit.meta_retained = false;
-        unit.state = ServiceState::Failed;
-        unit.execution_may_have_occurred = false;
-        return LaunchResult::PreExecFailure {
-            detail: "invalid NUL byte in EXEC or ARGUMENTS".to_string(),
-        };
+        return abort_pre_fork(
+            unit,
+            store,
+            cg_root,
+            "invalid NUL byte in EXEC or ARGUMENTS",
+        );
     };
 
     let Ok((stdout_rd, stdout_wr)) = sys::pipe2_cloexec() else {
-        return abort_pre_fork(unit, store, "pipe2(stdout) failed");
+        return abort_pre_fork(unit, store, cg_root, "pipe2(stdout) failed");
     };
     let Ok((stderr_rd, stderr_wr)) = sys::pipe2_cloexec() else {
-        return abort_pre_fork(unit, store, "pipe2(stderr) failed");
+        return abort_pre_fork(unit, store, cg_root, "pipe2(stderr) failed");
     };
     let Ok((exec_rd, exec_wr)) = sys::pipe2_cloexec() else {
-        return abort_pre_fork(unit, store, "pipe2(exec) failed");
+        return abort_pre_fork(unit, store, cg_root, "pipe2(exec) failed");
     };
     let Ok((gate_rd, gate_wr)) = sys::pipe2_cloexec() else {
-        return abort_pre_fork(unit, store, "pipe2(gate) failed");
+        return abort_pre_fork(unit, store, cg_root, "pipe2(gate) failed");
+    };
+    let Ok((ack_rd, ack_wr)) = sys::pipe2_cloexec() else {
+        return abort_pre_fork(unit, store, cg_root, "pipe2(ack) failed");
     };
 
     if sys::set_nonblocking_fd(&stdout_rd).is_err()
         || sys::set_nonblocking_fd(&stderr_rd).is_err()
         || sys::set_nonblocking_fd(&exec_rd).is_err()
+        || sys::set_nonblocking_fd(&ack_rd).is_err()
     {
-        return abort_pre_fork(unit, store, "fcntl(O_NONBLOCK) on parent read ends failed");
+        return abort_pre_fork(
+            unit,
+            store,
+            cg_root,
+            "fcntl(O_NONBLOCK) on parent read ends failed",
+        );
     }
 
-    if unit.manifest.supplementary_gids.is_empty() {
-        unit.state = ServiceState::Failed;
-        unit.execution_may_have_occurred = false;
-        return LaunchResult::PreExecFailure {
-            detail: format!(
-                "group-resolution missing for '{}': refusing launch without supplementary groups",
-                unit.manifest.service_id
-            ),
-        };
-    }
-
-    let cur_euid = sys::current_euid();
-    let cur_egid = sys::current_egid();
     let apply_credentials = if cur_euid == 0 {
-        // Privileged root manager MUST always apply setgroups -> setgid -> setuid (even for uid=0)
-        // so inherited root groups cannot leak.
         true
     } else {
         let Ok(mut cur_sup) = sys::current_supplementary_groups() else {
-            return abort_pre_fork(unit, store, "cannot read caller supplementary groups");
+            return abort_pre_fork(
+                unit,
+                store,
+                cg_root,
+                "cannot read caller supplementary groups",
+            );
         };
         cur_sup.sort_unstable();
         cur_sup.dedup();
         unit.manifest.uid != cur_euid
             || unit.manifest.gid != cur_egid
             || unit.manifest.supplementary_gids != cur_sup
+    };
+
+    let enforce_cap_zero_and_nnp =
+        (cur_euid == 0 && unit.manifest.uid != 0) || options.cap_fault != CapDropFault::None;
+    let use_execveat = audit.is_elf && !audit.is_script;
+    let cap_last_cap = cg_root.map_or_else(sys::query_cap_last_cap, |r| r.cap_last_cap);
+
+    let cred_cfg = ChildCredConfig {
+        uid: unit.manifest.uid,
+        gid: unit.manifest.gid,
+        drop_privs: apply_credentials,
+        enforce_cap_zero_and_nnp,
+        cap_last_cap,
+        use_execveat,
+        sanitize_mode: options.sanitize_mode,
+        cap_fault: options.cap_fault,
     };
     let sup_groups_ptr = unit.manifest.supplementary_gids.as_ptr();
     let sup_groups_len = unit.manifest.supplementary_gids.len();
@@ -238,7 +468,8 @@ pub fn launch_unit_with_options(
             drop(stderr_rd);
             drop(exec_rd);
             drop(gate_wr);
-            // SAFETY: Single-threaded parent; `prepared` & `unit.manifest.supplementary_gids` remain valid until `execve`.
+            drop(ack_rd);
+            // SAFETY: Single-threaded parent; `prepared`, `exec_fd`, and `supplementary_gids` stay valid until `execveat`/`execve`.
             unsafe {
                 sys::child_exec_trampoline(
                     store.mgr_pid,
@@ -247,12 +478,11 @@ pub fn launch_unit_with_options(
                     stderr_wr.as_raw_fd(),
                     exec_wr.as_raw_fd(),
                     gate_rd.as_raw_fd(),
-                    unit.manifest.uid,
-                    unit.manifest.gid,
-                    apply_credentials,
+                    ack_wr.as_raw_fd(),
+                    exec_fd.as_raw_fd(),
+                    cred_cfg,
                     sup_groups_ptr,
                     sup_groups_len,
-                    options.sanitize_mode,
                     prepared.exec_cstr.as_ptr().cast::<u8>(),
                     prepared.argv_ptrs.as_ptr(),
                     prepared.envp_ptrs.as_ptr(),
@@ -260,15 +490,16 @@ pub fn launch_unit_with_options(
             }
         }
         Err(err) => {
-            return abort_pre_fork(unit, store, &format!("fork() failed: {err}"));
+            return abort_pre_fork(unit, store, cg_root, &format!("fork() failed: {err}"));
         }
     };
 
-    // Parent closes child-side FDs immediately while keeping `gate_wr` closed until `PHASE=forked` commits.
     drop(stdout_wr);
     drop(stderr_wr);
     drop(exec_wr);
     drop(gate_rd);
+    drop(ack_wr);
+    drop(exec_fd);
     drop(prepared);
 
     let _ = sys::try_setpgid(child_pid, child_pid);
@@ -278,41 +509,265 @@ pub fn launch_unit_with_options(
         return abort_pre_gate_child(
             unit,
             store,
+            cg_root,
             child_pid,
             pidfd,
             gate_wr,
-            "failed reading child /proc/<pid>/stat starttime prior to gate release",
+            "failed reading child /proc/<pid>/stat starttime prior to cgroup placement",
             options.skip_sync_reap_probe,
         );
     };
 
-    let forked_rec = StateMetaRecord {
-        phase: MetaPhase::Forked,
-        pid: Some(child_pid),
-        pgid: Some(child_pid),
-        starttime: Some(starttime),
-        ..launching_rec
-    };
-    if let Err(err) = write_forked_res(options.simulate_pre_gate_meta_fail, || {
-        store.write_meta_atomic(&forked_rec)
-    }) {
+    // Place child into its cgroup strictly BEFORE releasing `'G'` (Step 6).
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref())
+        && let Err(err) = cg.place_child_pid(child_pid, &root.config.faults)
+    {
         return abort_pre_gate_child(
             unit,
             store,
+            cg_root,
             child_pid,
             pidfd,
             gate_wr,
-            &err,
+            &format!("failed placing PID={child_pid} into cgroup.procs: {err}"),
             options.skip_sync_reap_probe,
         );
     }
 
-    // Release 1-byte `'G'` gate to allow child `execve()`.
+    unit.state = ServiceState::Starting;
+    unit.pid = Some(child_pid);
+    unit.pgid = Some(child_pid);
+    unit.starttime = Some(starttime);
+    unit.pidfd = pidfd;
+    unit.execution_may_have_occurred = false;
+    unit.pre_gate_ack_received = false;
+    unit.exec_eof_observed = false;
+    unit.exec_timeout_triggered = false;
+    unit.pre_gate_abort_pending = false;
+    unit.stop_sigkill_sent = false;
+    unit.exec_errno_len = 0;
+    unit.exec_errno_buf = [0; 4];
+    unit.exec_rd = Some(exec_rd);
+    unit.ack_rd = Some(ack_rd);
+    unit.gate_wr = Some(gate_wr);
+    unit.stdout_rd = Some(stdout_rd);
+    unit.stderr_rd = Some(stderr_rd);
+    unit.stdout_buf.clear();
+    unit.stderr_buf.clear();
+    // Stash whether parent should demand VerifiedConfined proof once `'R'` arrives.
+    unit.post_exec_quarantine_reason = if candidate_verified {
+        None
+    } else if !cg_active {
+        Some(QuarantineReason::ProcessTreeUnverifiedPhase1)
+    } else if unit.manifest.uid == 0 || has_root_group {
+        Some(QuarantineReason::RootContainmentUnsandboxed)
+    } else {
+        Some(QuarantineReason::UnverifiedNonRootSecurity)
+    };
+
+    LaunchResult::PendingPreGateAck
+}
+
+/// Phase B of launch (Steps 7–9): awaits `'R'` on `ack_rd`, validates 4-part cgroup placement,
+/// verifies `/proc/<pid>/status` (`NoNewPrivs=1`, 5 capability sets == 0), persists durable
+/// `PHASE=forked` `.meta` with `CONFINEMENT_CLASS`, and releases `'G'`.
+pub fn complete_pre_gate_after_ack(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
+    options: &LaunchOptions,
+) -> LaunchResult {
+    let Some(ref ack_rd) = unit.ack_rd else {
+        return LaunchResult::PendingExecConfirm;
+    };
+    let mut b = [0u8; 1];
+    match sys::read_nonblocking(ack_rd.as_raw_fd(), &mut b) {
+        Ok(None) => return LaunchResult::PendingPreGateAck,
+        Ok(Some(1)) if b[0] == b'R' => {
+            unit.ack_rd = None;
+            unit.pre_gate_ack_received = true;
+        }
+        Ok(Some(_)) | Err(_) => {
+            // Child died / failed pre-'R' before gate release! Drain any errno from exec_rd.
+            unit.ack_rd = None;
+            let pre_errno = match read_exec_pipe_nonblocking(unit) {
+                ExecPipeRead::Errno(e) => Some(e),
+                _ => None,
+            };
+            let detail = if let Some(errno) = pre_errno {
+                format!(
+                    "[CAPABILITY_VERIFICATION_FAILED] child pre-'R' setup failed errno={errno} ({})",
+                    std::io::Error::from_raw_os_error(errno)
+                )
+            } else {
+                "[CAPABILITY_VERIFICATION_FAILED] child closed ack_pipe before signaling ready"
+                    .to_string()
+            };
+            let pid = unit.pid.unwrap_or(0);
+            let pidfd = unit.pidfd.take();
+            let gate_wr = unit.gate_wr.take();
+            return abort_pre_gate_optional(
+                unit,
+                store,
+                cg_root,
+                pid,
+                pidfd,
+                gate_wr,
+                &detail,
+                options.skip_sync_reap_probe,
+                pre_errno,
+            );
+        }
+    }
+
+    let pid = unit.pid.unwrap_or(0);
+    let starttime = unit.starttime.unwrap_or(0);
+
+    // Step 7a: 4-part cgroup placement readback verification BEFORE `'G'`.
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref())
+        && let Err(err) = cg.verify_placement(
+            pid,
+            starttime,
+            root.config.verify_cgroup2_magic,
+            &root.config.faults,
+        )
+    {
+        let pidfd = unit.pidfd.take();
+        let gate_wr = unit.gate_wr.take();
+        return abort_pre_gate_optional(
+            unit,
+            store,
+            cg_root,
+            pid,
+            pidfd,
+            gate_wr,
+            &err,
+            options.skip_sync_reap_probe,
+            None,
+        );
+    }
+
+    // Step 7b: Parent `/proc/<pid>/status` security verification BEFORE `'G'`.
+    let candidate_verified = unit.contained && unit.post_exec_quarantine_reason.is_none();
+    let proc_status_res = match &options.simulate_proc_status {
+        Some(mock) => Ok(mock.clone()),
+        None => sys::read_proc_status_security(pid),
+    };
+
+    match proc_status_res {
+        Ok(status) => {
+            unit.security_no_new_privs = status.no_new_privs == 1;
+            unit.security_caps_cleared = status.cap_eff == 0
+                && status.cap_prm == 0
+                && status.cap_inh == 0
+                && status.cap_bnd == 0
+                && status.cap_amb == 0;
+            if candidate_verified {
+                if let Err(err) =
+                    status.verify_verified_confined(unit.manifest.uid, unit.manifest.gid)
+                {
+                    let pidfd = unit.pidfd.take();
+                    let gate_wr = unit.gate_wr.take();
+                    return abort_pre_gate_optional(
+                        unit,
+                        store,
+                        cg_root,
+                        pid,
+                        pidfd,
+                        gate_wr,
+                        &format!(
+                            "[CAPABILITY_VERIFICATION_FAILED] parent /proc/{pid}/status check failed: {err}"
+                        ),
+                        options.skip_sync_reap_probe,
+                        Some(EPERM),
+                    );
+                }
+                unit.confinement_class = ConfinementClass::VerifiedConfined;
+            }
+        }
+        Err(err) => {
+            if candidate_verified {
+                let pidfd = unit.pidfd.take();
+                let gate_wr = unit.gate_wr.take();
+                return abort_pre_gate_optional(
+                    unit,
+                    store,
+                    cg_root,
+                    pid,
+                    pidfd,
+                    gate_wr,
+                    &format!(
+                        "[CAPABILITY_VERIFICATION_FAILED] unreadable /proc/{pid}/status: {err}"
+                    ),
+                    options.skip_sync_reap_probe,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Step 8: Persist durable `PHASE=forked` `.meta` including exact verified `CONFINEMENT_CLASS`.
+    let forked_rec = StateMetaRecord {
+        service_id: unit.manifest.service_id.clone(),
+        phase: MetaPhase::Forked,
+        generation: unit.generation,
+        parent_mgr_pid: store.mgr_pid,
+        parent_mgr_starttime: store.mgr_starttime,
+        exec_path: unit.manifest.exec.clone(),
+        managed_sockets: unit.manifest.managed_sockets.clone(),
+        started_monotonic_ns: sys::monotonic_now_ns(),
+        pid: Some(pid),
+        pgid: Some(pid),
+        starttime: Some(starttime),
+        cgroup_path: unit.cgroup_rel_path.clone(),
+        contained: unit.contained,
+        confinement_class: Some(unit.confinement_class),
+        effective_uid: Some(unit.manifest.uid),
+        effective_gid: Some(unit.manifest.gid),
+        no_new_privs: Some(unit.security_no_new_privs),
+        caps_cleared: Some(unit.security_caps_cleared),
+        exec_fcaps_absent: Some(unit.security_exec_fcaps_absent),
+    };
+    if let Err(err) = write_forked_res(options.simulate_pre_gate_meta_fail, || {
+        store.write_meta_atomic(&forked_rec)
+    }) {
+        let pidfd = unit.pidfd.take();
+        let gate_wr = unit.gate_wr.take();
+        return abort_pre_gate_optional(
+            unit,
+            store,
+            cg_root,
+            pid,
+            pidfd,
+            gate_wr,
+            &err,
+            options.skip_sync_reap_probe,
+            None,
+        );
+    }
+
+    // Step 9: Release 1-byte `'G'` gate to allow `execveat`/`execve`.
+    let Some(gate_wr) = unit.gate_wr.take() else {
+        let pidfd = unit.pidfd.take();
+        return abort_pre_gate_optional(
+            unit,
+            store,
+            cg_root,
+            pid,
+            pidfd,
+            None,
+            "missing gate_wr before `'G'` release",
+            options.skip_sync_reap_probe,
+            None,
+        );
+    };
     if options.simulate_gate_write_fail {
+        let pidfd = unit.pidfd.take();
         return abort_pre_gate_child(
             unit,
             store,
-            child_pid,
+            cg_root,
+            pid,
             pidfd,
             gate_wr,
             "simulated gate_pipe release failure before execve",
@@ -320,10 +775,12 @@ pub fn launch_unit_with_options(
         );
     }
     if let Err(err) = sys::write_all_raw(gate_wr.as_raw_fd(), b"G") {
+        let pidfd = unit.pidfd.take();
         return abort_pre_gate_child(
             unit,
             store,
-            child_pid,
+            cg_root,
+            pid,
             pidfd,
             gate_wr,
             &format!("failed writing gate_pipe release byte: {err}"),
@@ -332,29 +789,50 @@ pub fn launch_unit_with_options(
     }
     drop(gate_wr);
 
-    unit.state = ServiceState::Starting;
-    unit.pid = Some(child_pid);
-    unit.pgid = Some(child_pid);
-    unit.starttime = Some(starttime);
-    unit.pidfd = pidfd;
     unit.execution_may_have_occurred = true;
-    unit.exec_eof_observed = false;
-    unit.exec_timeout_triggered = false;
-    unit.pre_gate_abort_pending = false;
-    unit.stop_sigkill_sent = false;
-    unit.exec_errno_len = 0;
-    unit.exec_errno_buf = [0; 4];
-    unit.exec_rd = Some(exec_rd);
-    unit.stdout_rd = Some(stdout_rd);
-    unit.stderr_rd = Some(stderr_rd);
-    unit.stdout_buf.clear();
-    unit.stderr_buf.clear();
-
     LaunchResult::PendingExecConfirm
 }
 
-fn abort_pre_fork(unit: &mut UnitSlot, store: &RuntimeStore, reason: &str) -> LaunchResult {
+pub fn abort_pre_gate_timeout(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
+    skip_sync_reap_probe: bool,
+) -> LaunchResult {
+    let pid = unit.pid.unwrap_or(0);
+    let pidfd = unit.pidfd.take();
+    let gate_wr = unit.gate_wr.take();
+    abort_pre_gate_optional(
+        unit,
+        store,
+        cg_root,
+        pid,
+        pidfd,
+        gate_wr,
+        "pre-gate handshake timed out before `'G'` release",
+        skip_sync_reap_probe,
+        None,
+    )
+}
+
+fn cleanup_unit_empty_cgroup(unit: &mut UnitSlot, cg_root: Option<&CgroupRoot>) {
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.take())
+        && root
+            .verify_and_remove_empty_service_cgroup(&cg, None)
+            .is_err()
+    {
+        unit.cgroup = Some(cg);
+    }
+}
+
+fn abort_pre_fork(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
+    reason: &str,
+) -> LaunchResult {
     unit.execution_may_have_occurred = false;
+    cleanup_unit_empty_cgroup(unit, cg_root);
     if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
         unit.state = ServiceState::Quarantined;
         unit.quarantine_reason = QuarantineReason::UnownedManagedSocket;
@@ -383,40 +861,100 @@ fn write_forked_res(
     write_fn().map_err(|err| format!("failed persisting PHASE=forked before gate release: {err}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn abort_pre_gate_child(
     unit: &mut UnitSlot,
     store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
     child_pid: i32,
     pidfd: Option<OwnedFd>,
     gate_wr: OwnedFd,
     reason: &str,
     skip_sync_reap_probe: bool,
 ) -> LaunchResult {
-    // Close gate first so trampoline cannot enter execve() even if signaled slightly later.
+    abort_pre_gate_optional(
+        unit,
+        store,
+        cg_root,
+        child_pid,
+        pidfd,
+        Some(gate_wr),
+        reason,
+        skip_sync_reap_probe,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abort_pre_gate_optional(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    cg_root: Option<&CgroupRoot>,
+    child_pid: i32,
+    pidfd: Option<OwnedFd>,
+    gate_wr: Option<OwnedFd>,
+    reason: &str,
+    skip_sync_reap_probe: bool,
+    errno_hint: Option<i32>,
+) -> LaunchResult {
     drop(gate_wr);
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref()) {
+        let _ = cg.send_cgroup_kill(&root.config.faults);
+    }
     if let Some(ref pfd) = pidfd {
         let _ = sys::pidfd_send_signal(pfd, SIGKILL);
-    } else {
+    } else if child_pid > 0 {
         let _ = sys::kill_raw(child_pid, SIGKILL);
     }
     unit.execution_may_have_occurred = false;
 
-    // Single nonblocking probe unless test requests deterministic async handoff;
-    // never sleep or block waiting for child exit.
-    if !skip_sync_reap_probe && matches!(sys::waitpid_nohang(child_pid), Ok(Some(_))) {
-        unit.pre_gate_abort_pending = false;
+    if !skip_sync_reap_probe
+        && child_pid > 0
+        && let Ok(Some((_, disp))) = sys::waitpid_nohang(child_pid)
+    {
+        unit.last_exit = Some(disp);
         unit.clear_process_handles();
-        return abort_pre_fork(unit, store, reason);
+        if errno_hint.is_some() {
+            unit.quarantine_reason = QuarantineReason::CapabilityVerificationFailed;
+        }
+        let cg_ready = match (cg_root, unit.cgroup.take()) {
+            (Some(root), Some(cg)) => {
+                if root
+                    .verify_and_remove_empty_service_cgroup(&cg, None)
+                    .is_ok()
+                {
+                    true
+                } else {
+                    unit.cgroup = Some(cg);
+                    false
+                }
+            }
+            _ => true,
+        };
+        if cg_ready {
+            unit.pre_gate_abort_pending = false;
+            return abort_pre_fork(unit, store, cg_root, reason);
+        }
+        // Main child already reaped (`unit.pid == None`); await ONLY cgroup drain asynchronously!
+        unit.stop_sigkill_sent = true;
+        unit.pre_gate_abort_pending = true;
+        unit.awaiting_cgroup_drain = unit.cgroup.is_some();
+        unit.state = ServiceState::Stopping;
+        return LaunchResult::PendingPreGateAbort {
+            detail: reason.to_string(),
+        };
     }
 
     unit.exec_rd = None;
+    unit.ack_rd = None;
     unit.stdout_rd = None;
     unit.stderr_rd = None;
-    unit.pid = Some(child_pid);
-    unit.pgid = Some(child_pid);
+    unit.pid = if child_pid > 0 { Some(child_pid) } else { None };
+    unit.pgid = if child_pid > 0 { Some(child_pid) } else { None };
     unit.pidfd = pidfd;
     unit.stop_sigkill_sent = true;
     unit.pre_gate_abort_pending = true;
+    unit.awaiting_cgroup_drain = unit.cgroup.is_some();
     unit.state = ServiceState::Stopping;
     LaunchResult::PendingPreGateAbort {
         detail: reason.to_string(),
@@ -530,6 +1068,14 @@ pub fn handle_exec_pipe_ready(
                         pid: Some(pid),
                         pgid: unit.pgid.or(Some(pid)),
                         starttime: Some(st),
+                        cgroup_path: unit.cgroup_rel_path.clone(),
+                        contained: unit.contained,
+                        confinement_class: Some(unit.confinement_class),
+                        effective_uid: Some(unit.manifest.uid),
+                        effective_gid: Some(unit.manifest.gid),
+                        no_new_privs: Some(unit.security_no_new_privs),
+                        caps_cleared: Some(unit.security_caps_cleared),
+                        exec_fcaps_absent: Some(unit.security_exec_fcaps_absent),
                     };
                     if let Err(err) = store.write_meta_atomic(&rec) {
                         // Case I: post-execve .meta update failed -> fail closed Stopping -> Quarantined.
@@ -582,10 +1128,18 @@ pub fn signal_unit_term(unit: &UnitSlot) {
     send_signal_to_unit(unit, SIGTERM);
 }
 
+/// Sends `SIGKILL` safely via `cgroup.kill` (if contained), `-pgid`, and `pidfd_send_signal`.
+pub fn signal_unit_kill_with_cgroup(unit: &mut UnitSlot, cg_root: Option<&CgroupRoot>) {
+    unit.stop_sigkill_sent = true;
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref()) {
+        let _ = cg.send_cgroup_kill(&root.config.faults);
+    }
+    send_signal_to_unit(unit, SIGKILL);
+}
+
 /// Sends `SIGKILL` safely via `-pgid` and `pidfd_send_signal`.
 pub fn signal_unit_kill(unit: &mut UnitSlot) {
-    unit.stop_sigkill_sent = true;
-    send_signal_to_unit(unit, SIGKILL);
+    signal_unit_kill_with_cgroup(unit, None);
 }
 
 fn send_signal_to_unit(unit: &UnitSlot, sig: i32) {
@@ -606,23 +1160,62 @@ fn send_signal_to_unit(unit: &UnitSlot, sig: i32) {
     }
 }
 
-/// Classifies child exit when `SIGCHLD` reaps `unit.pid`, applying Phase 1 fail-closed rules.
-pub fn classify_reaped_exit(
+/// Context inputs for classifying a reaped process exit with optional cgroup v2 drain.
+#[derive(Debug, Clone, Copy)]
+pub struct ReapExitContext {
+    pub disp: ExitDisposition,
+    pub shutting_down: bool,
+    pub stop_requested_by_operator: bool,
+    pub restart_requested_by_operator: bool,
+    pub confirmed_pre_exec_errno: Option<i32>,
+    pub now_ms: u64,
+}
+
+/// Evaluates termination/drain once `unit.pid` is reaped (and optionally `cgroup.events` drained).
+/// Returns `(new_state, log_message, needs_async_cgroup_drain)`.
+pub fn classify_reaped_exit_with_cgroup(
     unit: &mut UnitSlot,
     store: &RuntimeStore,
-    disp: ExitDisposition,
-    shutting_down: bool,
-    confirmed_pre_exec_errno: Option<i32>,
-    now_ms: u64,
-) -> (ServiceState, Option<String>) {
+    cg_root: Option<&CgroupRoot>,
+    ctx: ReapExitContext,
+) -> (ServiceState, Option<String>, bool) {
+    let ReapExitContext {
+        disp,
+        shutting_down,
+        stop_requested_by_operator,
+        restart_requested_by_operator,
+        confirmed_pre_exec_errno,
+        now_ms,
+    } = ctx;
+
     unit.last_exit = Some(disp);
     let was_pre_gate_abort = unit.pre_gate_abort_pending;
 
     if was_pre_gate_abort {
-        // Confirmed pre-gate termination: execution is known never to have occurred.
-        // Check MANAGED_SOCKET == ENOENT before removing `.meta`.
         unit.execution_may_have_occurred = false;
         unit.clear_process_handles();
+        if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref()) {
+            let _ = cg.send_cgroup_kill(&root.config.faults);
+            if let Err(err) = root.verify_and_remove_empty_service_cgroup(cg, None) {
+                if err.contains("[MISSING_CGROUP_FOR_CONTAINED_META]") {
+                    let msg = format!(
+                        "[MISSING_CGROUP_FOR_CONTAINED_META] pre-gate cgroup '{}' disappeared during abort",
+                        cg.cgroup_rel_path
+                    );
+                    unit.cgroup = None;
+                    unit.awaiting_cgroup_drain = false;
+                    unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
+                    unit.state = ServiceState::Quarantined;
+                    return (ServiceState::Quarantined, Some(msg), false);
+                }
+                unit.awaiting_cgroup_drain = true;
+                unit.state = ServiceState::Stopping;
+                unit.pre_gate_abort_pending = true;
+                return (ServiceState::Stopping, None, true);
+            }
+            unit.cgroup = None;
+        }
+        unit.awaiting_cgroup_drain = false;
         if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
             unit.state = ServiceState::Quarantined;
             unit.quarantine_reason = QuarantineReason::UnownedManagedSocket;
@@ -631,25 +1224,21 @@ pub fn classify_reaped_exit(
                 Some(format!(
                     "[UNOWNED_MANAGED_SOCKET] pre-gate abort reap found existing socket '{sock}'"
                 )),
+                false,
             );
         }
         let _ = store.remove_meta_if_present(&unit.manifest.service_id);
         unit.meta_retained = false;
-        if shutting_down {
+        if shutting_down || stop_requested_by_operator {
             unit.state = ServiceState::Stopped;
             return (
                 ServiceState::Stopped,
-                Some("pre-gate aborted child reaped cleanly during shutdown".to_string()),
+                Some("pre-gate aborted child reaped cleanly during shutdown/stop".to_string()),
+                false,
             );
         }
-        return transition_pre_exec_failure(unit, 125 /* ECANCELED */, now_ms);
-    }
-
-    if shutting_down {
-        // Ordinary SHUTDOWN: retain uncertain post-exec .meta/sockets untouched until tmpfs clears on reboot.
-        unit.clear_process_handles();
-        unit.state = ServiceState::Stopped;
-        return (ServiceState::Stopped, None);
+        let (st, msg) = transition_pre_exec_failure(unit, 125 /* ECANCELED */, now_ms);
+        return (st, msg, false);
     }
 
     // Drain any buffered exec_pipe data BEFORE classifying a `Starting` exit (`SIGCHLD`-first guard).
@@ -665,11 +1254,36 @@ pub fn classify_reaped_exit(
         ExecPipeRead::CleanEof
     };
 
+    let prev_state = unit.state;
     unit.clear_process_handles();
 
     if let ExecPipeRead::Errno(errno) = piped {
-        // Outcome B: confirmed execve() NEVER succeeded!
+        // Outcome B: confirmed execve/execveat NEVER succeeded!
         unit.execution_may_have_occurred = false;
+        if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref()) {
+            let _ = cg.send_cgroup_kill(&root.config.faults);
+            if let Err(err) = root.verify_and_remove_empty_service_cgroup(cg, None) {
+                if err.contains("[MISSING_CGROUP_FOR_CONTAINED_META]") {
+                    let msg = format!(
+                        "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup '{}' vanished on pre-exec errno={errno}",
+                        cg.cgroup_rel_path
+                    );
+                    unit.cgroup = None;
+                    unit.awaiting_cgroup_drain = false;
+                    unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
+                    unit.state = ServiceState::Quarantined;
+                    return (ServiceState::Quarantined, Some(msg), false);
+                }
+                unit.exec_errno_buf = errno.to_ne_bytes();
+                unit.exec_errno_len = 4;
+                unit.pre_gate_abort_pending = true;
+                unit.awaiting_cgroup_drain = true;
+                unit.state = ServiceState::Stopping;
+                return (ServiceState::Stopping, None, true);
+            }
+            unit.cgroup = None;
+        }
+        unit.awaiting_cgroup_drain = false;
         if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
             unit.state = ServiceState::Quarantined;
             unit.quarantine_reason = QuarantineReason::UnownedManagedSocket;
@@ -678,55 +1292,303 @@ pub fn classify_reaped_exit(
                 Some(format!(
                     "[UNOWNED_MANAGED_SOCKET] unexpected socket '{sock}' present after exec errno={errno}"
                 )),
+                false,
             );
         }
         let _ = store.remove_meta_if_present(&unit.manifest.service_id);
         unit.meta_retained = false;
-        return transition_pre_exec_failure(unit, errno, now_ms);
+        let (st, msg) = transition_pre_exec_failure(unit, errno, now_ms);
+        return (st, msg, false);
     }
 
     if unit.exec_timeout_triggered {
-        // Outcome D: retain .meta & sockets -> Quarantined.
-        unit.state = ServiceState::Quarantined;
-        unit.quarantine_reason = QuarantineReason::ProcessTreeUnverifiedPhase1;
-        return (
-            ServiceState::Quarantined,
-            Some(format!(
-                "[PROCESS_TREE_UNVERIFIED_PHASE1] '{}' killed on EXEC_CONFIRM_TIMEOUT ({})",
-                unit.manifest.service_id,
-                disp.format_short()
-            )),
+        unit.post_exec_quarantine_reason = Some(QuarantineReason::ProcessTreeUnverifiedPhase1);
+    } else if prev_state == ServiceState::Starting {
+        unit.post_exec_quarantine_reason = Some(QuarantineReason::AmbiguousExecConfirmation);
+    }
+
+    // If active cgroup v2 exists: NEVER accept main-PID reap as tree termination!
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.as_ref())
+        && root.is_active()
+    {
+        match cg.is_populated(&root.config.faults) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Cgroup disappeared mid-run -> fail closed immediately!
+                let msg = format!(
+                    "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup '{}' vanished mid-run ({}); retaining .meta & sockets",
+                    cg.cgroup_rel_path,
+                    disp.format_short()
+                );
+                unit.cgroup = None;
+                unit.awaiting_cgroup_drain = false;
+                unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
+                unit.state = ServiceState::Quarantined;
+                return (ServiceState::Quarantined, Some(msg), false);
+            }
+            Err(_) | Ok(true) => {
+                // Live setsid()/setpgid()/fork() descendants remain -> issue `cgroup.kill` and wait asynchronously!
+                let _ = cg.send_cgroup_kill(&root.config.faults);
+                unit.awaiting_cgroup_drain = true;
+                unit.state = ServiceState::Stopping;
+                return (
+                    ServiceState::Stopping,
+                    Some(format!(
+                        "main PID exited ({}) while cgroup '{}' remained populated; awaiting cgroup.kill drain",
+                        disp.format_short(),
+                        cg.cgroup_rel_path
+                    )),
+                    true,
+                );
+            }
+            Ok(false) => {}
+        }
+        if let Err(err) = root.verify_and_remove_empty_service_cgroup(cg, None) {
+            if err.contains("[MISSING_CGROUP_FOR_CONTAINED_META]") {
+                let msg = format!(
+                    "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup '{}' disappeared before removal ({})",
+                    cg.cgroup_rel_path,
+                    disp.format_short()
+                );
+                unit.cgroup = None;
+                unit.awaiting_cgroup_drain = false;
+                unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
+                unit.state = ServiceState::Quarantined;
+                return (ServiceState::Quarantined, Some(msg), false);
+            }
+            let _ = cg.send_cgroup_kill(&root.config.faults);
+            unit.awaiting_cgroup_drain = true;
+            unit.state = ServiceState::Stopping;
+            return (ServiceState::Stopping, None, true);
+        }
+        unit.cgroup = None;
+        unit.awaiting_cgroup_drain = false;
+        return finalize_post_exec_tree_terminated(
+            unit,
+            store,
+            disp,
+            shutting_down,
+            stop_requested_by_operator,
+            restart_requested_by_operator,
+            now_ms,
         );
     }
 
-    if unit.state == ServiceState::Starting {
-        // Outcome C: post-gate child exited with 0/truncated exec_pipe bytes -> ambiguous!
-        unit.state = ServiceState::Quarantined;
-        unit.quarantine_reason = QuarantineReason::AmbiguousExecConfirmation;
-        return (
-            ServiceState::Quarantined,
-            Some(format!(
-                "[AMBIGUOUS_EXEC_CONFIRMATION] '{}' exited prematurely ({}) while Starting",
-                unit.manifest.service_id,
-                disp.format_short()
-            )),
-        );
+    if shutting_down {
+        unit.state = ServiceState::Stopped;
+        return (ServiceState::Stopped, None, false);
     }
 
-    // Post-execve() termination in Running / Ready / Stopping during Phase 1 (pre-cgroup v2):
-    // Even if MANAGED_SOCKET is ENOENT, retain .meta and Quarantine!
-    if unit.quarantine_reason == QuarantineReason::None {
+    // Fallback Phase 1 (Uncontained / cgroup missing): retain .meta and sockets strictly -> Quarantine!
+    if let Some(q) = unit.post_exec_quarantine_reason {
+        unit.quarantine_reason = q;
+    } else if unit.quarantine_reason == QuarantineReason::None {
         unit.quarantine_reason = QuarantineReason::ProcessTreeUnverifiedPhase1;
     }
     unit.state = ServiceState::Quarantined;
     (
         ServiceState::Quarantined,
         Some(format!(
-            "[PROCESS_TREE_UNVERIFIED_PHASE1] '{}' terminated ({}) — retained .meta in Phase 1",
+            "[{}] '{}' terminated ({}) — retained .meta in Phase 1",
+            unit.quarantine_reason.code(),
             unit.manifest.service_id,
             disp.format_short()
         )),
+        false,
     )
+}
+
+/// Completes teardown strictly AFTER all 5 `TreeTerminatedVerified` gates succeed (`rmdir == 0`).
+pub fn finalize_post_exec_tree_terminated(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    disp: ExitDisposition,
+    shutting_down: bool,
+    stop_requested_by_operator: bool,
+    restart_requested_by_operator: bool,
+    now_ms: u64,
+) -> (ServiceState, Option<String>, bool) {
+    if let Some(forced_reason) = unit.post_exec_quarantine_reason {
+        unit.quarantine_reason = forced_reason;
+        unit.state = ServiceState::Quarantined;
+        return (
+            ServiceState::Quarantined,
+            Some(format!(
+                "[{}] '{}' cgroup drained ({}) but failed exec confirmation; retaining .meta & sockets",
+                forced_reason.code(),
+                unit.manifest.service_id,
+                disp.format_short()
+            )),
+            false,
+        );
+    }
+
+    if shutting_down {
+        // On graceful shutdown, verified confined units reclaim sockets & remove .meta cleanly;
+        // unverified/root units still leave .meta/sockets untouched until reboot clears tmpfs.
+        if unit.is_verified_confined() {
+            let _ = store.reclaim_managed_sockets(&unit.manifest);
+            let _ = store.remove_meta_if_present(&unit.manifest.service_id);
+            unit.meta_retained = false;
+        }
+        unit.state = ServiceState::Stopped;
+        return (ServiceState::Stopped, None, false);
+    }
+
+    // Security Gate: TreeTerminatedVerified ALONE never authorizes socket reclamation or restart!
+    // BOTH `TreeTerminatedVerified` AND `ConfinementClass::VerifiedConfined` (`anti_escape == true`) required.
+    if !unit.is_verified_confined() {
+        let reason = match unit.confinement_class {
+            ConfinementClass::CooperativeRoot => QuarantineReason::RootContainmentUnsandboxed,
+            ConfinementClass::UnverifiedNonRoot => QuarantineReason::UnverifiedNonRootSecurity,
+            ConfinementClass::Uncontained | ConfinementClass::VerifiedConfined => {
+                QuarantineReason::ProcessTreeUnverifiedPhase1
+            }
+        };
+        unit.quarantine_reason = reason;
+        unit.state = ServiceState::Quarantined;
+        return (
+            ServiceState::Quarantined,
+            Some(format!(
+                "[{}] '{}' tree terminated ({}) under {:?}; retaining .meta & MANAGED_SOCKET and refusing unattended restart",
+                reason.code(),
+                unit.manifest.service_id,
+                disp.format_short(),
+                unit.confinement_class
+            )),
+            false,
+        );
+    }
+
+    // `VerifiedConfined` + `TreeTerminatedVerified` verified -> safe to reclaim sockets & remove `.meta`!
+    if let Err(err) = store.reclaim_managed_sockets(&unit.manifest) {
+        unit.quarantine_reason = QuarantineReason::StaleSocketOwnershipUncertain;
+        unit.state = ServiceState::Quarantined;
+        return (
+            ServiceState::Quarantined,
+            Some(format!(
+                "[STALE_SOCKET_OWNERSHIP_UNCERTAIN] reclaim MANAGED_SOCKET failed for '{}': {err}",
+                unit.manifest.service_id
+            )),
+            false,
+        );
+    }
+    let _ = store.remove_meta_if_present(&unit.manifest.service_id);
+    unit.meta_retained = false;
+    unit.execution_may_have_occurred = false;
+
+    if stop_requested_by_operator {
+        unit.state = ServiceState::Stopped;
+        return (
+            ServiceState::Stopped,
+            Some(format!(
+                "'{}' VerifiedConfined stopped cleanly ({}) -> Stopped (sockets reclaimed)",
+                unit.manifest.service_id,
+                disp.format_short()
+            )),
+            false,
+        );
+    }
+
+    if restart_requested_by_operator {
+        unit.restarts = unit.restarts.saturating_add(1);
+        unit.state = ServiceState::Restarting;
+        return (
+            ServiceState::Restarting,
+            Some(format!(
+                "'{}' VerifiedConfined tree terminated ({}) for operator RESTART; reclaimed sockets and scheduled restart in {}ms",
+                unit.manifest.service_id,
+                disp.format_short(),
+                unit.next_backoff_ms()
+            )),
+            false,
+        );
+    }
+
+    if unit.manifest.restart_policy == RestartPolicy::Never {
+        unit.state = ServiceState::Stopped;
+        return (
+            ServiceState::Stopped,
+            Some(format!(
+                "'{}' VerifiedConfined tree terminated cleanly ({}) -> Stopped (sockets reclaimed)",
+                unit.manifest.service_id,
+                disp.format_short()
+            )),
+            false,
+        );
+    }
+
+    // RESTART_POLICY=always restarts on all exits; on-failure restarts on non-zero/signaled exit.
+    let clean_exit_zero = matches!(disp, ExitDisposition::Exited(0));
+    if unit.manifest.restart_policy == RestartPolicy::OnFailure && clean_exit_zero {
+        unit.state = ServiceState::Stopped;
+        return (
+            ServiceState::Stopped,
+            Some(format!(
+                "'{}' VerifiedConfined exited cleanly (0) under on-failure -> Stopped (sockets reclaimed)",
+                unit.manifest.service_id
+            )),
+            false,
+        );
+    }
+
+    let (st, msg) = transition_post_exec_failure(unit, disp, now_ms);
+    (st, msg, false)
+}
+
+fn transition_post_exec_failure(
+    unit: &mut UnitSlot,
+    disp: ExitDisposition,
+    now_ms: u64,
+) -> (ServiceState, Option<String>) {
+    if unit.manifest.restart_limit == 0 || unit.record_failure_timestamp(now_ms) {
+        unit.state = ServiceState::Quarantined;
+        unit.quarantine_reason = QuarantineReason::PreExecRestartLimit;
+        (
+            ServiceState::Quarantined,
+            Some(format!(
+                "[PRE_EXEC_RESTART_LIMIT] post-exec exit ({}) exceeded limit {}; Quarantined",
+                disp.format_short(),
+                unit.manifest.restart_limit
+            )),
+        )
+    } else {
+        unit.consecutive_failures = unit.consecutive_failures.saturating_add(1);
+        unit.restarts = unit.restarts.saturating_add(1);
+        unit.state = ServiceState::Restarting;
+        (
+            ServiceState::Restarting,
+            Some(format!(
+                "VerifiedConfined service exited ({}); reclaimed sockets and scheduled restart backoff in {}ms",
+                disp.format_short(),
+                unit.next_backoff_ms()
+            )),
+        )
+    }
+}
+
+/// Phase 1 compatibility wrapper preserved for existing standalone unit tests.
+pub fn classify_reaped_exit(
+    unit: &mut UnitSlot,
+    store: &RuntimeStore,
+    disp: ExitDisposition,
+    shutting_down: bool,
+    confirmed_pre_exec_errno: Option<i32>,
+    now_ms: u64,
+) -> (ServiceState, Option<String>) {
+    let (st, msg, _) = classify_reaped_exit_with_cgroup(
+        unit,
+        store,
+        None,
+        ReapExitContext {
+            disp,
+            shutting_down,
+            stop_requested_by_operator: false,
+            restart_requested_by_operator: false,
+            confirmed_pre_exec_errno,
+            now_ms,
+        },
+    );
+    (st, msg)
 }
 
 fn transition_pre_exec_failure(
@@ -1203,42 +2065,55 @@ mod tests {
             unit.execution_may_have_occurred = false;
         }
 
-        // 2. Simulated sanitization failure fails closed over exec_pipe (ENOSYS=38), never executes target!
+        // 2. Simulated sanitization failure fails closed pre-'R'/'G' with errno=38 (ENOSYS), never executes target!
         let mut fail_unit = UnitSlot::new(fx.manifest("svc-fdfail", &touch_script, &[], &[]));
-        assert_eq!(
-            launch_unit_with_options(
-                &mut fail_unit,
-                &fx.store,
-                &fx.policy,
-                fx.devnull.as_raw_fd(),
-                LaunchOptions {
-                    sanitize_mode: FdSanitizeMode::FailSimulated,
-                    ..LaunchOptions::default()
-                },
-            ),
-            LaunchResult::PendingExecConfirm
+        let fail_res = launch_unit_with_options(
+            &mut fail_unit,
+            &fx.store,
+            &fx.policy,
+            fx.devnull.as_raw_fd(),
+            LaunchOptions {
+                sanitize_mode: FdSanitizeMode::FailSimulated,
+                ..LaunchOptions::default()
+            },
         );
-        let mut outcome = ExecConfirmOutcome::StillPending;
-        for _ in 0..100 {
-            outcome = handle_exec_pipe_ready(&mut fail_unit, &fx.store, 300);
-            if outcome != ExecConfirmOutcome::StillPending {
-                break;
+        match fail_res {
+            LaunchResult::PreExecFailure { ref detail } => {
+                assert!(detail.contains("errno=38"), "detail={detail}");
             }
-            std::thread::sleep(Duration::from_millis(10));
+            LaunchResult::PendingExecConfirm => {
+                let mut outcome = ExecConfirmOutcome::StillPending;
+                for _ in 0..100 {
+                    outcome = handle_exec_pipe_ready(&mut fail_unit, &fx.store, 300);
+                    if outcome != ExecConfirmOutcome::StillPending {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(
+                    outcome,
+                    ExecConfirmOutcome::ConfirmedPreExecErrno { errno: 38 }
+                );
+                let pid = fail_unit.pid.unwrap();
+                for _ in 0..100 {
+                    if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                        let _ = classify_reaped_exit(
+                            &mut fail_unit,
+                            &fx.store,
+                            disp,
+                            false,
+                            Some(38),
+                            350,
+                        );
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            other => panic!("unexpected fail_res: {other:?}"),
         }
-        assert_eq!(
-            outcome,
-            ExecConfirmOutcome::ConfirmedPreExecErrno { errno: 38 }
-        );
         assert!(!marker.exists());
-        let pid = fail_unit.pid.unwrap();
-        for _ in 0..100 {
-            if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
-                let _ = classify_reaped_exit(&mut fail_unit, &fx.store, disp, false, Some(38), 350);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(fx.store.meta_status("svc-fdfail"), MetaStatus::Absent);
         drop(high_fd);
     }
 
@@ -1269,45 +2144,51 @@ mod tests {
         if sys::current_euid() != 0 {
             let mut mismatch_unit = UnitSlot::new(fx.manifest("bad-groups", &exec, &[], &[]));
             mismatch_unit.manifest.supplementary_gids.push(999_991);
-            assert_eq!(
-                launch_unit(
-                    &mut mismatch_unit,
-                    &fx.store,
-                    &fx.policy,
-                    fx.devnull.as_raw_fd()
-                ),
-                LaunchResult::PendingExecConfirm
+            let mm_res = launch_unit(
+                &mut mismatch_unit,
+                &fx.store,
+                &fx.policy,
+                fx.devnull.as_raw_fd(),
             );
-            let mut outcome = ExecConfirmOutcome::StillPending;
-            for _ in 0..100 {
-                outcome = handle_exec_pipe_ready(&mut mismatch_unit, &fx.store, 100);
-                if outcome != ExecConfirmOutcome::StillPending {
-                    break;
+            match mm_res {
+                LaunchResult::PreExecFailure { ref detail } => {
+                    assert!(detail.contains("errno=1"), "detail={detail}");
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(
-                outcome,
-                ExecConfirmOutcome::ConfirmedPreExecErrno {
-                    errno: 1 /* EPERM */
-                }
-            );
-            assert!(!marker.exists());
-            let pid = mismatch_unit.pid.unwrap();
-            for _ in 0..100 {
-                if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
-                    let _ = classify_reaped_exit(
-                        &mut mismatch_unit,
-                        &fx.store,
-                        disp,
-                        false,
-                        Some(1),
-                        120,
+                LaunchResult::PendingExecConfirm => {
+                    let mut outcome = ExecConfirmOutcome::StillPending;
+                    for _ in 0..100 {
+                        outcome = handle_exec_pipe_ready(&mut mismatch_unit, &fx.store, 100);
+                        if outcome != ExecConfirmOutcome::StillPending {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert_eq!(
+                        outcome,
+                        ExecConfirmOutcome::ConfirmedPreExecErrno {
+                            errno: 1 /* EPERM */
+                        }
                     );
-                    break;
+                    let pid = mismatch_unit.pid.unwrap();
+                    for _ in 0..100 {
+                        if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
+                            let _ = classify_reaped_exit(
+                                &mut mismatch_unit,
+                                &fx.store,
+                                disp,
+                                false,
+                                Some(1),
+                                120,
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                other => panic!("unexpected mm_res: {other:?}"),
             }
+            assert!(!marker.exists());
+            assert_eq!(fx.store.meta_status("bad-groups"), MetaStatus::Absent);
         }
     }
 
@@ -1335,6 +2216,7 @@ mod tests {
                     simulate_pre_gate_meta_fail: meta_fail,
                     simulate_gate_write_fail: gate_fail,
                     skip_sync_reap_probe: true,
+                    ..LaunchOptions::default()
                 },
             );
             let elapsed = t0.elapsed();
@@ -1366,5 +2248,480 @@ mod tests {
             assert_eq!(fx.store.meta_status(name), MetaStatus::Absent);
             assert!(!marker.exists(), "aborted child must never execute binary");
         }
+    }
+
+    #[test]
+    fn cap_drop_faults_and_proc_status_checks_abort_pre_gate_before_exec() {
+        let fx = SubprocFx::new("sec-faults");
+        let cg_root_dir = fx.root.join("cgfs");
+        fs::create_dir_all(&cg_root_dir).unwrap();
+        fs::write(cg_root_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(
+            cg_root_dir.join("cgroup.controllers"),
+            b"cpuset cpu io memory\n",
+        )
+        .unwrap();
+        let cg_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_root_dir),
+            std::process::id() as i32,
+        );
+        assert!(cg_root.is_active());
+
+        // Copy real ELF `/bin/sh` owned by current user (`trusted_exec_uid`).
+        let elf_sh = fx.root.join("sh-elf");
+        fs::copy("/bin/sh", &elf_sh).unwrap();
+        fs::set_permissions(&elf_sh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case Z: CapDropFault::FailAmbientClear / FailBsetDrop / FailCapset / FailNoNewPrivs abort pre-'G'!
+        for (name, fault) in [
+            ("z-amb", CapDropFault::FailAmbientClear),
+            ("z-bset", CapDropFault::FailBsetDrop),
+            ("z-capset", CapDropFault::FailCapset),
+            ("z-nnp", CapDropFault::FailNoNewPrivs),
+        ] {
+            let marker = fx.root.join(format!("{name}.ran"));
+            let m = fx.manifest(
+                name,
+                &elf_sh,
+                &["-c", &format!("echo ran > '{}'", marker.display())],
+                &[],
+            );
+            let mut unit = UnitSlot::new(m);
+            let res = launch_unit_with_cgroup(
+                &mut unit,
+                &fx.store,
+                &fx.policy,
+                Some(&cg_root),
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    cap_fault: fault,
+                    skip_sync_reap_probe: true,
+                    simulate_proc_status: Some(ProcSecurityStatus {
+                        uids: [sys::current_uid(); 4],
+                        gids: [sys::current_egid(); 4],
+                        groups: vec![sys::current_egid()],
+                        no_new_privs: 1,
+                        cap_inh: 0,
+                        cap_prm: 0,
+                        cap_eff: 0,
+                        cap_bnd: 0,
+                        cap_amb: 0,
+                    }),
+                    ..LaunchOptions::default()
+                },
+            );
+            crate::cgroup::write_mock_cgroup_state_for_tests(&cg_root_dir, name, false, &[])
+                .unwrap();
+            if let Some(pid) = unit.pid {
+                let mut d = None;
+                for _ in 0..100 {
+                    match sys::waitpid_nohang(pid) {
+                        Ok(Some((_, disp))) => {
+                            d = Some(disp);
+                            break;
+                        }
+                        Err(_) => {
+                            d = Some(ExitDisposition::Signaled(SIGKILL));
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+                let disp = d.unwrap();
+                let _ = classify_reaped_exit_with_cgroup(
+                    &mut unit,
+                    &fx.store,
+                    Some(&cg_root),
+                    ReapExitContext {
+                        disp,
+                        shutting_down: false,
+                        stop_requested_by_operator: false,
+                        restart_requested_by_operator: false,
+                        confirmed_pre_exec_errno: None,
+                        now_ms: 100,
+                    },
+                );
+            } else if let Some(cg) = unit.cgroup.take() {
+                cg_root
+                    .verify_and_remove_empty_service_cgroup(&cg, None)
+                    .unwrap();
+                let _ = fx.store.remove_meta_if_present(name);
+            }
+            assert!(
+                !matches!(res, LaunchResult::PendingExecConfirm),
+                "fault {fault:?} must fail closed pre-gate: {res:?}"
+            );
+            assert_ne!(unit.confinement_class, ConfinementClass::VerifiedConfined);
+            assert!(
+                !marker.exists(),
+                "fault {fault:?} must NEVER reach execveat"
+            );
+            assert_eq!(fx.store.meta_status(name), MetaStatus::Absent);
+        }
+
+        // Case X, Y, AA: parent `/proc/<pid>/status` verification aborts BEFORE `'G'` if CapEff/CapAmb != 0 or NoNewPrivs == 0!
+        for (name, bad_status) in [
+            (
+                "x-capeff",
+                ProcSecurityStatus {
+                    uids: [sys::current_uid(); 4],
+                    gids: [sys::current_egid(); 4],
+                    groups: vec![sys::current_egid()],
+                    no_new_privs: 1,
+                    cap_inh: 0,
+                    cap_prm: 0,
+                    cap_eff: 1,
+                    cap_bnd: 0,
+                    cap_amb: 0,
+                },
+            ),
+            (
+                "y-capamb",
+                ProcSecurityStatus {
+                    uids: [sys::current_uid(); 4],
+                    gids: [sys::current_egid(); 4],
+                    groups: vec![sys::current_egid()],
+                    no_new_privs: 1,
+                    cap_inh: 0,
+                    cap_prm: 0,
+                    cap_eff: 0,
+                    cap_bnd: 0,
+                    cap_amb: 1 << 12,
+                },
+            ),
+            (
+                "aa-nnp0",
+                ProcSecurityStatus {
+                    uids: [sys::current_uid(); 4],
+                    gids: [sys::current_egid(); 4],
+                    groups: vec![sys::current_egid()],
+                    no_new_privs: 0,
+                    cap_inh: 0,
+                    cap_prm: 0,
+                    cap_eff: 0,
+                    cap_bnd: 0,
+                    cap_amb: 0,
+                },
+            ),
+        ] {
+            let marker = fx.root.join(format!("{name}.ran"));
+            let m = fx.manifest(
+                name,
+                &elf_sh,
+                &["-c", &format!("echo ran > '{}'", marker.display())],
+                &[],
+            );
+            let mut unit = UnitSlot::new(m);
+            let res = launch_unit_with_cgroup(
+                &mut unit,
+                &fx.store,
+                &fx.policy,
+                Some(&cg_root),
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    simulate_proc_status: Some(bad_status),
+                    skip_sync_reap_probe: true,
+                    ..LaunchOptions::default()
+                },
+            );
+            assert!(
+                matches!(res, LaunchResult::PendingPreGateAbort { .. }),
+                "{name} must abort synchronously pre-'G': {res:?}"
+            );
+            assert!(!unit.execution_may_have_occurred);
+            assert_ne!(unit.confinement_class, ConfinementClass::VerifiedConfined);
+            let pid = unit.pid.unwrap();
+            let mut disp = None;
+            for _ in 0..100 {
+                if let Ok(Some((_, d))) = sys::waitpid_nohang(pid) {
+                    disp = Some(d);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let d = disp.unwrap();
+            crate::cgroup::write_mock_cgroup_state_for_tests(&cg_root_dir, name, false, &[])
+                .unwrap();
+            let (st, _, _) = classify_reaped_exit_with_cgroup(
+                &mut unit,
+                &fx.store,
+                Some(&cg_root),
+                ReapExitContext {
+                    disp: d,
+                    shutting_down: false,
+                    stop_requested_by_operator: false,
+                    restart_requested_by_operator: false,
+                    confirmed_pre_exec_errno: None,
+                    now_ms: 150,
+                },
+            );
+            assert_eq!(st, ServiceState::Restarting);
+            assert!(!marker.exists(), "{name} must NEVER execute post-abort");
+            assert_eq!(fx.store.meta_status(name), MetaStatus::Absent);
+        }
+
+        // Case V + script rejection: FileCap Present, SetUID, and shebang scripts MUST NOT enter VerifiedConfined!
+        let script_sh = fx.make_exec("script.sh", "#!/bin/sh\nexit 0\n");
+        let mut s_unit = UnitSlot::new(fx.manifest("script-rej", &script_sh, &[], &[]));
+        let s_res = launch_unit_with_cgroup(
+            &mut s_unit,
+            &fx.store,
+            &fx.policy,
+            Some(&cg_root),
+            fx.devnull.as_raw_fd(),
+            LaunchOptions {
+                require_verified_confined: true,
+                simulate_proc_status: Some(ProcSecurityStatus {
+                    uids: [sys::current_uid(); 4],
+                    gids: [sys::current_egid(); 4],
+                    groups: vec![sys::current_egid()],
+                    no_new_privs: 1,
+                    cap_inh: 0,
+                    cap_prm: 0,
+                    cap_eff: 0,
+                    cap_bnd: 0,
+                    cap_amb: 0,
+                }),
+                ..LaunchOptions::default()
+            },
+        );
+        assert!(
+            matches!(s_res, LaunchResult::PreExecFailure { ref detail } if detail.contains("SCRIPT_UNSUPPORTED_FOR_VERIFIED_CONFINED"))
+        );
+
+        for (tag, fc, setid) in [
+            ("v-fcap", Some(FileCapStatus::Present), false),
+            ("v-suid", None, true),
+        ] {
+            let mut v_unit = UnitSlot::new(fx.manifest(tag, &elf_sh, &["-c", "exit 0"], &[]));
+            let v_res = launch_unit_with_cgroup(
+                &mut v_unit,
+                &fx.store,
+                &fx.policy,
+                Some(&cg_root),
+                fx.devnull.as_raw_fd(),
+                LaunchOptions {
+                    require_verified_confined: true,
+                    simulate_file_cap: fc,
+                    simulate_setid_exec: setid,
+                    simulate_proc_status: Some(ProcSecurityStatus {
+                        uids: [sys::current_uid(); 4],
+                        gids: [sys::current_egid(); 4],
+                        groups: vec![sys::current_egid()],
+                        no_new_privs: 1,
+                        cap_inh: 0,
+                        cap_prm: 0,
+                        cap_eff: 0,
+                        cap_bnd: 0,
+                        cap_amb: 0,
+                    }),
+                    ..LaunchOptions::default()
+                },
+            );
+            assert!(
+                matches!(v_res, LaunchResult::PreExecFailure { ref detail } if detail.contains("VERIFIED_CONFINEMENT_REQUIRED")),
+                "{tag}: {v_res:?}"
+            );
+            assert!(!cg_root_dir.join("down/services").join(tag).exists());
+        }
+    }
+
+    #[test]
+    fn post_exec_reclaim_requires_both_tree_terminated_and_verified_confined() {
+        let fx = SubprocFx::new("reclaim-gate");
+        let cg_dir = fx.root.join("cg");
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+        let cg_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_dir),
+            std::process::id() as i32,
+        );
+
+        // Case M & U: VerifiedConfined + populated 0 + rmdir == 0 reclaims socket & deletes .meta!
+        let mut vc = UnitSlot::new(fx.manifest(
+            "vc-exit",
+            &fx.root.join("true"),
+            &[],
+            &["/run/down/vc.sock"],
+        ));
+        vc.state = ServiceState::Ready;
+        vc.contained = true;
+        vc.confinement_class = ConfinementClass::VerifiedConfined;
+        vc.security_no_new_privs = true;
+        vc.security_caps_cleared = true;
+        vc.security_exec_fcaps_absent = true;
+        vc.cgroup = Some(cg_root.prepare_fresh_service_cgroup("vc-exit").unwrap());
+        drop(UnixDatagram::bind(fx.store.paths.run_dir.join("vc.sock")).unwrap());
+        crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, "vc-exit", true, &[888]).unwrap();
+
+        // Case K: Main PID exited while populated=1 -> Stopping + socket intact!
+        let (st1, _, drain1) = classify_reaped_exit_with_cgroup(
+            &mut vc,
+            &fx.store,
+            Some(&cg_root),
+            ReapExitContext {
+                disp: ExitDisposition::Exited(1),
+                shutting_down: false,
+                stop_requested_by_operator: false,
+                restart_requested_by_operator: false,
+                confirmed_pre_exec_errno: None,
+                now_ms: 200,
+            },
+        );
+        assert_eq!(st1, ServiceState::Stopping);
+        assert!(drain1);
+        assert!(fx.store.paths.run_dir.join("vc.sock").exists());
+
+        // Drain to populated=0 & empty cgroup.procs -> VerifiedConfined reclaims socket & schedules restart!
+        crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, "vc-exit", false, &[]).unwrap();
+        let cg = vc.cgroup.take().unwrap();
+        cg_root
+            .verify_and_remove_empty_service_cgroup(&cg, None)
+            .unwrap();
+        let (st2, _, _) = finalize_post_exec_tree_terminated(
+            &mut vc,
+            &fx.store,
+            ExitDisposition::Exited(1),
+            false,
+            false,
+            false,
+            250,
+        );
+        assert_eq!(st2, ServiceState::Restarting);
+        assert!(!fx.store.paths.run_dir.join("vc.sock").exists());
+        assert_eq!(fx.store.meta_status("vc-exit"), MetaStatus::Absent);
+
+        // Regular file at MANAGED_SOCKET must NEVER be unlinked even under VerifiedConfined!
+        let mut reg = UnitSlot::new(fx.manifest(
+            "vc-regfile",
+            &fx.root.join("true"),
+            &[],
+            &["/run/down/vc-reg.sock"],
+        ));
+        reg.state = ServiceState::Ready;
+        reg.contained = true;
+        reg.confinement_class = ConfinementClass::VerifiedConfined;
+        reg.security_no_new_privs = true;
+        reg.security_caps_cleared = true;
+        reg.security_exec_fcaps_absent = true;
+        let reg_path = fx.store.paths.run_dir.join("vc-reg.sock");
+        fs::write(&reg_path, b"not-a-socket").unwrap();
+        let (st_reg, _, _) = finalize_post_exec_tree_terminated(
+            &mut reg,
+            &fx.store,
+            ExitDisposition::Exited(0),
+            false,
+            false,
+            false,
+            260,
+        );
+        assert_eq!(st_reg, ServiceState::Quarantined);
+        assert_eq!(
+            reg.quarantine_reason,
+            QuarantineReason::StaleSocketOwnershipUncertain
+        );
+        assert!(reg_path.exists());
+
+        // Case AD: UnverifiedNonRoot & CooperativeRoot retain MANAGED_SOCKET & .meta even AFTER empty cgroup removal!
+        for (id, class, expected_reason) in [
+            (
+                "ad-unv",
+                ConfinementClass::UnverifiedNonRoot,
+                QuarantineReason::UnverifiedNonRootSecurity,
+            ),
+            (
+                "ad-root",
+                ConfinementClass::CooperativeRoot,
+                QuarantineReason::RootContainmentUnsandboxed,
+            ),
+        ] {
+            let sock_name = format!("{id}.sock");
+            let sock_decl = format!("/run/down/{sock_name}");
+            let mut u = UnitSlot::new(fx.manifest(id, &fx.root.join("true"), &[], &[&sock_decl]));
+            u.state = ServiceState::Ready;
+            u.contained = true;
+            u.confinement_class = class;
+            u.cgroup = Some(cg_root.prepare_fresh_service_cgroup(id).unwrap());
+            crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, id, false, &[]).unwrap();
+            let sock_path = fx.store.paths.run_dir.join(&sock_name);
+            drop(UnixDatagram::bind(&sock_path).unwrap());
+            let meta_rec = StateMetaRecord {
+                service_id: id.into(),
+                phase: MetaPhase::Running,
+                generation: 1,
+                parent_mgr_pid: fx.store.mgr_pid,
+                parent_mgr_starttime: fx.store.mgr_starttime,
+                exec_path: "/bin/true".into(),
+                managed_sockets: vec![sock_decl],
+                started_monotonic_ns: 1,
+                pid: Some(12345),
+                pgid: Some(12345),
+                starttime: Some(1),
+                cgroup_path: Some(format!("/down/services/{id}")),
+                contained: true,
+                confinement_class: Some(class),
+                effective_uid: Some(sys::current_uid()),
+                effective_gid: Some(sys::current_egid()),
+                no_new_privs: Some(class == ConfinementClass::UnverifiedNonRoot),
+                caps_cleared: Some(class == ConfinementClass::UnverifiedNonRoot),
+                exec_fcaps_absent: Some(false),
+            };
+            fx.store.write_meta_atomic(&meta_rec).unwrap();
+
+            let (st, _, drain) = classify_reaped_exit_with_cgroup(
+                &mut u,
+                &fx.store,
+                Some(&cg_root),
+                ReapExitContext {
+                    disp: ExitDisposition::Exited(0),
+                    shutting_down: false,
+                    stop_requested_by_operator: false,
+                    restart_requested_by_operator: false,
+                    confirmed_pre_exec_errno: None,
+                    now_ms: 300,
+                },
+            );
+            assert_eq!(st, ServiceState::Quarantined);
+            assert!(!drain);
+            assert_eq!(u.quarantine_reason, expected_reason);
+            assert!(
+                sock_path.exists(),
+                "Case AD must retain MANAGED_SOCKET for {id}"
+            );
+            assert!(matches!(fx.store.meta_status(id), MetaStatus::Valid(_)));
+        }
+
+        // Case R (ENOENT mid-run): missing cgroup on reap fast-quarantines cleanly!
+        let mut vanished =
+            UnitSlot::new(fx.manifest("vanished-cg", &fx.root.join("true"), &[], &[]));
+        vanished.state = ServiceState::Ready;
+        vanished.contained = true;
+        vanished.confinement_class = ConfinementClass::VerifiedConfined;
+        vanished.cgroup = Some(cg_root.prepare_fresh_service_cgroup("vanished-cg").unwrap());
+        let mut vanished_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_dir),
+            std::process::id() as i32,
+        );
+        vanished_root.config.faults.simulate_cgroup_disappeared = true;
+        let (st_v, _, drain_v) = classify_reaped_exit_with_cgroup(
+            &mut vanished,
+            &fx.store,
+            Some(&vanished_root),
+            ReapExitContext {
+                disp: ExitDisposition::Exited(0),
+                shutting_down: false,
+                stop_requested_by_operator: false,
+                restart_requested_by_operator: false,
+                confirmed_pre_exec_errno: None,
+                now_ms: 400,
+            },
+        );
+        assert_eq!(st_v, ServiceState::Quarantined);
+        assert!(!drain_v);
+        assert_eq!(
+            vanished.quarantine_reason,
+            QuarantineReason::MissingCgroupForContainedMeta
+        );
     }
 }

@@ -191,6 +191,7 @@ impl EnvFx {
             services_dir: self.services_dir.clone(),
             runtime_paths: self.paths.clone(),
             manifest_policy: ManifestPolicy::for_tests(&self.passwd, &self.group),
+            cgroup_config: down_svcmgr::cgroup::CgroupConfig::production(),
             require_ipc_uid: Some(sys::current_euid()),
             auto_start_units: true,
             shutdown_wall_timeout_ms: 4_000,
@@ -490,7 +491,7 @@ fn pipe_saturation_never_blocks_ipc_and_accounts_dropped_log_lines() {
 
     // Also make sure corrupt .meta files prevent RESET until cleaned externally.
     drop(mgr);
-    let _ = UnixDatagram::bind(&fx.paths.run_dir.join("dummy.sock"));
+    let _ = UnixDatagram::bind(fx.paths.run_dir.join("dummy.sock"));
     fs::write(fx.paths.state_dir.join("spammer.meta"), b"CORRUPT").unwrap();
     let store = down_svcmgr::state::RuntimeStore::open_and_lock(fx.paths.clone()).unwrap();
     assert!(matches!(
@@ -726,6 +727,7 @@ fn manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort() {
             simulate_pre_gate_meta_fail: true,
             simulate_gate_write_fail: false,
             skip_sync_reap_probe: true,
+            ..LaunchOptions::default()
         },
     ));
     assert!(
@@ -748,4 +750,341 @@ fn manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort() {
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
     mgr.cleanup_on_exit();
     drop(high_fd);
+}
+
+fn write_mock_cgroup_state(root_path: &Path, service_id: &str, populated: bool, pids: &[i32]) {
+    let svc_dir = root_path.join("down").join("services").join(service_id);
+    fs::create_dir_all(&svc_dir).unwrap();
+    let mut procs_str = String::new();
+    for p in pids {
+        procs_str.push_str(&format!("{p}\n"));
+    }
+    fs::write(svc_dir.join("cgroup.procs"), procs_str).unwrap();
+    fs::write(
+        svc_dir.join("cgroup.events"),
+        format!("populated {}\nfrozen 0\n", u8::from(populated)),
+    )
+    .unwrap();
+    if !svc_dir.join("cgroup.kill").exists() {
+        fs::write(svc_dir.join("cgroup.kill"), b"").unwrap();
+    }
+}
+
+#[test]
+fn cgroup_v2_verified_confined_end_to_end_and_twenty_cycles() {
+    let fx = EnvFx::new("cg-vc-20");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    fx.write_unit(
+        "vc-svc",
+        &format!(
+            "SERVICE_ID=vc-svc\nEXEC={}\nARGUMENTS=ready-sleep {}/vc-svc.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=on-failure\nMANAGED_SOCKET=/run/down/vc-svc.sock\n",
+            fx.helper.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+    assert!(mgr.cgroup_root().is_active());
+
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [sys::current_uid(); 4],
+        gids: [sys::current_egid(); 4],
+        groups: vec![sys::current_egid()],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+
+    let open_fd_count = || -> usize { fs::read_dir("/proc/self/fd").unwrap().count() };
+    let base_fds = open_fd_count();
+
+    // Case A, B, K, M, T, U: 20 full VerifiedConfined launch -> Ready -> Stop -> drain -> Stopped cycles.
+    for cycle in 0..20 {
+        assert!(mgr.queue_with_launch_options(
+            "vc-svc",
+            LaunchOptions {
+                simulate_proc_status: Some(clean_proc.clone()),
+                require_verified_confined: true,
+                ..LaunchOptions::default()
+            },
+        ));
+        assert!(
+            step_until(&mut mgr, 3000, |m| {
+                m.unit_status("vc-svc")
+                    .is_some_and(|u| u.state == ServiceState::Ready)
+            }),
+            "cycle {cycle} did not become Ready"
+        );
+        if cycle == 0 {
+            let meta_raw = fs::read_to_string(fx.paths.state_dir.join("vc-svc.meta")).unwrap();
+            assert!(meta_raw.contains("CONTAINED=1"));
+            assert!(meta_raw.contains("CONFINEMENT_CLASS=verified_confined"));
+            assert!(meta_raw.contains("NO_NEW_PRIVS=1"));
+            assert!(meta_raw.contains("CAPS_CLEARED=1"));
+            assert!(meta_raw.contains("EXEC_FCAPS_ABSENT=1"));
+            assert!(fx.paths.run_dir.join("vc-svc.sock").exists());
+        }
+
+        let (flags, body) = rpc_with_mgr(
+            &mut mgr,
+            &fx.paths.svcmgr_sock,
+            RpcOp::Stop,
+            "SERVICE=vc-svc\n",
+        );
+        assert_eq!(flags, 0, "stop rpc failed cycle {cycle}: {body}");
+
+        if cycle == 0 {
+            // Case K: Main process dies, mock cgroup.procs still lists PID -> stays Stopping until drained!
+            assert!(step_until(&mut mgr, 2000, |m| {
+                m.unit_status("vc-svc")
+                    .is_some_and(|u| u.state == ServiceState::Stopping && u.pid.is_none())
+            }));
+            assert!(fx.paths.run_dir.join("vc-svc.sock").exists());
+        } else {
+            let _ = step_until(&mut mgr, 1500, |m| {
+                m.unit_status("vc-svc")
+                    .is_some_and(|u| u.state == ServiceState::Stopping && u.pid.is_none())
+            });
+        }
+
+        // Emulate kernel empty cgroup drain so 5-gate TreeTerminatedVerified succeeds via CgroupDrainTimeout/poll.
+        write_mock_cgroup_state(&cg_dir, "vc-svc", false, &[]);
+        assert!(
+            step_until(&mut mgr, 3500, |m| {
+                m.unit_status("vc-svc")
+                    .is_some_and(|u| u.state == ServiceState::Stopped)
+            }),
+            "cycle {cycle} did not finish Stopping -> Stopped"
+        );
+        assert!(!fx.paths.run_dir.join("vc-svc.sock").exists());
+        assert!(!fx.paths.state_dir.join("vc-svc.meta").exists());
+        assert!(!cg_dir.join("down/services/vc-svc").exists());
+    }
+
+    let final_fds = open_fd_count();
+    assert!(
+        final_fds <= base_fds + 2,
+        "FD leak across 20 cycles: base={base_fds}, final={final_fds}"
+    );
+    assert!(
+        mgr.cgroup_root().list_existing_service_cgroups().is_empty(),
+        "no leftover service cgroups permitted"
+    );
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad() {
+    let fx = EnvFx::new("cg-rec");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+
+    // Case P: mount unavailable degrades safely into Phase 1 fallback without failing startup.
+    {
+        fx.write_unit(
+            "p-unit",
+            &format!(
+                "SERVICE_ID=p-unit\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+                fx.helper.display()
+            ),
+        );
+        let mut p_cfg = fx.manager_config();
+        p_cfg.auto_start_units = false;
+        p_cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+        p_cfg.cgroup_config.faults.simulate_mount_unavailable = true;
+        let mut p_mgr = DownSvcmgr::start(p_cfg).unwrap();
+        assert!(!p_mgr.cgroup_root().is_active());
+        let (f, pong) = rpc_with_mgr(&mut p_mgr, &fx.paths.svcmgr_sock, RpcOp::Ping, "");
+        assert_eq!(f, 0);
+        assert!(pong.contains("OK=1"));
+        p_mgr.begin_shutdown(sys::monotonic_now_ms());
+        assert!(step_until(&mut p_mgr, 2000, |m| m.is_shutdown_complete()));
+        p_mgr.cleanup_on_exit();
+    }
+
+    // Remove p-unit manifest and build rich crash recovery fixture on clean store.
+    let _ = fs::remove_file(fx.services_dir.join("p-unit.service"));
+    for (id, sock) in [
+        ("cg-i", None),
+        ("cg-j", Some("cg-j.sock")),
+        ("cg-o", Some("cg-o.sock")),
+        ("cg-ab", Some("cg-ab.sock")),
+        ("cg-ac", Some("cg-ac.sock")),
+        ("cg-ad", Some("cg-ad.sock")),
+    ] {
+        let mut body = format!(
+            "SERVICE_ID={id}\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        );
+        if let Some(s) = sock {
+            body.push_str(&format!("MANAGED_SOCKET=/run/down/{s}\n"));
+        }
+        fx.write_unit(id, &body);
+    }
+
+    fs::create_dir_all(&fx.paths.state_dir).unwrap();
+    let base_rec = |id: &str, phase: MetaPhase, sock: Option<&str>| {
+        let mut out = format!(
+            "SERVICE_ID={id}\nPHASE={}\nGENERATION=1\nPARENT_MGR_PID=999991\nPARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nSTARTED_MONOTONIC_NS=1\nCONTAINED=1\nCGROUP_PATH=/down/services/{id}\n",
+            phase.as_str(),
+            fx.helper.display()
+        );
+        if let Some(s) = sock {
+            out.push_str(&format!("MANAGED_SOCKET=/run/down/{s}\n"));
+        }
+        out
+    };
+
+    // Case I: Launching + empty cgroup -> cleans up cleanly into Stopped/Inactive!
+    write_mock_cgroup_state(&cg_dir, "cg-i", false, &[]);
+    fs::write(
+        fx.paths.state_dir.join("cg-i.meta"),
+        format!(
+            "{}CONFINEMENT_CLASS=verified_confined\nEFFECTIVE_UID={}\nEFFECTIVE_GID={}\nNO_NEW_PRIVS=1\nCAPS_CLEARED=1\nEXEC_FCAPS_ABSENT=1\n",
+            base_rec("cg-i", MetaPhase::Launching, None),
+            sys::current_uid(),
+            sys::current_egid()
+        ),
+    )
+    .unwrap();
+
+    // Case J/N: VerifiedConfined post-exec crash + existing socket + empty drained cgroup -> reclaims socket!
+    write_mock_cgroup_state(&cg_dir, "cg-j", false, &[]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("cg-j.sock")).unwrap());
+    fs::write(
+        fx.paths.state_dir.join("cg-j.meta"),
+        format!(
+            "{}CONFINEMENT_CLASS=verified_confined\nEFFECTIVE_UID={}\nEFFECTIVE_GID={}\nNO_NEW_PRIVS=1\nCAPS_CLEARED=1\nEXEC_FCAPS_ABSENT=1\nPID=888881\nPGID=888881\nSTARTTIME=42\n",
+            base_rec("cg-j", MetaPhase::Running, Some("cg-j.sock")),
+            sys::current_uid(),
+            sys::current_egid()
+        ),
+    )
+    .unwrap();
+
+    // Case O: Orphaned populated cgroup with NO .meta -> kills/drains cgroup, retains socket, Quarantined!
+    write_mock_cgroup_state(&cg_dir, "cg-o", true, &[777771]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("cg-o.sock")).unwrap());
+
+    // Case AB: CONTAINED=1 + EFFECTIVE_UID != 0 + missing CONFINEMENT_CLASS ->Quarantined [MISSING_SECURITY_CLASSIFICATION]!
+    write_mock_cgroup_state(&cg_dir, "cg-ab", false, &[]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("cg-ab.sock")).unwrap());
+    fs::write(
+        fx.paths.state_dir.join("cg-ab.meta"),
+        format!(
+            "{}EFFECTIVE_UID=1000\nEFFECTIVE_GID=1000\nPID=888882\nPGID=888882\nSTARTTIME=42\n",
+            base_rec("cg-ab", MetaPhase::Running, Some("cg-ab.sock"))
+        ),
+    )
+    .unwrap();
+
+    // Case AC: verified_confined + CAPS_CLEARED=0 contradiction -> Quarantined [CORRUPT_SECURITY_METADATA]!
+    write_mock_cgroup_state(&cg_dir, "cg-ac", false, &[]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("cg-ac.sock")).unwrap());
+    fs::write(
+        fx.paths.state_dir.join("cg-ac.meta"),
+        format!(
+            "{}CONFINEMENT_CLASS=verified_confined\nEFFECTIVE_UID={}\nEFFECTIVE_GID={}\nNO_NEW_PRIVS=1\nCAPS_CLEARED=0\nEXEC_FCAPS_ABSENT=1\nPID=888883\nPGID=888883\nSTARTTIME=42\n",
+            base_rec("cg-ac", MetaPhase::Running, Some("cg-ac.sock")),
+            sys::current_uid(),
+            sys::current_egid()
+        ),
+    )
+    .unwrap();
+
+    // Case AD: UnverifiedNonRoot post-exec crash even with drained cgroup -> retains socket + .meta!
+    write_mock_cgroup_state(&cg_dir, "cg-ad", false, &[]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("cg-ad.sock")).unwrap());
+    fs::write(
+        fx.paths.state_dir.join("cg-ad.meta"),
+        format!(
+            "{}CONFINEMENT_CLASS=unverified_nonroot\nEFFECTIVE_UID={}\nEFFECTIVE_GID={}\nNO_NEW_PRIVS=0\nCAPS_CLEARED=0\nEXEC_FCAPS_ABSENT=1\nPID=888884\nPGID=888884\nSTARTTIME=42\n",
+            base_rec("cg-ad", MetaPhase::Running, Some("cg-ad.sock")),
+            sys::current_uid(),
+            sys::current_egid()
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+
+    // Case I & Case J reclaimed cleanly!
+    assert_eq!(
+        mgr.unit_status("cg-i").unwrap().state,
+        ServiceState::Inactive
+    );
+    assert!(!fx.paths.state_dir.join("cg-i.meta").exists());
+    assert!(!cg_dir.join("down/services/cg-i").exists());
+
+    assert_eq!(
+        mgr.unit_status("cg-j").unwrap().state,
+        ServiceState::Inactive
+    );
+    assert!(!fx.paths.run_dir.join("cg-j.sock").exists());
+    assert!(!fx.paths.state_dir.join("cg-j.meta").exists());
+    assert!(!cg_dir.join("down/services/cg-j").exists());
+
+    // Case AB, AC, AD immediately Quarantined preserving MANAGED_SOCKET and .meta!
+    assert_eq!(
+        mgr.unit_status("cg-ab").unwrap().quarantine_reason,
+        QuarantineReason::MissingSecurityClassification
+    );
+    assert!(fx.paths.run_dir.join("cg-ab.sock").exists());
+    assert!(fx.paths.state_dir.join("cg-ab.meta").exists());
+
+    assert_eq!(
+        mgr.unit_status("cg-ac").unwrap().quarantine_reason,
+        QuarantineReason::CorruptSecurityMetadata
+    );
+    assert!(fx.paths.run_dir.join("cg-ac.sock").exists());
+    assert!(fx.paths.state_dir.join("cg-ac.meta").exists());
+
+    assert_eq!(
+        mgr.unit_status("cg-ad").unwrap().quarantine_reason,
+        QuarantineReason::UnverifiedNonRootSecurity
+    );
+    assert!(fx.paths.run_dir.join("cg-ad.sock").exists());
+    assert!(fx.paths.state_dir.join("cg-ad.meta").exists());
+
+    // Case O: cg-o starts draining -> stays Stopping until mock cgroup clears -> Quarantined preserving cg-o.sock!
+    assert_eq!(
+        mgr.unit_status("cg-o").unwrap().state,
+        ServiceState::Stopping
+    );
+    write_mock_cgroup_state(&cg_dir, "cg-o", false, &[]);
+    assert!(step_until(&mut mgr, 3500, |m| {
+        m.unit_status("cg-o")
+            .is_some_and(|u| u.state == ServiceState::Quarantined)
+    }));
+    assert_eq!(
+        mgr.unit_status("cg-o").unwrap().quarantine_reason,
+        QuarantineReason::OrphanedCgroupWithoutMeta
+    );
+    assert!(fx.paths.run_dir.join("cg-o.sock").exists());
+    assert!(!cg_dir.join("down/services/cg-o").exists());
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
 }

@@ -21,6 +21,7 @@ pub struct EventMask(u32);
 
 impl EventMask {
     pub const IN: Self = Self(ffi::EPOLLIN);
+    pub const PRI: Self = Self(ffi::EPOLLPRI);
     pub const OUT: Self = Self(ffi::EPOLLOUT);
     pub const ERR: Self = Self(ffi::EPOLLERR);
     pub const HUP: Self = Self(ffi::EPOLLHUP);
@@ -476,5 +477,15 @@ mod tests {
             after < baseline + 16,
             "FD count grew unexpectedly: baseline={baseline}, after={after}"
         );
+    }
+
+    #[test]
+    fn event_mask_pri_matches_linux_epollpri() {
+        assert_eq!(EventMask::PRI.bits(), ffi::EPOLLPRI);
+        assert_eq!(EventMask::PRI.bits(), 0x002);
+        let combined = EventMask::PRI | EventMask::ERR;
+        assert!(combined.contains(EventMask::PRI));
+        assert!(combined.contains(EventMask::ERR));
+        assert!(!combined.contains(EventMask::IN));
     }
 }

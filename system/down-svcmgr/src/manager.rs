@@ -13,19 +13,21 @@ use down_runtime::event::{
 use down_runtime::notify::{NotifyReceiver, NotifyState};
 use down_runtime::sysinfo::read_proc_starttime;
 
+use crate::cgroup::{CGROUP_DRAIN_TIMEOUT_MS, CgroupConfig, CgroupRoot};
 use crate::graph::{DependencyGraph, NodeIssue, RejectedUnit};
-use crate::ipc::{ControlServer, FLAG_ERROR, FLAG_TRUNCATED, MAX_PAYLOAD_BYTES, RpcOp};
+use crate::ipc::{ClientRead, ControlServer, FLAG_ERROR, FLAG_TRUNCATED, MAX_PAYLOAD_BYTES, RpcOp};
 use crate::manifest::{
     DEFAULT_SERVICES_DIR, ManifestPolicy, ServiceManifest, discover_services, validate_service_id,
 };
 use crate::notify::{LogForwarder, LogLevel, SendLogOutcome, bind_notify_receiver};
 use crate::process::{
     self, EXEC_CONFIRM_TIMEOUT_MS, ExecConfirmOutcome, FINAL_DRAIN_CAP_BYTES, LaunchOptions,
-    LaunchResult, PIPE_READ_QUANTUM_BYTES, STOP_KILL_REAP_GRACE_MS,
+    LaunchResult, PIPE_READ_QUANTUM_BYTES, PRE_GATE_TIMEOUT_MS, ReapExitContext,
+    STOP_KILL_REAP_GRACE_MS,
 };
 use crate::state::{
-    MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths, RuntimeStore,
-    ServiceState, UnitSlot,
+    ConfinementClass, MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths,
+    RuntimeStore, ServiceState, UnitSlot,
 };
 use crate::sys::{self};
 use crate::timer::{IPC_IDLE_SWEEP_MS, TimerScheduler, TimerTarget};
@@ -39,6 +41,8 @@ const TOKEN_STDOUT_BASE: u64 = 0x200;
 const TOKEN_STDERR_BASE: u64 = 0x300;
 const TOKEN_RECOVERY_PIDFD_BASE: u64 = 0x400;
 const TOKEN_UNIT_PIDFD_BASE: u64 = 0x500;
+const TOKEN_ACK_BASE: u64 = 0x600;
+const TOKEN_CGROUP_EVENTS_BASE: u64 = 0x700;
 const TOKEN_IPC_CLIENT_BASE: u64 = 0x1000;
 
 pub const DEFAULT_SHUTDOWN_WALL_MS: u64 = 15_000;
@@ -48,6 +52,7 @@ pub struct ManagerConfig {
     pub services_dir: PathBuf,
     pub runtime_paths: RuntimePaths,
     pub manifest_policy: ManifestPolicy,
+    pub cgroup_config: CgroupConfig,
     pub require_ipc_uid: Option<u32>,
     pub auto_start_units: bool,
     pub shutdown_wall_timeout_ms: u64,
@@ -59,6 +64,7 @@ impl ManagerConfig {
             services_dir: PathBuf::from(DEFAULT_SERVICES_DIR),
             runtime_paths: RuntimePaths::production(),
             manifest_policy: ManifestPolicy::production(),
+            cgroup_config: CgroupConfig::production(),
             require_ipc_uid: Some(0),
             auto_start_units: true,
             shutdown_wall_timeout_ms: DEFAULT_SHUTDOWN_WALL_MS,
@@ -75,6 +81,22 @@ pub struct UnitStatusView {
     pub quarantine_reason: QuarantineReason,
     pub dropped_log_lines: u64,
     pub dropped_log_bytes: u64,
+    pub contained: bool,
+    pub confinement_class: ConfinementClass,
+    pub security_no_new_privs: bool,
+    pub security_caps_cleared: bool,
+    pub security_exec_fcaps_absent: bool,
+    pub cgroup_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RecoveryCgroupPlan {
+    active: bool,
+    retain_meta: bool,
+    verified_confined_meta: bool,
+    can_advance_to_clean_ready: bool,
+    confinement_class: ConfinementClass,
+    reason: QuarantineReason,
 }
 
 pub struct DownSvcmgr {
@@ -85,6 +107,7 @@ pub struct DownSvcmgr {
     timerfd: TimerFd,
     timers: TimerScheduler,
     store: RuntimeStore,
+    cgroup_root: CgroupRoot,
     devnull_fd: OwnedFd,
     notify_rx: NotifyReceiver,
     log_fwd: LogForwarder,
@@ -94,6 +117,9 @@ pub struct DownSvcmgr {
     unit_index: HashMap<String, usize>,
     rejected_units: Vec<RejectedUnit>,
     recovery_active: Vec<bool>,
+    recovery_cgroup: Vec<RecoveryCgroupPlan>,
+    stop_requested: Vec<bool>,
+    restart_requested: Vec<bool>,
     registered_fds: HashSet<u64>,
     client_fds: HashMap<u64, i32>,
     shutting_down: bool,
@@ -124,6 +150,25 @@ impl DownSvcmgr {
         let timerfd = TimerFd::new()?;
         let timers = TimerScheduler::new();
         let log_fwd = LogForwarder::new(&store.paths.log_sock)?;
+        let cgroup_root = CgroupRoot::init(config.cgroup_config.clone(), store.mgr_pid);
+        if let Some(ref note) = cgroup_root.init_note {
+            eprintln!(
+                "down-svcmgr [WARNING]: cgroup v2 disabled ({note}); running Phase 1 quarantine mode"
+            );
+            log_fwd.log_manager(LogLevel::Error, note, true);
+        } else {
+            log_fwd.log_manager(
+                LogLevel::Notice,
+                &format!(
+                    "cgroup v2 ActiveV2 initialized (controllers={:?}, user_ns_disabled={}, cap_last_cap={})",
+                    cgroup_root.available_controllers,
+                    cgroup_root.user_ns_disabled,
+                    cgroup_root.cap_last_cap
+                ),
+                false,
+            );
+        }
+
         let notify_rx = bind_notify_receiver(&store.paths.notify_sock)?;
         let ipc_srv = ControlServer::bind(&store.paths.svcmgr_sock, config.require_ipc_uid)?;
 
@@ -209,6 +254,7 @@ impl DownSvcmgr {
             timerfd,
             timers,
             store,
+            cgroup_root,
             devnull_fd,
             notify_rx,
             log_fwd,
@@ -218,6 +264,9 @@ impl DownSvcmgr {
             units,
             unit_index,
             recovery_active: vec![false; unit_len],
+            recovery_cgroup: vec![RecoveryCgroupPlan::default(); unit_len],
+            stop_requested: vec![false; unit_len],
+            restart_requested: vec![false; unit_len],
             registered_fds: HashSet::new(),
             client_fds: HashMap::new(),
             shutting_down: false,
@@ -225,7 +274,7 @@ impl DownSvcmgr {
             started_monotonic_ms,
         };
 
-        // Warn on any orphaned .meta files lacking active manifests (never auto-deleting post-exec files).
+        // Warn on any orphaned .meta or orphaned cgroups lacking active manifests.
         for meta_id in mgr.store.list_meta_service_ids() {
             if !mgr.unit_index.contains_key(&meta_id) {
                 mgr.log_fwd.log_manager(
@@ -235,12 +284,35 @@ impl DownSvcmgr {
                 );
             }
         }
+        for cg_id in mgr.cgroup_root.list_existing_service_cgroups() {
+            if !mgr.unit_index.contains_key(&cg_id)
+                && let Ok(Some(cg)) = mgr.cgroup_root.open_existing_service_cgroup(&cg_id)
+            {
+                let pop = cg
+                    .is_populated(&mgr.cgroup_root.config.faults)
+                    .unwrap_or(true);
+                if pop {
+                    let _ = cg.send_cgroup_kill(&mgr.cgroup_root.config.faults);
+                    mgr.log_fwd.log_manager(
+                        LogLevel::Warning,
+                        &format!(
+                            "[ORPHANED_CGROUP_WITHOUT_META] killed removed unit cgroup '{cg_id}'"
+                        ),
+                        true,
+                    );
+                } else if matches!(mgr.store.meta_status(&cg_id), MetaStatus::Absent) {
+                    drop(cg);
+                    let _ = mgr.cgroup_root.remove_empty_cgroup_by_id(&cg_id);
+                }
+            }
+        }
 
-        // Apply fail-closed startup recovery Cases A-H across every loaded valid unit.
+        // Apply fail-closed startup recovery (Phase 1 Cases A-H + cgroup Cases 1-7).
         for idx in 0..mgr.units.len() {
-            let directive = mgr
-                .store
-                .evaluate_startup_recovery(&mgr.units[idx].manifest);
+            let directive = mgr.store.evaluate_startup_recovery_with_cgroup(
+                &mgr.units[idx].manifest,
+                Some(&mgr.cgroup_root),
+            );
             mgr.apply_recovery_directive(idx, directive, started_monotonic_ms);
         }
 
@@ -273,7 +345,21 @@ impl DownSvcmgr {
             quarantine_reason: u.quarantine_reason,
             dropped_log_lines: u.dropped_log_lines,
             dropped_log_bytes: u.dropped_log_bytes,
+            contained: u.contained,
+            confinement_class: u.confinement_class,
+            security_no_new_privs: u.security_no_new_privs,
+            security_caps_cleared: u.security_caps_cleared,
+            security_exec_fcaps_absent: u.security_exec_fcaps_absent,
+            cgroup_rel_path: u.cgroup_rel_path.clone(),
         })
+    }
+
+    pub fn cgroup_root(&self) -> &CgroupRoot {
+        &self.cgroup_root
+    }
+
+    pub fn cgroup_root_mut(&mut self) -> &mut CgroupRoot {
+        &mut self.cgroup_root
     }
 
     /// Queues an `Inactive` or pre-exec `Stopped` unit with explicit `LaunchOptions`
@@ -364,10 +450,22 @@ impl DownSvcmgr {
                         self.handle_recovery_pidfd_ready(idx);
                     }
                 }
-                t if (TOKEN_UNIT_PIDFD_BASE..TOKEN_IPC_CLIENT_BASE).contains(&t) => {
+                t if (TOKEN_UNIT_PIDFD_BASE..TOKEN_ACK_BASE).contains(&t) => {
                     let idx = (t - TOKEN_UNIT_PIDFD_BASE) as usize;
                     if idx < self.units.len() && self.units[idx].pid.is_some() {
                         self.reap_pending_children(now_ms);
+                    }
+                }
+                t if (TOKEN_ACK_BASE..TOKEN_CGROUP_EVENTS_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_ACK_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.handle_ack_ready(idx, now_ms);
+                    }
+                }
+                t if (TOKEN_CGROUP_EVENTS_BASE..TOKEN_IPC_CLIENT_BASE).contains(&t) => {
+                    let idx = (t - TOKEN_CGROUP_EVENTS_BASE) as usize;
+                    if idx < self.units.len() {
+                        self.handle_cgroup_events_ready(idx, now_ms);
                     }
                 }
                 t if t >= TOKEN_IPC_CLIENT_BASE => {
@@ -407,11 +505,13 @@ impl DownSvcmgr {
             }
             RecoveryDirective::Quarantine {
                 reason,
+                confinement_class,
                 retain_meta,
                 detail,
             } => {
                 self.units[idx].state = ServiceState::Quarantined;
                 self.units[idx].quarantine_reason = reason;
+                self.units[idx].confinement_class = confinement_class;
                 self.units[idx].meta_retained = retain_meta;
                 let lvl = if self.units[idx].manifest.required {
                     LogLevel::Emergency
@@ -455,7 +555,127 @@ impl DownSvcmgr {
                         .schedule(TimerTarget::RecoveryStopTimeout(idx), now_ms + 50);
                 }
             }
+            RecoveryDirective::CgroupRecovery {
+                cgroup,
+                retain_meta,
+                verified_confined_meta,
+                can_advance_to_clean_ready,
+                confinement_class,
+                reason,
+                detail,
+                ..
+            } => {
+                self.log_fwd.log_manager(
+                    if verified_confined_meta || can_advance_to_clean_ready {
+                        LogLevel::Notice
+                    } else {
+                        LogLevel::Warning
+                    },
+                    &detail,
+                    true,
+                );
+                let _ = cgroup.send_cgroup_kill(&self.cgroup_root.config.faults);
+                self.units[idx].cgroup_rel_path = Some(cgroup.cgroup_rel_path.clone());
+                self.units[idx].contained = true;
+                self.units[idx].confinement_class = confinement_class;
+                self.units[idx].quarantine_reason = reason;
+                self.units[idx].meta_retained = true;
+                self.recovery_cgroup[idx] = RecoveryCgroupPlan {
+                    active: true,
+                    retain_meta,
+                    verified_confined_meta,
+                    can_advance_to_clean_ready,
+                    confinement_class,
+                    reason,
+                };
+                if self
+                    .cgroup_root
+                    .verify_and_remove_empty_service_cgroup(&cgroup, None)
+                    .is_ok()
+                {
+                    self.finish_cgroup_recovery(idx);
+                } else {
+                    let tok = TOKEN_CGROUP_EVENTS_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(cgroup.events_fd(), tok, EventMask::PRI | EventMask::ERR)
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                    self.units[idx].cgroup = Some(cgroup);
+                    self.units[idx].awaiting_cgroup_drain = true;
+                    self.units[idx].state = ServiceState::Stopping;
+                    self.timers.schedule(
+                        TimerTarget::CgroupDrainTimeout(idx),
+                        now_ms + CGROUP_DRAIN_TIMEOUT_MS,
+                    );
+                }
+            }
         }
+    }
+
+    fn finish_cgroup_recovery(&mut self, idx: usize) {
+        self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
+        self.timers.cancel(TimerTarget::CgroupDrainTimeout(idx));
+        self.units[idx].cgroup = None;
+        self.units[idx].awaiting_cgroup_drain = false;
+        let plan = std::mem::take(&mut self.recovery_cgroup[idx]);
+
+        if plan.can_advance_to_clean_ready {
+            if plan.verified_confined_meta {
+                if let Err(err) = self
+                    .store
+                    .reclaim_managed_sockets(&self.units[idx].manifest)
+                {
+                    self.units[idx].quarantine_reason =
+                        QuarantineReason::StaleSocketOwnershipUncertain;
+                    self.units[idx].state = ServiceState::Quarantined;
+                    self.log_fwd.log_manager(
+                        LogLevel::Error,
+                        &format!("[STALE_SOCKET_OWNERSHIP_UNCERTAIN] socket reclaim failed on recovery: {err}"),
+                        true,
+                    );
+                    return;
+                }
+                let _ = self
+                    .store
+                    .remove_meta_if_present(&self.units[idx].manifest.service_id);
+                self.units[idx].meta_retained = false;
+                self.units[idx].quarantine_reason = QuarantineReason::None;
+                self.units[idx].state = if self.config.auto_start_units {
+                    ServiceState::Queued
+                } else {
+                    ServiceState::Inactive
+                };
+                return;
+            }
+            // Pre-'G' PHASE=launching recovery cleanly verified no socket exists:
+            if self
+                .store
+                .check_managed_sockets_absent(&self.units[idx].manifest)
+                .is_none()
+            {
+                let _ = self
+                    .store
+                    .remove_meta_if_present(&self.units[idx].manifest.service_id);
+                self.units[idx].meta_retained = false;
+                self.units[idx].quarantine_reason = QuarantineReason::None;
+                self.units[idx].state = if self.config.auto_start_units {
+                    ServiceState::Queued
+                } else {
+                    ServiceState::Inactive
+                };
+                return;
+            }
+            self.units[idx].quarantine_reason = QuarantineReason::UnownedManagedSocket;
+        } else {
+            self.units[idx].quarantine_reason = plan.reason;
+        }
+
+        self.units[idx].confinement_class = plan.confinement_class;
+        self.units[idx].meta_retained = plan.retain_meta;
+        self.units[idx].state = ServiceState::Quarantined;
     }
 
     fn handle_recovery_pidfd_ready(&mut self, idx: usize) {
@@ -546,16 +766,37 @@ impl DownSvcmgr {
     }
 
     fn launch_index(&mut self, idx: usize, now_ms: u64) {
+        self.stop_requested[idx] = false;
+        self.restart_requested[idx] = false;
         let opts = std::mem::take(&mut self.units[idx].pending_launch_options);
-        let res = process::launch_unit_with_options(
+        let res = process::start_pre_gate_launch(
             &mut self.units[idx],
             &self.store,
             &self.config.manifest_policy,
+            Some(&self.cgroup_root),
             self.devnull_fd.as_raw_fd(),
-            opts,
+            &opts,
         );
+        self.handle_launch_transition(idx, res, now_ms);
+    }
+
+    fn handle_launch_transition(&mut self, idx: usize, res: LaunchResult, now_ms: u64) {
         match res {
-            LaunchResult::PendingExecConfirm => {
+            LaunchResult::PendingPreGateAck => {
+                if let Some(ref fd) = self.units[idx].ack_rd {
+                    let tok = TOKEN_ACK_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(
+                            fd.as_fd(),
+                            tok,
+                            EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        )
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                }
                 if let Some(ref fd) = self.units[idx].exec_rd {
                     let tok = TOKEN_EXEC_BASE + idx as u64;
                     if self
@@ -604,28 +845,59 @@ impl DownSvcmgr {
                         self.registered_fds.insert(tok);
                     }
                 }
+                if let Some(ref cg) = self.units[idx].cgroup {
+                    let tok = TOKEN_CGROUP_EVENTS_BASE + idx as u64;
+                    if self
+                        .epoll
+                        .add(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR)
+                        .is_ok()
+                    {
+                        self.registered_fds.insert(tok);
+                    }
+                }
+                self.timers.schedule(
+                    TimerTarget::PreGateTimeout(idx),
+                    now_ms + PRE_GATE_TIMEOUT_MS,
+                );
+            }
+            LaunchResult::PendingExecConfirm => {
+                self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
+                self.timers.cancel(TimerTarget::PreGateTimeout(idx));
                 self.timers.schedule(
                     TimerTarget::ExecConfirm(idx),
                     now_ms + EXEC_CONFIRM_TIMEOUT_MS,
                 );
             }
             LaunchResult::PendingPreGateAbort { detail } => {
+                self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
+                self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+                self.unregister_token_only(TOKEN_STDOUT_BASE + idx as u64);
+                self.unregister_token_only(TOKEN_STDERR_BASE + idx as u64);
+                self.timers.cancel(TimerTarget::PreGateTimeout(idx));
                 self.log_fwd.log_manager(LogLevel::Error, &detail, true);
-                if let Some(ref pfd) = self.units[idx].pidfd {
-                    let tok = TOKEN_UNIT_PIDFD_BASE + idx as u64;
-                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
-                        self.registered_fds.insert(tok);
-                    }
-                }
                 self.timers.schedule(
                     TimerTarget::StopKillReapTimeout(idx),
                     now_ms + STOP_KILL_REAP_GRACE_MS,
                 );
             }
             LaunchResult::PreExecFailure { detail } => {
+                self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
+                self.unregister_unit_pipe_tokens(idx);
+                self.timers.cancel(TimerTarget::PreGateTimeout(idx));
                 self.log_fwd.log_manager(LogLevel::Error, &detail, true);
                 let policy = self.units[idx].manifest.restart_policy;
-                if policy != crate::manifest::RestartPolicy::Never {
+                let cap_denied = self.units[idx].quarantine_reason
+                    == QuarantineReason::CapabilityVerificationFailed
+                    || detail.contains("[SCRIPT_UNSUPPORTED_FOR_VERIFIED_CONFINED]")
+                    || detail.contains("[VERIFIED_CONFINEMENT_REQUIRED]");
+                if cap_denied {
+                    self.units[idx].state = ServiceState::Quarantined;
+                    if self.units[idx].quarantine_reason == QuarantineReason::None {
+                        self.units[idx].quarantine_reason =
+                            QuarantineReason::CapabilityVerificationFailed;
+                    }
+                    self.handle_permanent_unit_loss(idx, now_ms);
+                } else if policy != crate::manifest::RestartPolicy::Never {
                     let exceeded = self.units[idx].manifest.restart_limit == 0
                         || self.units[idx].record_failure_timestamp(now_ms);
                     if exceeded {
@@ -646,6 +918,9 @@ impl DownSvcmgr {
                 }
             }
             LaunchResult::Quarantined { reason: _, detail } => {
+                self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
+                self.unregister_unit_pipe_tokens(idx);
+                self.timers.cancel(TimerTarget::PreGateTimeout(idx));
                 let lvl = if self.units[idx].manifest.required {
                     LogLevel::Emergency
                 } else {
@@ -657,7 +932,113 @@ impl DownSvcmgr {
         }
     }
 
+    fn handle_ack_ready(&mut self, idx: usize, now_ms: u64) {
+        if self.units[idx].ack_rd.is_none() {
+            return;
+        }
+        let opts = self.units[idx].pending_launch_options.clone();
+        let res = process::complete_pre_gate_after_ack(
+            &mut self.units[idx],
+            &self.store,
+            Some(&self.cgroup_root),
+            &opts,
+        );
+        if res != LaunchResult::PendingPreGateAck {
+            self.handle_launch_transition(idx, res, now_ms);
+        }
+    }
+
+    fn handle_cgroup_events_ready(&mut self, idx: usize, now_ms: u64) {
+        if !self.units[idx].awaiting_cgroup_drain || self.units[idx].pid.is_some() {
+            return;
+        }
+        self.try_complete_cgroup_drain(idx, now_ms);
+    }
+
+    fn try_complete_cgroup_drain(&mut self, idx: usize, now_ms: u64) {
+        let Some(ref cg) = self.units[idx].cgroup else {
+            self.units[idx].awaiting_cgroup_drain = false;
+            return;
+        };
+        if let Err(_still_busy) = self
+            .cgroup_root
+            .verify_and_remove_empty_service_cgroup(cg, self.units[idx].pid)
+        {
+            return;
+        }
+
+        if self.recovery_cgroup[idx].active {
+            self.finish_cgroup_recovery(idx);
+            return;
+        }
+
+        self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
+        self.timers.cancel(TimerTarget::CgroupDrainTimeout(idx));
+        self.units[idx].cgroup = None;
+        self.units[idx].awaiting_cgroup_drain = false;
+
+        let disp = self.units[idx]
+            .last_exit
+            .unwrap_or(sys::ExitDisposition::Exited(0));
+        if self.units[idx].pre_gate_abort_pending {
+            self.units[idx].pre_gate_abort_pending = false;
+            let pre_errno = if self.units[idx].exec_errno_len == 4 {
+                Some(i32::from_ne_bytes(self.units[idx].exec_errno_buf))
+            } else {
+                None
+            };
+            self.units[idx].exec_errno_len = 0;
+            self.units[idx].exec_errno_buf = [0; 4];
+            let (st, msg, _) = process::classify_reaped_exit_with_cgroup(
+                &mut self.units[idx],
+                &self.store,
+                None,
+                ReapExitContext {
+                    disp,
+                    shutting_down: self.shutting_down,
+                    stop_requested_by_operator: self.stop_requested[idx],
+                    restart_requested_by_operator: self.restart_requested[idx],
+                    confirmed_pre_exec_errno: pre_errno,
+                    now_ms,
+                },
+            );
+            if let Some(m) = msg {
+                self.log_fwd.log_manager(LogLevel::Warning, &m, true);
+            }
+            match st {
+                ServiceState::Restarting => {
+                    let delay = self.units[idx].next_backoff_ms();
+                    self.timers
+                        .schedule(TimerTarget::RestartBackoff(idx), now_ms + delay);
+                }
+                ServiceState::Quarantined | ServiceState::Stopped if !self.shutting_down => {
+                    self.handle_permanent_unit_loss(idx, now_ms);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let (new_state, detail, _) = process::finalize_post_exec_tree_terminated(
+            &mut self.units[idx],
+            &self.store,
+            disp,
+            self.shutting_down,
+            self.stop_requested[idx],
+            self.restart_requested[idx],
+            now_ms,
+        );
+        self.apply_post_exit_transition(idx, new_state, detail, now_ms);
+    }
+
     fn handle_exec_ready(&mut self, idx: usize, now_ms: u64) {
+        if self.units[idx].ack_rd.is_some() {
+            // Drain any pre-'R' capability/setup errno before `'G'` was ever released!
+            self.handle_ack_ready(idx, now_ms);
+            if self.units[idx].pre_gate_abort_pending || self.units[idx].ack_rd.is_some() {
+                return;
+            }
+        }
         let had_exec = self.units[idx].exec_rd.is_some();
         let outcome = process::handle_exec_pipe_ready(&mut self.units[idx], &self.store, now_ms);
         if outcome != ExecConfirmOutcome::StillPending && had_exec {
@@ -712,7 +1093,10 @@ impl DownSvcmgr {
                         self.units[idx].quarantine_reason = reason;
                     } else {
                         self.units[idx].quarantine_reason = reason;
-                        process::signal_unit_kill(&mut self.units[idx]);
+                        process::signal_unit_kill_with_cgroup(
+                            &mut self.units[idx],
+                            Some(&self.cgroup_root),
+                        );
                         self.units[idx].state = ServiceState::Stopping;
                         self.timers.schedule(
                             TimerTarget::StopKillReapTimeout(idx),
@@ -890,15 +1274,42 @@ impl DownSvcmgr {
         self.flush_line_buffers(idx);
         self.timers.cancel_all_for_unit(idx);
 
-        let (new_state, detail) = process::classify_reaped_exit(
+        let (new_state, detail, needs_drain) = process::classify_reaped_exit_with_cgroup(
             &mut self.units[idx],
             &self.store,
-            disp,
-            self.shutting_down,
-            drained_errno,
-            now_ms,
+            Some(&self.cgroup_root),
+            ReapExitContext {
+                disp,
+                shutting_down: self.shutting_down,
+                stop_requested_by_operator: self.stop_requested[idx],
+                restart_requested_by_operator: self.restart_requested[idx],
+                confirmed_pre_exec_errno: drained_errno,
+                now_ms,
+            },
         );
 
+        if needs_drain {
+            if let Some(m) = detail {
+                self.log_fwd.log_manager(LogLevel::Notice, &m, false);
+            }
+            self.timers.schedule(
+                TimerTarget::CgroupDrainTimeout(idx),
+                now_ms + CGROUP_DRAIN_TIMEOUT_MS,
+            );
+            return;
+        }
+
+        self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
+        self.apply_post_exit_transition(idx, new_state, detail, now_ms);
+    }
+
+    fn apply_post_exit_transition(
+        &mut self,
+        idx: usize,
+        new_state: ServiceState,
+        detail: Option<String>,
+        now_ms: u64,
+    ) {
         if let Some(msg) = detail {
             let lvl = if new_state == ServiceState::Quarantined && self.units[idx].manifest.required
             {
@@ -1055,9 +1466,17 @@ impl DownSvcmgr {
         } else if (TOKEN_STDERR_BASE..TOKEN_RECOVERY_PIDFD_BASE).contains(&tok) {
             let i = (tok - TOKEN_STDERR_BASE) as usize;
             self.units.get(i).and_then(|u| u.stderr_rd.as_ref())
-        } else if (TOKEN_UNIT_PIDFD_BASE..TOKEN_IPC_CLIENT_BASE).contains(&tok) {
+        } else if (TOKEN_UNIT_PIDFD_BASE..TOKEN_ACK_BASE).contains(&tok) {
             let i = (tok - TOKEN_UNIT_PIDFD_BASE) as usize;
             self.units.get(i).and_then(|u| u.pidfd.as_ref())
+        } else if (TOKEN_ACK_BASE..TOKEN_CGROUP_EVENTS_BASE).contains(&tok) {
+            let i = (tok - TOKEN_ACK_BASE) as usize;
+            self.units.get(i).and_then(|u| u.ack_rd.as_ref())
+        } else if (TOKEN_CGROUP_EVENTS_BASE..TOKEN_IPC_CLIENT_BASE).contains(&tok) {
+            let i = (tok - TOKEN_CGROUP_EVENTS_BASE) as usize;
+            self.units
+                .get(i)
+                .and_then(|u| u.cgroup.as_ref().map(|c| &c.events_fd))
         } else {
             None
         };
@@ -1067,6 +1486,7 @@ impl DownSvcmgr {
     }
 
     fn unregister_unit_pipe_tokens(&mut self, idx: usize) {
+        self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
         self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
         self.unregister_token_only(TOKEN_STDOUT_BASE + idx as u64);
         self.unregister_token_only(TOKEN_STDERR_BASE + idx as u64);
@@ -1078,6 +1498,18 @@ impl DownSvcmgr {
         let expired = self.timers.take_expired(now_ms);
         for target in expired {
             match target {
+                TimerTarget::PreGateTimeout(idx) => {
+                    if idx < self.units.len() && self.units[idx].ack_rd.is_some() {
+                        let skip = self.units[idx].pending_launch_options.skip_sync_reap_probe;
+                        let res = process::abort_pre_gate_timeout(
+                            &mut self.units[idx],
+                            &self.store,
+                            Some(&self.cgroup_root),
+                            skip,
+                        );
+                        self.handle_launch_transition(idx, res, now_ms);
+                    }
+                }
                 TimerTarget::ExecConfirm(idx) => {
                     if idx < self.units.len() && self.units[idx].state == ServiceState::Starting {
                         self.units[idx].exec_timeout_triggered = true;
@@ -1091,7 +1523,10 @@ impl DownSvcmgr {
                             ),
                             true,
                         );
-                        process::signal_unit_kill(&mut self.units[idx]);
+                        process::signal_unit_kill_with_cgroup(
+                            &mut self.units[idx],
+                            Some(&self.cgroup_root),
+                        );
                         self.units[idx].state = ServiceState::Stopping;
                         self.timers.schedule(
                             TimerTarget::StopKillReapTimeout(idx),
@@ -1118,12 +1553,15 @@ impl DownSvcmgr {
                         self.log_fwd.log_manager(
                             LogLevel::Warning,
                             &format!(
-                                "'{}' did not exit within STOP_TIMEOUT; escalating to SIGKILL",
+                                "'{}' did not exit within STOP_TIMEOUT; escalating to SIGKILL / cgroup.kill",
                                 self.units[idx].manifest.service_id
                             ),
                             true,
                         );
-                        process::signal_unit_kill(&mut self.units[idx]);
+                        process::signal_unit_kill_with_cgroup(
+                            &mut self.units[idx],
+                            Some(&self.cgroup_root),
+                        );
                         self.timers.schedule(
                             TimerTarget::StopKillReapTimeout(idx),
                             now_ms + STOP_KILL_REAP_GRACE_MS,
@@ -1145,12 +1583,18 @@ impl DownSvcmgr {
                         }
 
                         self.unregister_unit_pipe_tokens(idx);
+                        self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
+                        self.timers.cancel(TimerTarget::CgroupDrainTimeout(idx));
                         let timed_out_pre_gate = self.units[idx].pre_gate_abort_pending;
                         self.units[idx].clear_process_handles();
-                        if self.shutting_down && !timed_out_pre_gate {
+                        self.units[idx].awaiting_cgroup_drain = false;
+                        if self.shutting_down
+                            && !timed_out_pre_gate
+                            && !self.units[idx].is_verified_confined()
+                        {
                             self.units[idx].state = ServiceState::Stopped;
                         } else {
-                            // Never delete `.meta` if child reap was never confirmed!
+                            // Never delete `.meta` or unlink sockets if child reap was never confirmed!
                             self.units[idx].state = ServiceState::Quarantined;
                             self.units[idx].quarantine_reason =
                                 QuarantineReason::ProcessTreeUnverifiedPhase1;
@@ -1164,6 +1608,38 @@ impl DownSvcmgr {
                             ),
                             true,
                         );
+                    }
+                }
+                TimerTarget::CgroupDrainTimeout(idx) => {
+                    if idx < self.units.len() && self.units[idx].awaiting_cgroup_drain {
+                        if let Some(ref cg) = self.units[idx].cgroup {
+                            let _ = cg.send_cgroup_kill(&self.cgroup_root.config.faults);
+                        }
+                        self.try_complete_cgroup_drain(idx, now_ms);
+                        if self.units[idx].awaiting_cgroup_drain {
+                            self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
+                            self.units[idx].awaiting_cgroup_drain = false;
+                            self.recovery_cgroup[idx] = RecoveryCgroupPlan::default();
+                            // Fail closed: keep cgroup, .meta, and any MANAGED_SOCKET untouched!
+                            self.units[idx].state = if self.shutting_down {
+                                ServiceState::Stopped
+                            } else {
+                                ServiceState::Quarantined
+                            };
+                            self.units[idx].quarantine_reason = QuarantineReason::CgroupNotEmpty;
+                            self.log_fwd.log_manager(
+                                LogLevel::Critical,
+                                &format!(
+                                    "[CGROUP_NOT_EMPTY_DSTATE_OR_STUCK] '{}' cgroup failed to drain to populated 0 + rmdir within {}ms; retaining .meta and MANAGED_SOCKET",
+                                    self.units[idx].manifest.service_id,
+                                    CGROUP_DRAIN_TIMEOUT_MS
+                                ),
+                                true,
+                            );
+                            if !self.shutting_down {
+                                self.handle_permanent_unit_loss(idx, now_ms);
+                            }
+                        }
                     }
                 }
                 TimerTarget::RestartBackoff(idx) => {
@@ -1218,7 +1694,7 @@ impl DownSvcmgr {
                         );
                         for u in &mut self.units {
                             if u.state.is_active_process_state() {
-                                process::signal_unit_kill(u);
+                                process::signal_unit_kill_with_cgroup(u, Some(&self.cgroup_root));
                                 u.state = ServiceState::Stopped;
                             }
                         }
@@ -1241,6 +1717,7 @@ impl DownSvcmgr {
     }
 
     fn initiate_unit_stop(&mut self, idx: usize, now_ms: u64) {
+        self.timers.cancel(TimerTarget::PreGateTimeout(idx));
         self.timers.cancel(TimerTarget::ExecConfirm(idx));
         self.timers.cancel(TimerTarget::StartTimeout(idx));
         self.timers.cancel(TimerTarget::RestartBackoff(idx));
@@ -1256,6 +1733,34 @@ impl DownSvcmgr {
                 }
             }
             ServiceState::Starting | ServiceState::Running | ServiceState::Ready => {
+                if self.units[idx].ack_rd.is_some() {
+                    // Stopping BEFORE `'G'` was ever sent: kill child pre-exec without `'G'`!
+                    let pid = self.units[idx].pid.unwrap_or(0);
+                    let pidfd = self.units[idx].pidfd.take();
+                    let gate_wr = self.units[idx].gate_wr.take();
+                    drop(gate_wr);
+                    if let Some(ref cg) = self.units[idx].cgroup {
+                        let _ = cg.send_cgroup_kill(&self.cgroup_root.config.faults);
+                    }
+                    if let Some(ref pfd) = pidfd {
+                        let _ = sys::pidfd_send_signal(pfd, sys::SIGKILL);
+                    } else if pid > 0 {
+                        let _ = sys::kill_raw(pid, sys::SIGKILL);
+                    }
+                    self.unregister_token_only(TOKEN_ACK_BASE + idx as u64);
+                    self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
+                    self.units[idx].ack_rd = None;
+                    self.units[idx].exec_rd = None;
+                    self.units[idx].pidfd = pidfd;
+                    self.units[idx].pre_gate_abort_pending = true;
+                    self.units[idx].stop_sigkill_sent = true;
+                    self.units[idx].state = ServiceState::Stopping;
+                    self.timers.schedule(
+                        TimerTarget::StopKillReapTimeout(idx),
+                        now_ms + STOP_KILL_REAP_GRACE_MS,
+                    );
+                    return;
+                }
                 if self.units[idx].state == ServiceState::Starting {
                     self.unregister_token_only(TOKEN_EXEC_BASE + idx as u64);
                     self.units[idx].exec_rd = None;
@@ -1429,12 +1934,12 @@ impl DownSvcmgr {
         }
         loop {
             match self.ipc_srv.read_client_request(client_id, now_ms) {
-                Ok(None) => break,
-                Err(()) => {
+                ClientRead::Pending => break,
+                ClientRead::ClosedOrInvalid => {
                     self.drop_ipc_client(client_id);
                     break;
                 }
-                Ok(Some(frame)) => {
+                ClientRead::Frame(frame) => {
                     if !self.ipc_srv.check_authorized(client_id, frame.op) {
                         if !self.ipc_srv.send_client_response(
                             client_id,
@@ -1671,11 +2176,19 @@ impl DownSvcmgr {
                 }
 
                 // Stop hard dependents first, then this service cleanly.
+                self.stop_requested[idx] = op == RpcOp::Stop;
+                self.restart_requested[idx] = op == RpcOp::Restart;
                 let deps = self.dag.hard_dependents(id).to_vec();
                 if !deps.is_empty() {
                     self.handle_permanent_unit_loss(idx, now_ms);
                 }
                 self.initiate_unit_stop(idx, now_ms);
+                // Note: if op == RpcOp::Restart on a VerifiedConfined service, stop cleanly first;
+                // once TreeTerminatedVerified + VerifiedConfined finishes in finalize_post_exec_tree_terminated,
+                // restart policy re-queues or caller may wait/START cleanly. Wait: when Restart is issued
+                // on a VerifiedConfined service with RestartPolicy::Never, auto-requeue only after clean drain!
+                // Wait: preserving strict safe Restart behavior — Stop & quarantine on CooperativeRoot/UnverifiedNonRoot,
+                // and for VerifiedConfined with `stop_requested = false` (`op == RpcOp::Restart`), non-zero/always policy re-queues!
                 (
                     0,
                     format!(
@@ -1701,12 +2214,35 @@ impl DownSvcmgr {
                 ) {
                     return (FLAG_ERROR, "OK=0\nERROR=invalid_state\n".into(), false);
                 }
-                if self.recovery_active[idx] {
+                if self.recovery_active[idx] || self.units[idx].awaiting_cgroup_drain {
                     return (
                         FLAG_ERROR,
                         "OK=0\nERROR=recovery_in_progress\n".into(),
                         false,
                     );
+                }
+                if let Ok(Some(ref cg)) = self.cgroup_root.open_existing_service_cgroup(id) {
+                    if cg
+                        .is_populated(&self.cgroup_root.config.faults)
+                        .unwrap_or(true)
+                    {
+                        return (
+                            FLAG_ERROR,
+                            "OK=0\nERROR=cgroup_still_populated\n".into(),
+                            false,
+                        );
+                    }
+                    if self
+                        .cgroup_root
+                        .verify_and_remove_empty_service_cgroup(cg, None)
+                        .is_err()
+                    {
+                        return (
+                            FLAG_ERROR,
+                            "OK=0\nERROR=cgroup_remove_failed\n".into(),
+                            false,
+                        );
+                    }
                 }
                 if self
                     .store
@@ -1727,10 +2263,23 @@ impl DownSvcmgr {
                         false,
                     );
                 }
+                if let MetaStatus::Valid(ref r) = meta_stat
+                    && matches!(
+                        r.audit_security_recovery(),
+                        crate::state::SecurityMetaAudit::CorruptContradiction(_)
+                    )
+                {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=corrupt_security_metadata\n".into(),
+                        false,
+                    );
+                }
                 let needs_ack = self.units[idx]
                     .quarantine_reason
                     .requires_unverified_tree_ack()
-                    || self.units[idx].execution_may_have_occurred
+                    || (self.units[idx].execution_may_have_occurred
+                        && !self.units[idx].is_verified_confined())
                     || matches!(meta_stat, MetaStatus::Valid(ref r) if r.phase != MetaPhase::Launching);
                 let ack_given = kv.get("ACK_UNVERIFIED_TREE") == Some("1");
                 if needs_ack && !ack_given {
@@ -1789,18 +2338,27 @@ impl DownSvcmgr {
             .collect();
 
         // Preserve active units and their recovery flags cleanly across re-indexing.
-        let mut old_by_id: HashMap<String, (UnitSlot, bool)> = self
+        let mut old_by_id: HashMap<String, (UnitSlot, bool, RecoveryCgroupPlan, bool, bool)> = self
             .units
             .drain(..)
             .enumerate()
             .map(|(i, u)| {
                 let rec = self.recovery_active.get(i).copied().unwrap_or(false);
-                (u.manifest.service_id.clone(), (u, rec))
+                let rec_cg = self.recovery_cgroup.get(i).copied().unwrap_or_default();
+                let stop_req = self.stop_requested.get(i).copied().unwrap_or(false);
+                let restart_req = self.restart_requested.get(i).copied().unwrap_or(false);
+                (
+                    u.manifest.service_id.clone(),
+                    (u, rec, rec_cg, stop_req, restart_req),
+                )
             })
             .collect();
 
         let mut next_units = Vec::new();
         let mut next_recovery = Vec::new();
+        let mut next_recovery_cg = Vec::new();
+        let mut next_stop_req = Vec::new();
+        let mut next_restart_req = Vec::new();
         let mut next_index = HashMap::new();
         // Rebuild tokens cleanly for any active process pipes after reordering slots.
         let mut tokens_to_clear: Vec<u64> = self
@@ -1814,7 +2372,7 @@ impl DownSvcmgr {
         }
 
         for id in new_dag.launch_order() {
-            if let Some((mut existing, rec)) = old_by_id.remove(id) {
+            if let Some((mut existing, rec, rec_cg, stop_req, restart_req)) = old_by_id.remove(id) {
                 if let Some(new_m) = manifest_by_id.get(id) {
                     existing.manifest = new_m.clone();
                 }
@@ -1822,20 +2380,29 @@ impl DownSvcmgr {
                 next_index.insert(id.clone(), pos);
                 next_units.push(existing);
                 next_recovery.push(rec);
+                next_recovery_cg.push(rec_cg);
+                next_stop_req.push(stop_req);
+                next_restart_req.push(restart_req);
             } else if let Some(new_m) = manifest_by_id.get(id) {
                 let pos = next_units.len();
                 next_index.insert(id.clone(), pos);
                 next_units.push(UnitSlot::new(new_m.clone()));
                 next_recovery.push(false);
+                next_recovery_cg.push(RecoveryCgroupPlan::default());
+                next_stop_req.push(false);
+                next_restart_req.push(false);
             }
         }
         // Preserve any running/stopping units whose manifest file was temporarily removed cleanly.
-        for (id, (slot, rec)) in old_by_id {
+        for (id, (slot, rec, rec_cg, stop_req, restart_req)) in old_by_id {
             if slot.state.is_active_process_state() || slot.meta_retained {
                 let pos = next_units.len();
                 next_index.insert(id, pos);
                 next_units.push(slot);
                 next_recovery.push(rec);
+                next_recovery_cg.push(rec_cg);
+                next_stop_req.push(stop_req);
+                next_restart_req.push(restart_req);
             }
         }
 
@@ -1844,6 +2411,9 @@ impl DownSvcmgr {
         self.dag = new_dag;
         self.rejected_units = self.dag.rejected().to_vec();
         self.recovery_active = next_recovery;
+        self.recovery_cgroup = next_recovery_cg;
+        self.stop_requested = next_stop_req;
+        self.restart_requested = next_restart_req;
 
         // Re-sync epoll tokens & unit timers to new slot indices cleanly while preserving active timeouts.
         let now_ms = sys::monotonic_now_ms();
@@ -1851,6 +2421,22 @@ impl DownSvcmgr {
         self.timers
             .schedule(TimerTarget::IpcIdleCheck, now_ms + IPC_IDLE_SWEEP_MS);
         for (pos, u) in self.units.iter().enumerate() {
+            if let Some(ref fd) = u.ack_rd {
+                let tok = TOKEN_ACK_BASE + pos as u64;
+                let _ = self.epoll.modify(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                );
+                self.registered_fds.insert(tok);
+            }
+            if let Some(ref cg) = u.cgroup {
+                let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
+                let _ = self
+                    .epoll
+                    .modify(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR);
+                self.registered_fds.insert(tok);
+            }
             if let Some(ref fd) = u.exec_rd {
                 let tok = TOKEN_EXEC_BASE + pos as u64;
                 let _ = self.epoll.modify(
@@ -1888,10 +2474,19 @@ impl DownSvcmgr {
                 self.registered_fds.insert(tok);
             }
             match u.state {
-                ServiceState::Starting => self.timers.schedule(
-                    TimerTarget::ExecConfirm(pos),
-                    now_ms + EXEC_CONFIRM_TIMEOUT_MS,
-                ),
+                ServiceState::Starting => {
+                    if u.ack_rd.is_some() {
+                        self.timers.schedule(
+                            TimerTarget::PreGateTimeout(pos),
+                            now_ms + PRE_GATE_TIMEOUT_MS,
+                        );
+                    } else {
+                        self.timers.schedule(
+                            TimerTarget::ExecConfirm(pos),
+                            now_ms + EXEC_CONFIRM_TIMEOUT_MS,
+                        );
+                    }
+                }
                 ServiceState::Running => self.timers.schedule(
                     TimerTarget::StartTimeout(pos),
                     now_ms + u.manifest.start_timeout_ms,
@@ -1901,6 +2496,11 @@ impl DownSvcmgr {
                         self.timers.schedule(
                             TimerTarget::RecoveryStopTimeout(pos),
                             now_ms + u.manifest.stop_timeout_ms,
+                        );
+                    } else if u.awaiting_cgroup_drain {
+                        self.timers.schedule(
+                            TimerTarget::CgroupDrainTimeout(pos),
+                            now_ms + CGROUP_DRAIN_TIMEOUT_MS,
                         );
                     } else if u.stop_sigkill_sent || u.pre_gate_abort_pending {
                         self.timers.schedule(

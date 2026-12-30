@@ -5,18 +5,19 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use down_runtime::config::{ConfigOptions, KeyValueConfig};
 use down_runtime::error::{DownError, Result};
 use down_runtime::sysinfo::read_proc_starttime;
 
+use crate::cgroup::{CgroupRoot, ServiceCgroup};
 use crate::manifest::{MAX_SERVICE_ID_LEN, ServiceManifest, validate_service_id};
 use crate::process::LaunchOptions;
 use crate::sys::{
-    self, ExitDisposition, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY,
+    self, ExitDisposition, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
 pub const MAX_FAILURE_RING: usize = 20;
@@ -130,6 +131,50 @@ impl MetaPhase {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementClass {
+    VerifiedConfined,
+    CooperativeRoot,
+    UnverifiedNonRoot,
+    #[default]
+    Uncontained,
+}
+
+impl ConfinementClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedConfined => "verified_confined",
+            Self::CooperativeRoot => "cooperative_root",
+            Self::UnverifiedNonRoot => "unverified_nonroot",
+            Self::Uncontained => "uncontained",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "verified_confined" => Some(Self::VerifiedConfined),
+            "cooperative_root" => Some(Self::CooperativeRoot),
+            "unverified_nonroot" => Some(Self::UnverifiedNonRoot),
+            "uncontained" => Some(Self::Uncontained),
+            _ => None,
+        }
+    }
+
+    pub fn anti_escape_verified(self) -> bool {
+        matches!(self, Self::VerifiedConfined)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityMetaAudit {
+    VerifiedConfined,
+    CooperativeRoot,
+    UnverifiedNonRoot,
+    Uncontained,
+    MissingClassification(&'static str),
+    CorruptContradiction(&'static str),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateMetaRecord {
     pub service_id: String,
@@ -143,12 +188,20 @@ pub struct StateMetaRecord {
     pub pid: Option<i32>,
     pub pgid: Option<i32>,
     pub starttime: Option<u64>,
+    pub cgroup_path: Option<String>,
+    pub contained: bool,
+    pub confinement_class: Option<ConfinementClass>,
+    pub effective_uid: Option<u32>,
+    pub effective_gid: Option<u32>,
+    pub no_new_privs: Option<bool>,
+    pub caps_cleared: Option<bool>,
+    pub exec_fcaps_absent: Option<bool>,
 }
 
 impl StateMetaRecord {
     pub fn serialize(&self) -> String {
         let mut out = format!(
-            "SERVICE_ID={}\nPHASE={}\nGENERATION={}\nPARENT_MGR_PID={}\nPARENT_MGR_STARTTIME={}\nEXEC_PATH={}\nMANAGED_SOCKET={}\nSTARTED_MONOTONIC_NS={}\n",
+            "SERVICE_ID={}\nPHASE={}\nGENERATION={}\nPARENT_MGR_PID={}\nPARENT_MGR_STARTTIME={}\nEXEC_PATH={}\nMANAGED_SOCKET={}\nSTARTED_MONOTONIC_NS={}\nCONTAINED={}\n",
             self.service_id,
             self.phase.as_str(),
             self.generation,
@@ -156,8 +209,30 @@ impl StateMetaRecord {
             self.parent_mgr_starttime,
             self.exec_path,
             self.managed_sockets.join(","),
-            self.started_monotonic_ns
+            self.started_monotonic_ns,
+            u8::from(self.contained),
         );
+        if let Some(ref cg_path) = self.cgroup_path {
+            out.push_str(&format!("CGROUP_PATH={cg_path}\n"));
+        }
+        if let Some(class) = self.confinement_class {
+            out.push_str(&format!("CONFINEMENT_CLASS={}\n", class.as_str()));
+        }
+        if let Some(uid) = self.effective_uid {
+            out.push_str(&format!("EFFECTIVE_UID={uid}\n"));
+        }
+        if let Some(gid) = self.effective_gid {
+            out.push_str(&format!("EFFECTIVE_GID={gid}\n"));
+        }
+        if let Some(nnp) = self.no_new_privs {
+            out.push_str(&format!("NO_NEW_PRIVS={}\n", u8::from(nnp)));
+        }
+        if let Some(caps) = self.caps_cleared {
+            out.push_str(&format!("CAPS_CLEARED={}\n", u8::from(caps)));
+        }
+        if let Some(fcaps) = self.exec_fcaps_absent {
+            out.push_str(&format!("EXEC_FCAPS_ABSENT={}\n", u8::from(fcaps)));
+        }
         if let (Some(pid), Some(pgid), Some(st)) = (self.pid, self.pgid, self.starttime) {
             out.push_str(&format!("PID={pid}\nPGID={pgid}\nSTARTTIME={st}\n"));
         }
@@ -271,6 +346,37 @@ impl StateMetaRecord {
             }
         };
 
+        let contained = parse_optional_meta_bool(&cfg, "CONTAINED")?.unwrap_or(false);
+        let cgroup_path = cfg.get("CGROUP_PATH").map(ToString::to_string);
+        let confinement_class = match cfg.get("CONFINEMENT_CLASS") {
+            None => None,
+            Some(raw_class) => {
+                let parsed =
+                    ConfinementClass::parse(raw_class).ok_or_else(|| DownError::Config {
+                        line: 0,
+                        message: format!("invalid CONFINEMENT_CLASS '{raw_class}'"),
+                    })?;
+                Some(parsed)
+            }
+        };
+        let effective_uid = match cfg.get_u64("EFFECTIVE_UID")? {
+            None => None,
+            Some(v) => Some(u32::try_from(v).map_err(|_| DownError::Config {
+                line: 0,
+                message: "EFFECTIVE_UID overflow".to_string(),
+            })?),
+        };
+        let effective_gid = match cfg.get_u64("EFFECTIVE_GID")? {
+            None => None,
+            Some(v) => Some(u32::try_from(v).map_err(|_| DownError::Config {
+                line: 0,
+                message: "EFFECTIVE_GID overflow".to_string(),
+            })?),
+        };
+        let no_new_privs = parse_optional_meta_bool(&cfg, "NO_NEW_PRIVS")?;
+        let caps_cleared = parse_optional_meta_bool(&cfg, "CAPS_CLEARED")?;
+        let exec_fcaps_absent = parse_optional_meta_bool(&cfg, "EXEC_FCAPS_ABSENT")?;
+
         Ok(Self {
             service_id: sid.to_string(),
             phase,
@@ -283,12 +389,112 @@ impl StateMetaRecord {
             pid,
             pgid,
             starttime,
+            cgroup_path,
+            contained,
+            confinement_class,
+            effective_uid,
+            effective_gid,
+            no_new_privs,
+            caps_cleared,
+            exec_fcaps_absent,
         })
+    }
+
+    /// Evaluates persisted security classification fail-closed without inferring `VerifiedConfined` from UID alone.
+    pub fn audit_security_recovery(&self) -> SecurityMetaAudit {
+        let Some(class) = self.confinement_class else {
+            return SecurityMetaAudit::MissingClassification("missing CONFINEMENT_CLASS");
+        };
+        match class {
+            ConfinementClass::Uncontained => {
+                if self.contained {
+                    SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=uncontained contradicts CONTAINED=1",
+                    )
+                } else {
+                    SecurityMetaAudit::Uncontained
+                }
+            }
+            ConfinementClass::CooperativeRoot => {
+                if !self.contained {
+                    SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=cooperative_root contradicts CONTAINED=0",
+                    )
+                } else {
+                    SecurityMetaAudit::CooperativeRoot
+                }
+            }
+            ConfinementClass::UnverifiedNonRoot => {
+                if !self.contained {
+                    SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=unverified_nonroot contradicts CONTAINED=0",
+                    )
+                } else {
+                    SecurityMetaAudit::UnverifiedNonRoot
+                }
+            }
+            ConfinementClass::VerifiedConfined => {
+                if !self.contained {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=verified_confined contradicts CONTAINED=0",
+                    );
+                }
+                let Some(uid) = self.effective_uid else {
+                    return SecurityMetaAudit::MissingClassification("missing EFFECTIVE_UID");
+                };
+                let Some(gid) = self.effective_gid else {
+                    return SecurityMetaAudit::MissingClassification("missing EFFECTIVE_GID");
+                };
+                if uid == 0 || gid == 0 {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=verified_confined contradicts root UID/GID",
+                    );
+                }
+                let Some(nnp) = self.no_new_privs else {
+                    return SecurityMetaAudit::MissingClassification("missing NO_NEW_PRIVS");
+                };
+                if !nnp {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=verified_confined contradicts NO_NEW_PRIVS=0",
+                    );
+                }
+                let Some(caps) = self.caps_cleared else {
+                    return SecurityMetaAudit::MissingClassification("missing CAPS_CLEARED");
+                };
+                if !caps {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=verified_confined contradicts CAPS_CLEARED=0",
+                    );
+                }
+                let Some(fcaps) = self.exec_fcaps_absent else {
+                    return SecurityMetaAudit::MissingClassification("missing EXEC_FCAPS_ABSENT");
+                };
+                if !fcaps {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "CONFINEMENT_CLASS=verified_confined contradicts EXEC_FCAPS_ABSENT=0",
+                    );
+                }
+                SecurityMetaAudit::VerifiedConfined
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn parse_optional_meta_bool(cfg: &KeyValueConfig, key: &str) -> Result<Option<bool>> {
+    match cfg.get(key) {
+        None => Ok(None),
+        Some("0") => Ok(Some(false)),
+        Some("1") => Ok(Some(true)),
+        Some(other) => Err(DownError::Config {
+            line: 0,
+            message: format!("invalid boolean {key}='{other}' (expected 0 or 1)"),
+        }),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum QuarantineReason {
+    #[default]
     None,
     PreExecRestartLimit,
     ProcessTreeUnverifiedPhase1,
@@ -299,6 +505,15 @@ pub enum QuarantineReason {
     UnownedManagedSocket,
     CorruptStateMeta,
     MetaUpdateFailed,
+    CgroupOccupied,
+    CgroupNotEmpty,
+    OrphanedCgroupWithoutMeta,
+    MissingCgroupForContainedMeta,
+    RootContainmentUnsandboxed,
+    UnverifiedNonRootSecurity,
+    CapabilityVerificationFailed,
+    MissingSecurityClassification,
+    CorruptSecurityMetadata,
 }
 
 impl QuarantineReason {
@@ -314,6 +529,15 @@ impl QuarantineReason {
             Self::UnownedManagedSocket => "UNOWNED_MANAGED_SOCKET",
             Self::CorruptStateMeta => "CORRUPT_STATE_META",
             Self::MetaUpdateFailed => "META_UPDATE_FAILED",
+            Self::CgroupOccupied => "CGROUP_OCCUPIED",
+            Self::CgroupNotEmpty => "CGROUP_NOT_EMPTY",
+            Self::OrphanedCgroupWithoutMeta => "ORPHANED_CGROUP_WITHOUT_META",
+            Self::MissingCgroupForContainedMeta => "MISSING_CGROUP_FOR_CONTAINED_META",
+            Self::RootContainmentUnsandboxed => "ROOT_CONTAINMENT_UNSANDBOXED",
+            Self::UnverifiedNonRootSecurity => "UNVERIFIED_NONROOT_SECURITY",
+            Self::CapabilityVerificationFailed => "CAPABILITY_VERIFICATION_FAILED",
+            Self::MissingSecurityClassification => "MISSING_SECURITY_CLASSIFICATION",
+            Self::CorruptSecurityMetadata => "CORRUPT_SECURITY_METADATA",
         }
     }
 
@@ -327,6 +551,14 @@ impl QuarantineReason {
                 | Self::StaleSocketOwnershipUncertain
                 | Self::CorruptStateMeta
                 | Self::MetaUpdateFailed
+                | Self::CgroupOccupied
+                | Self::CgroupNotEmpty
+                | Self::OrphanedCgroupWithoutMeta
+                | Self::MissingCgroupForContainedMeta
+                | Self::RootContainmentUnsandboxed
+                | Self::UnverifiedNonRootSecurity
+                | Self::MissingSecurityClassification
+                | Self::CorruptSecurityMetadata
         )
     }
 }
@@ -411,6 +643,18 @@ pub struct UnitSlot {
     pub exec_errno_buf: [u8; 4],
     pub exec_errno_len: usize,
     pub exec_rd: Option<OwnedFd>,
+    pub ack_rd: Option<OwnedFd>,
+    pub gate_wr: Option<OwnedFd>,
+    pub pre_gate_ack_received: bool,
+    pub cgroup: Option<ServiceCgroup>,
+    pub cgroup_rel_path: Option<String>,
+    pub contained: bool,
+    pub confinement_class: ConfinementClass,
+    pub security_no_new_privs: bool,
+    pub security_caps_cleared: bool,
+    pub security_exec_fcaps_absent: bool,
+    pub awaiting_cgroup_drain: bool,
+    pub post_exec_quarantine_reason: Option<QuarantineReason>,
     pub stdout_rd: Option<OwnedFd>,
     pub stderr_rd: Option<OwnedFd>,
     pub stdout_buf: LineBuffer,
@@ -447,6 +691,18 @@ impl UnitSlot {
             exec_errno_buf: [0; 4],
             exec_errno_len: 0,
             exec_rd: None,
+            ack_rd: None,
+            gate_wr: None,
+            pre_gate_ack_received: false,
+            cgroup: None,
+            cgroup_rel_path: None,
+            contained: false,
+            confinement_class: ConfinementClass::Uncontained,
+            security_no_new_privs: false,
+            security_caps_cleared: false,
+            security_exec_fcaps_absent: false,
+            awaiting_cgroup_drain: false,
+            post_exec_quarantine_reason: None,
             stdout_rd: None,
             stderr_rd: None,
             stdout_buf: LineBuffer::default(),
@@ -457,8 +713,20 @@ impl UnitSlot {
         }
     }
 
+    pub fn is_verified_confined(&self) -> bool {
+        self.contained
+            && self.confinement_class == ConfinementClass::VerifiedConfined
+            && self.security_no_new_privs
+            && self.security_caps_cleared
+            && self.security_exec_fcaps_absent
+            && self.manifest.uid != 0
+            && self.manifest.gid != 0
+    }
+
     pub fn clear_process_handles(&mut self) {
         self.exec_rd = None;
+        self.ack_rd = None;
+        self.gate_wr = None;
         self.stdout_rd = None;
         self.stderr_rd = None;
         self.pidfd = None;
@@ -467,10 +735,23 @@ impl UnitSlot {
         self.starttime = None;
         self.exec_eof_observed = false;
         self.pre_gate_abort_pending = false;
+        self.pre_gate_ack_received = false;
         self.exec_errno_len = 0;
         self.exec_errno_buf = [0; 4];
         self.ready_since_ms = None;
         self.health_reset_armed = false;
+    }
+
+    pub fn clear_cgroup_and_security_state(&mut self) {
+        self.cgroup = None;
+        self.cgroup_rel_path = None;
+        self.contained = false;
+        self.confinement_class = ConfinementClass::Uncontained;
+        self.security_no_new_privs = false;
+        self.security_caps_cleared = false;
+        self.security_exec_fcaps_absent = false;
+        self.awaiting_cgroup_drain = false;
+        self.post_exec_quarantine_reason = None;
     }
 
     pub fn record_failure_timestamp(&mut self, now_ms: u64) -> bool {
@@ -507,11 +788,12 @@ pub struct RuntimeStore {
     pub mgr_starttime: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RecoveryDirective {
     /// Clean pre-fork/pre-exec slot ready for normal launch (`Inactive`).
     CleanReady,
-    /// Verified live process surviving across manager crash; parent must signal & stop before quarantine.
+    /// Verified live process surviving across manager crash in Phase 1 (uncontained);
+    /// parent must signal & stop before quarantine.
     LiveSurvivorToStopAndQuarantine {
         pid: i32,
         pgid: i32,
@@ -519,9 +801,25 @@ pub enum RecoveryDirective {
         reason: QuarantineReason,
         detail: String,
     },
+    /// Cgroup-backed recovery: manager must kill the cgroup subtree (if populated),
+    /// drain asynchronously via `EPOLLPRI` + 5 termination gates (`TreeTerminatedVerified`),
+    /// and ONLY reclaim sockets / delete `.meta` / advance if `verified_confined_meta == true`!
+    CgroupRecovery {
+        cgroup: ServiceCgroup,
+        retain_meta: bool,
+        verified_confined_meta: bool,
+        can_advance_to_clean_ready: bool,
+        confinement_class: ConfinementClass,
+        reason: QuarantineReason,
+        detail: String,
+        recorded_pid: Option<i32>,
+        recorded_pgid: Option<i32>,
+        recorded_starttime: Option<u64>,
+    },
     /// Unit must immediately enter `Quarantined` without executing or unlinking sockets/meta.
     Quarantine {
         reason: QuarantineReason,
+        confinement_class: ConfinementClass,
         retain_meta: bool,
         detail: String,
     },
@@ -570,6 +868,39 @@ impl RuntimeStore {
             }
         }
         None
+    }
+
+    /// Reclaims declared `MANAGED_SOCKET` paths under `/run/down/` strictly AFTER
+    /// `TreeTerminatedVerified` AND `VerifiedConfined` (`anti_escape == true`) have been verified.
+    /// Verifies via `O_PATH | O_NOFOLLOW` + `fstat` that each target is genuinely a Unix domain socket
+    /// (`S_IFSOCK`), refusing to unlink regular files, directories, or symlinks.
+    pub fn reclaim_managed_sockets(&self, manifest: &ServiceManifest) -> Result<()> {
+        for filename in manifest.managed_socket_filenames() {
+            let probe = match sys::openat_checked(
+                self.run_dirfd.as_raw_fd(),
+                filename,
+                O_PATH | O_NOFOLLOW | O_CLOEXEC,
+                0,
+            ) {
+                Ok(fd) => fd,
+                Err(err) if err.raw_os_error() == Some(sys::ENOENT) => continue,
+                Err(err) => return Err(DownError::Io(err)),
+            };
+            let meta = sys::metadata_from_raw_fd(probe.as_raw_fd()).map_err(DownError::Io)?;
+            drop(probe);
+            if !meta.file_type().is_socket() {
+                return Err(DownError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("/run/down/{filename} is not a Unix domain socket"),
+                )));
+            }
+            match sys::unlinkat_checked(self.run_dirfd.as_raw_fd(), filename) {
+                Ok(()) => {}
+                Err(err) if err.raw_os_error() == Some(sys::ENOENT) => {}
+                Err(err) => return Err(DownError::Io(err)),
+            }
+        }
+        Ok(())
     }
 
     pub fn write_meta_atomic(&self, record: &StateMetaRecord) -> Result<()> {
@@ -666,15 +997,57 @@ impl RuntimeStore {
         }
     }
 
-    /// Evaluates startup recovery rules Cases A–H for a manifest slot strictly fail-closed.
+    /// Evaluates startup recovery rules (Phase 1 Cases A–H + cgroup v2 Recovery Cases 1–7) strictly fail-closed.
     pub fn evaluate_startup_recovery(&self, manifest: &ServiceManifest) -> RecoveryDirective {
+        self.evaluate_startup_recovery_with_cgroup(manifest, None)
+    }
+
+    pub fn evaluate_startup_recovery_with_cgroup(
+        &self,
+        manifest: &ServiceManifest,
+        cg_root: Option<&CgroupRoot>,
+    ) -> RecoveryDirective {
         let occupied_sock = self.check_managed_sockets_absent(manifest);
+        let active_cg_root = cg_root.filter(|r| r.is_active());
+        let existing_cg = active_cg_root
+            .and_then(|root| root.open_existing_service_cgroup(&manifest.service_id).ok())
+            .flatten();
+
         match self.meta_status(&manifest.service_id) {
             MetaStatus::Absent => {
+                if let Some(cg) = existing_cg {
+                    let pop = cg
+                        .is_populated(&active_cg_root.unwrap().config.faults)
+                        .unwrap_or(true);
+                    let procs_nonempty =
+                        cg.read_procs_pids().map(|v| !v.is_empty()).unwrap_or(true);
+                    if pop || procs_nonempty {
+                        return RecoveryDirective::CgroupRecovery {
+                            cgroup: cg,
+                            retain_meta: false,
+                            verified_confined_meta: false,
+                            can_advance_to_clean_ready: false,
+                            confinement_class: ConfinementClass::Uncontained,
+                            reason: QuarantineReason::OrphanedCgroupWithoutMeta,
+                            detail: format!(
+                                "[ORPHANED_CGROUP_WITHOUT_META] populated cgroup /down/services/{} exists without .meta",
+                                manifest.service_id
+                            ),
+                            recorded_pid: None,
+                            recorded_pgid: None,
+                            recorded_starttime: None,
+                        };
+                    }
+                    drop(cg);
+                    if let Some(root) = active_cg_root {
+                        let _ = root.remove_empty_cgroup_by_id(&manifest.service_id);
+                    }
+                }
                 // Case H: MANAGED_SOCKET present with no valid .meta.
                 if let Some(sock) = occupied_sock {
                     RecoveryDirective::Quarantine {
                         reason: QuarantineReason::UnownedManagedSocket,
+                        confinement_class: ConfinementClass::Uncontained,
                         retain_meta: false,
                         detail: format!(
                             "[UNOWNED_MANAGED_SOCKET] socket '{sock}' exists without state metadata"
@@ -685,19 +1058,69 @@ impl RuntimeStore {
                 }
             }
             MetaStatus::Corrupt(err) => {
-                // Case F: Corrupt or incomplete .meta -> retain .meta & any socket, Quarantine.
+                // Case F / AC: Corrupt or incomplete .meta -> kill cgroup if populated, ALWAYS retain corrupt .meta & sockets!
+                let reason = if err.contains("CONFINEMENT_CLASS")
+                    || err.contains("NO_NEW_PRIVS")
+                    || err.contains("CAPS_CLEARED")
+                    || err.contains("EXEC_FCAPS_ABSENT")
+                {
+                    QuarantineReason::CorruptSecurityMetadata
+                } else {
+                    QuarantineReason::CorruptStateMeta
+                };
+                if let Some(cg) = existing_cg {
+                    return RecoveryDirective::CgroupRecovery {
+                        cgroup: cg,
+                        retain_meta: true,
+                        verified_confined_meta: false,
+                        can_advance_to_clean_ready: false,
+                        confinement_class: ConfinementClass::Uncontained,
+                        reason,
+                        detail: format!("[{}] {err}", reason.code()),
+                        recorded_pid: None,
+                        recorded_pgid: None,
+                        recorded_starttime: None,
+                    };
+                }
                 RecoveryDirective::Quarantine {
-                    reason: QuarantineReason::CorruptStateMeta,
+                    reason,
+                    confinement_class: ConfinementClass::Uncontained,
                     retain_meta: true,
-                    detail: format!("[CORRUPT_STATE_META] {err}"),
+                    detail: format!("[{}] {err}", reason.code()),
                 }
             }
             MetaStatus::Valid(rec) => match rec.phase {
                 MetaPhase::Launching => {
-                    // Case A/B: crashed before 'G' released execve.
+                    // Case A/B: crashed before 'G' released execve/execveat.
+                    if let Some(cg) = existing_cg {
+                        let can_clean = occupied_sock.is_none();
+                        let reason = if can_clean {
+                            QuarantineReason::None
+                        } else {
+                            QuarantineReason::UnownedManagedSocket
+                        };
+                        return RecoveryDirective::CgroupRecovery {
+                            cgroup: cg,
+                            retain_meta: !can_clean,
+                            verified_confined_meta: false,
+                            can_advance_to_clean_ready: can_clean,
+                            confinement_class: rec
+                                .confinement_class
+                                .unwrap_or(ConfinementClass::Uncontained),
+                            reason,
+                            detail: format!(
+                                "pre-'G' crash recovery for PHASE=launching '{}'",
+                                manifest.service_id
+                            ),
+                            recorded_pid: None,
+                            recorded_pgid: None,
+                            recorded_starttime: None,
+                        };
+                    }
                     if let Some(sock) = occupied_sock {
                         RecoveryDirective::Quarantine {
                             reason: QuarantineReason::UnownedManagedSocket,
+                            confinement_class: ConfinementClass::Uncontained,
                             retain_meta: true,
                             detail: format!(
                                 "[UNOWNED_MANAGED_SOCKET] PHASE=launching found existing socket '{sock}'"
@@ -709,7 +1132,150 @@ impl RuntimeStore {
                     }
                 }
                 MetaPhase::Forked | MetaPhase::Running => {
-                    // Cases C/D/E/G: 'G' may have released execve(). Check recorded PID/STARTTIME.
+                    let pre_audit = rec.audit_security_recovery();
+                    if let SecurityMetaAudit::CorruptContradiction(why) = pre_audit {
+                        if let Some(cg) = existing_cg {
+                            return RecoveryDirective::CgroupRecovery {
+                                cgroup: cg,
+                                retain_meta: true,
+                                verified_confined_meta: false,
+                                can_advance_to_clean_ready: false,
+                                confinement_class: ConfinementClass::Uncontained,
+                                reason: QuarantineReason::CorruptSecurityMetadata,
+                                detail: format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                                recorded_pid: rec.pid,
+                                recorded_pgid: rec.pgid,
+                                recorded_starttime: rec.starttime,
+                            };
+                        }
+                        return RecoveryDirective::Quarantine {
+                            reason: QuarantineReason::CorruptSecurityMetadata,
+                            confinement_class: ConfinementClass::Uncontained,
+                            retain_meta: true,
+                            detail: format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                        };
+                    }
+
+                    if rec.contained && active_cg_root.is_some() {
+                        if let Some(cg) = existing_cg {
+                            // Evaluate persisted security classification strictly fail-closed (NEVER infer from UID!).
+                            let audit = rec.audit_security_recovery();
+                            let (mut verified, mut class, mut reason, mut detail) = match audit {
+                                SecurityMetaAudit::VerifiedConfined => (
+                                    true,
+                                    ConfinementClass::VerifiedConfined,
+                                    QuarantineReason::None,
+                                    format!(
+                                        "recovering VerifiedConfined cgroup /down/services/{}",
+                                        manifest.service_id
+                                    ),
+                                ),
+                                SecurityMetaAudit::CooperativeRoot => (
+                                    false,
+                                    ConfinementClass::CooperativeRoot,
+                                    QuarantineReason::RootContainmentUnsandboxed,
+                                    "[ROOT_CONTAINMENT_UNSANDBOXED] recovered CooperativeRoot service cannot reclaim sockets automatically".to_string(),
+                                ),
+                                SecurityMetaAudit::UnverifiedNonRoot => (
+                                    false,
+                                    ConfinementClass::UnverifiedNonRoot,
+                                    QuarantineReason::UnverifiedNonRootSecurity,
+                                    "[UNVERIFIED_NONROOT_SECURITY] recovered UnverifiedNonRoot service follows fail-closed quarantine".to_string(),
+                                ),
+                                SecurityMetaAudit::Uncontained => (
+                                    false,
+                                    ConfinementClass::Uncontained,
+                                    QuarantineReason::ProcessTreeUnverifiedPhase1,
+                                    "[PROCESS_TREE_UNVERIFIED_PHASE1] uncontained recovery record".to_string(),
+                                ),
+                                SecurityMetaAudit::MissingClassification(why) => (
+                                    false,
+                                    ConfinementClass::UnverifiedNonRoot,
+                                    QuarantineReason::MissingSecurityClassification,
+                                    format!(
+                                        "[MISSING_SECURITY_CLASSIFICATION] {why}; refusing UID inference"
+                                    ),
+                                ),
+                                SecurityMetaAudit::CorruptContradiction(why) => (
+                                    false,
+                                    ConfinementClass::Uncontained,
+                                    QuarantineReason::CorruptSecurityMetadata,
+                                    format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                                ),
+                            };
+
+                            // Additional live verification when verified_confined claims a still-living main PID:
+                            if verified
+                                && let (Some(pid), Some(st), Some(euid), Some(egid)) =
+                                    (rec.pid, rec.starttime, rec.effective_uid, rec.effective_gid)
+                                && matches!(read_proc_starttime(pid), Ok(actual) if actual == st)
+                            {
+                                match sys::read_proc_status_security(pid) {
+                                    Ok(status) => {
+                                        if let Err(why) =
+                                            status.verify_verified_confined(euid, egid)
+                                        {
+                                            verified = false;
+                                            class = ConfinementClass::UnverifiedNonRoot;
+                                            reason = QuarantineReason::UnverifiedNonRootSecurity;
+                                            detail = format!(
+                                                "[UNVERIFIED_NONROOT_SECURITY] live survivor PID={pid} failed status verification: {why}"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        verified = false;
+                                        class = ConfinementClass::UnverifiedNonRoot;
+                                        reason = QuarantineReason::UnverifiedNonRootSecurity;
+                                        detail = format!(
+                                            "[UNVERIFIED_NONROOT_SECURITY] cannot verify live survivor PID={pid} /proc status: {err}"
+                                        );
+                                    }
+                                }
+                            }
+
+                            return RecoveryDirective::CgroupRecovery {
+                                cgroup: cg,
+                                retain_meta: !verified,
+                                verified_confined_meta: verified,
+                                can_advance_to_clean_ready: verified,
+                                confinement_class: class,
+                                reason,
+                                detail,
+                                recorded_pid: rec.pid,
+                                recorded_pgid: rec.pgid,
+                                recorded_starttime: rec.starttime,
+                            };
+                        }
+
+                        // Case 3: CONTAINED=1 .meta exists while cgroup directory vanished! Fail closed to Phase 1.
+                        let pid = rec.pid.unwrap_or(0);
+                        let pgid = rec.pgid.unwrap_or(pid);
+                        let expected_st = rec.starttime.unwrap_or(0);
+                        if matches!(read_proc_starttime(pid), Ok(actual_st) if actual_st == expected_st)
+                        {
+                            return RecoveryDirective::LiveSurvivorToStopAndQuarantine {
+                                pid,
+                                pgid,
+                                starttime: expected_st,
+                                reason: QuarantineReason::MissingCgroupForContainedMeta,
+                                detail: format!(
+                                    "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup missing for live CONTAINED=1 PID={pid}"
+                                ),
+                            };
+                        }
+                        return RecoveryDirective::Quarantine {
+                            reason: QuarantineReason::MissingCgroupForContainedMeta,
+                            confinement_class: ConfinementClass::Uncontained,
+                            retain_meta: true,
+                            detail: format!(
+                                "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup missing for '{}' across restart",
+                                manifest.service_id
+                            ),
+                        };
+                    }
+
+                    // Strict Phase 1 fail-closed recovery (CONTAINED=0 or DisabledFallbackPhase1):
                     let pid = rec.pid.unwrap_or(0);
                     let pgid = rec.pgid.unwrap_or(pid);
                     let expected_st = rec.starttime.unwrap_or(0);
@@ -732,7 +1298,6 @@ impl RuntimeStore {
                             }
                         }
                         Ok(actual_st) => {
-                            // Case G: PID recycled! NEVER signal recycled PID, NEVER delete .meta or auto-restart.
                             let (reason, tag) = if occupied_sock.is_some() {
                                 (
                                     QuarantineReason::PidRecycledSocketUncertain,
@@ -746,6 +1311,7 @@ impl RuntimeStore {
                             };
                             RecoveryDirective::Quarantine {
                                 reason,
+                                confinement_class: ConfinementClass::Uncontained,
                                 retain_meta: true,
                                 detail: format!(
                                     "{tag} recorded PID={pid} expected_starttime={expected_st} actual={actual_st}"
@@ -753,8 +1319,6 @@ impl RuntimeStore {
                             }
                         }
                         Err(_) => {
-                            // Original main PID no longer present: Phase 1 CANNOT prove descendant exit
-                            // even when MANAGED_SOCKET is ENOENT! Retain .meta & Quarantine.
                             let (reason, tag) = if let Some(sock) = occupied_sock {
                                 (
                                     QuarantineReason::StaleSocketOwnershipUncertain,
@@ -768,6 +1332,7 @@ impl RuntimeStore {
                             };
                             RecoveryDirective::Quarantine {
                                 reason,
+                                confinement_class: ConfinementClass::Uncontained,
                                 retain_meta: true,
                                 detail: format!(
                                     "{tag} main PID={pid} vanished across manager restart"
@@ -957,6 +1522,14 @@ mod tests {
             pid: None,
             pgid: None,
             starttime: None,
+            cgroup_path: None,
+            contained: false,
+            confinement_class: Some(ConfinementClass::Uncontained),
+            effective_uid: Some(0),
+            effective_gid: Some(0),
+            no_new_privs: Some(false),
+            caps_cleared: Some(false),
+            exec_fcaps_absent: Some(true),
         };
         store.write_meta_atomic(&rec1).unwrap();
         let rec2 = StateMetaRecord {
@@ -997,12 +1570,20 @@ mod tests {
                 pid: None,
                 pgid: None,
                 starttime: None,
+                cgroup_path: None,
+                contained: false,
+                confinement_class: Some(ConfinementClass::Uncontained),
+                effective_uid: Some(0),
+                effective_gid: Some(0),
+                no_new_privs: Some(false),
+                caps_cleared: Some(false),
+                exec_fcaps_absent: Some(true),
             })
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.evaluate_startup_recovery(&ma),
             RecoveryDirective::CleanReady
-        );
+        ));
         assert_eq!(store.meta_status("case-a"), MetaStatus::Absent);
 
         // Case C/D/E with vanished PID & ABSENT socket MUST still retain .meta & Quarantine!
@@ -1020,6 +1601,14 @@ mod tests {
                 pid: Some(999_999_999),
                 pgid: Some(999_999_999),
                 starttime: Some(123),
+                cgroup_path: None,
+                contained: false,
+                confinement_class: Some(ConfinementClass::Uncontained),
+                effective_uid: Some(0),
+                effective_gid: Some(0),
+                no_new_privs: Some(false),
+                caps_cleared: Some(false),
+                exec_fcaps_absent: Some(true),
             })
             .unwrap();
         assert!(matches!(
@@ -1048,6 +1637,14 @@ mod tests {
                 pid: Some(self_pid),
                 pgid: Some(self_pid),
                 starttime: Some(store.mgr_starttime.wrapping_add(99)),
+                cgroup_path: None,
+                contained: false,
+                confinement_class: Some(ConfinementClass::Uncontained),
+                effective_uid: Some(0),
+                effective_gid: Some(0),
+                no_new_privs: Some(false),
+                caps_cleared: Some(false),
+                exec_fcaps_absent: Some(true),
             })
             .unwrap();
         assert!(matches!(
@@ -1106,5 +1703,204 @@ mod tests {
         lb.flush(|s| lines.push(s.to_string()));
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[2].len(), 15);
+    }
+
+    #[test]
+    fn persisted_security_recovery_cases_ab_ac_ad_and_o_fail_closed() {
+        let tr = TempRun::new("cg-sec-recovery");
+        let cg_dir = tr.paths.run_dir.join("cgfs");
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+        let cg_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_dir),
+            std::process::id() as i32,
+        );
+        let store = RuntimeStore::open_and_lock(tr.paths.clone()).unwrap();
+
+        let mk_nonroot_manifest = |id: &str, sock: &str| ServiceManifest {
+            service_id: id.into(),
+            exec: "/bin/true".into(),
+            arguments: Vec::new(),
+            readiness_mode: ReadinessMode::Notify,
+            depends_on: Vec::new(),
+            wants: Vec::new(),
+            required: false,
+            start_timeout_ms: 1000,
+            stop_timeout_ms: 1000,
+            restart_policy: RestartPolicy::OnFailure,
+            restart_limit: 2,
+            restart_window_secs: 30,
+            restart_delay_ms: 250,
+            user: "nobody".into(),
+            group: "nogroup".into(),
+            uid: 65534,
+            gid: 65534,
+            supplementary_gids: vec![65534],
+            managed_sockets: vec![format!("/run/down/{sock}")],
+        };
+
+        // Case M: Valid VerifiedConfined metadata recovers and authorizes socket reclamation once empty.
+        let mut vc = StateMetaRecord {
+            service_id: "vc-ok".into(),
+            phase: MetaPhase::Running,
+            generation: 1,
+            parent_mgr_pid: store.mgr_pid,
+            parent_mgr_starttime: store.mgr_starttime,
+            exec_path: "/bin/true".into(),
+            managed_sockets: vec!["/run/down/vc.sock".into()],
+            started_monotonic_ns: 1,
+            pid: Some(424242),
+            pgid: Some(424242),
+            starttime: Some(999_999),
+            cgroup_path: Some("/down/services/vc-ok".into()),
+            contained: true,
+            confinement_class: Some(ConfinementClass::VerifiedConfined),
+            effective_uid: Some(65534),
+            effective_gid: Some(65534),
+            no_new_privs: Some(true),
+            caps_cleared: Some(true),
+            exec_fcaps_absent: Some(true),
+        };
+        assert_eq!(
+            vc.audit_security_recovery(),
+            SecurityMetaAudit::VerifiedConfined
+        );
+        let parsed_vc = StateMetaRecord::parse(&vc.serialize(), "vc-ok").unwrap();
+        assert_eq!(
+            parsed_vc.audit_security_recovery(),
+            SecurityMetaAudit::VerifiedConfined
+        );
+
+        // Case AB: CONTAINED=1 + EFFECTIVE_UID != 0 + missing security classification/booleans MUST NOT infer VerifiedConfined!
+        for (idx, mutator) in [
+            Box::new(|r: &mut StateMetaRecord| r.confinement_class = None)
+                as Box<dyn FnOnce(&mut StateMetaRecord)>,
+            Box::new(|r: &mut StateMetaRecord| r.no_new_privs = None),
+            Box::new(|r: &mut StateMetaRecord| r.caps_cleared = None),
+            Box::new(|r: &mut StateMetaRecord| r.exec_fcaps_absent = None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("ab-{idx}");
+            let sock = format!("ab-{idx}.sock");
+            let mut rec = vc.clone();
+            rec.service_id = id.clone();
+            rec.cgroup_path = Some(format!("/down/services/{id}"));
+            rec.managed_sockets = vec![format!("/run/down/{sock}")];
+            mutator(&mut rec);
+            assert!(matches!(
+                rec.audit_security_recovery(),
+                SecurityMetaAudit::MissingClassification(_)
+            ));
+            store.write_meta_atomic(&rec).unwrap();
+            crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, &id, false, &[]).unwrap();
+            let sock_path = tr.paths.run_dir.join(&sock);
+            fs::write(&sock_path, b"sock").unwrap();
+            let m = mk_nonroot_manifest(&id, &sock);
+            assert!(matches!(
+                store.evaluate_startup_recovery_with_cgroup(&m, Some(&cg_root)),
+                RecoveryDirective::CgroupRecovery {
+                    verified_confined_meta: false,
+                    can_advance_to_clean_ready: false,
+                    reason: QuarantineReason::MissingSecurityClassification,
+                    retain_meta: true,
+                    ..
+                }
+            ));
+            assert!(sock_path.exists(), "Case AB must retain MANAGED_SOCKET");
+            assert!(tr.paths.state_dir.join(format!("{id}.meta")).exists());
+        }
+
+        // Case AC: Contradictory VerifiedConfined security fields -> CorruptSecurityMetadata!
+        for mutator in [
+            Box::new(|r: &mut StateMetaRecord| r.caps_cleared = Some(false))
+                as Box<dyn FnOnce(&mut StateMetaRecord)>,
+            Box::new(|r: &mut StateMetaRecord| r.no_new_privs = Some(false)),
+            Box::new(|r: &mut StateMetaRecord| r.exec_fcaps_absent = Some(false)),
+            Box::new(|r: &mut StateMetaRecord| r.effective_uid = Some(0)),
+            Box::new(|r: &mut StateMetaRecord| r.effective_gid = Some(0)),
+            Box::new(|r: &mut StateMetaRecord| r.contained = false),
+        ] {
+            let mut bad = vc.clone();
+            mutator(&mut bad);
+            assert!(matches!(
+                bad.audit_security_recovery(),
+                SecurityMetaAudit::CorruptContradiction(_)
+            ));
+        }
+        // Unknown CONFINEMENT_CLASS token fails parse!
+        let bad_tok = vc.serialize().replace(
+            "CONFINEMENT_CLASS=verified_confined",
+            "CONFINEMENT_CLASS=magic_sandbox",
+        );
+        assert!(StateMetaRecord::parse(&bad_tok, "vc-ok").is_err());
+
+        // Case O: Orphaned populated cgroup with Absent .meta -> OrphanedCgroupWithoutMeta + CgroupRecovery!
+        crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, "case-o-orphan", true, &[77777])
+            .unwrap();
+        let m_o = mk_nonroot_manifest("case-o-orphan", "orphan.sock");
+        assert!(matches!(
+            store.evaluate_startup_recovery_with_cgroup(&m_o, Some(&cg_root)),
+            RecoveryDirective::CgroupRecovery {
+                verified_confined_meta: false,
+                can_advance_to_clean_ready: false,
+                reason: QuarantineReason::OrphanedCgroupWithoutMeta,
+                ..
+            }
+        ));
+
+        // Case O: CONTAINED=1 .meta with missing cgroup dir -> MissingCgroupForContainedMeta!
+        vc.service_id = "case-o-missing-cg".into();
+        vc.managed_sockets = vec!["mcg.sock".into()];
+        store.write_meta_atomic(&vc).unwrap();
+        let m_mcg = mk_nonroot_manifest("case-o-missing-cg", "mcg.sock");
+        assert!(matches!(
+            store.evaluate_startup_recovery_with_cgroup(&m_mcg, Some(&cg_root)),
+            RecoveryDirective::Quarantine {
+                reason: QuarantineReason::MissingCgroupForContainedMeta,
+                retain_meta: true,
+                ..
+            }
+        ));
+
+        // Case AD: UnverifiedNonRoot & CooperativeRoot retain socket & .meta even if empty cgroup exists!
+        for (id, class, expected_reason) in [
+            (
+                "ad-unv",
+                ConfinementClass::UnverifiedNonRoot,
+                QuarantineReason::UnverifiedNonRootSecurity,
+            ),
+            (
+                "ad-root",
+                ConfinementClass::CooperativeRoot,
+                QuarantineReason::RootContainmentUnsandboxed,
+            ),
+        ] {
+            let sock = format!("{id}.sock");
+            let mut rec = vc.clone();
+            rec.service_id = id.into();
+            rec.cgroup_path = Some(format!("/down/services/{id}"));
+            rec.managed_sockets = vec![format!("/run/down/{sock}")];
+            rec.confinement_class = Some(class);
+            store.write_meta_atomic(&rec).unwrap();
+            crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, id, false, &[]).unwrap();
+            let sp = tr.paths.run_dir.join(&sock);
+            fs::write(&sp, b"1").unwrap();
+            let m = mk_nonroot_manifest(id, &sock);
+            assert!(matches!(
+                store.evaluate_startup_recovery_with_cgroup(&m, Some(&cg_root)),
+                RecoveryDirective::CgroupRecovery {
+                    reason,
+                    retain_meta: true,
+                    verified_confined_meta: false,
+                    can_advance_to_clean_ready: false,
+                    ..
+                } if reason == expected_reason
+            ));
+            assert!(sp.exists(), "Case AD must preserve MANAGED_SOCKET for {id}");
+            assert!(tr.paths.state_dir.join(format!("{id}.meta")).exists());
+        }
     }
 }
