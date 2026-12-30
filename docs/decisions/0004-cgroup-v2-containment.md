@@ -39,16 +39,21 @@ Integrate cgroup attachment strictly before releasing `'G'` on `gate_pipe`:
 - *Attaching post-`execve()`*: Races with rapid early `fork()` / `setsid()` calls made immediately after dynamic linking begins, leaving descendants outside the service cgroup.
 - *Child self-migration in trampoline before `execve()`*: Requires opening `/sys/fs/cgroup/.../cgroup.procs` across privilege boundaries or keeping extra root paths open in child; parent-side write on a `gate_pipe`-blocked child keeps `O_CLOEXEC` + `close_range(4, UINT_MAX, 0)` intact and fails closed before `PHASE=forked` commits.
 
-### 3. Five-Gate Termination Proof & Anti-Escape Boundary for Socket Reclamation
-Authorize post-`execve()` `.meta` deletion, automated restarts, and `MANAGED_SOCKET` reclamation **only** when:
+### 3. Five-Gate Termination Proof & Verified Security Boundary (`VerifiedConfined`) for Socket Reclamation
+Authorize post-`execve()` `.meta` deletion, automated restarts, and `MANAGED_SOCKET` reclamation **only** when **all three** invariants hold simultaneously:
 1. Unit started pre-`'G'` under verified cgroup v2 (`CONTAINED=1`).
-2. Unit ran under anti-escape confinement (`uid != 0` with `# CONFIG_USER_NS is not set`, or explicit future capability/mount isolation removing `CAP_SYS_ADMIN` and `CAP_DAC_OVERRIDE` — explicitly acknowledging that un-sandboxed `uid == 0` processes can write ancestor `cgroup.procs`).
+2. Unit ran under **`VerifiedConfined`** (`CONFINEMENT_CLASS=verified_confined`, the **sole** class setting `anti_escape = true`), meaning **ALL** capability-security invariants were enforced, verified in child + parent `/proc/<pid>/status` before `'G'`, and persisted in `/run/down/state/<SERVICE_ID>.meta`:
+   - `uid != 0`, `gid != 0`, zero `root` (`0`) supplementary groups, `# CONFIG_USER_NS is not set`, and `/sys/fs/cgroup/...` verified `uid=0:gid=0` with `(mode & 0o022) == 0`.
+   - Executable opened pre-fork (`exec_fd` `O_RDONLY | O_NOFOLLOW`), `S_ISREG`, zero `S_ISUID`/`S_ISGID`, `fgetxattr("security.capability")` confirmed absent (`-ENODATA`/`-EOPNOTSUPP`), and launched via pinned `execveat(exec_fd, "", ..., AT_EMPTY_PATH)` after FD sanitization (`uid=0` before `setuid`).
+   - All five capability sets zeroed (`CapEff = CapPrm = CapInh = CapAmb = CapBnd = 0` over `0..=cap_last_cap`) and `PR_SET_NO_NEW_PRIVS = 1` verified before `'G'`.
+   - Manager restart recovery never infers `VerifiedConfined` from `UID != 0` alone and fails closed on missing or corrupt `.meta` security fields.
 3. Termination checks satisfy **all five** termination gates: main PID reaped, `cgroup.events` reports `populated 0` (`EPOLLPRI` / `EPOLLERR` in `Epoll`), `cgroup.procs` reads empty, zero sub-cgroups remain, and atomic `unlinkat(..., AT_REMOVEDIR)` succeeds (`0`).
-- Any `D`-state drain timeout, `rmdir` `-EBUSY`, missing cgroup, missing `.meta` with active cgroup, or cgroupfs outage falls back fail-closed to **`Quarantined`** preserving Phase 1 `.meta` / socket protections.
+- **Four-Class Fail-Closed Taxonomy**: **`VerifiedConfined`** (`anti_escape=true`) vs. **`CooperativeRoot`** (`USER=root`), **`UnverifiedNonRoot`** (any `uid != 0` unit lacking verified zero caps, `NoNewPrivs=1`, clean `security.capability`, clean groups/FDs, or persisted classification — treated identically to `CooperativeRoot`), and **`Uncontained`** (`CONTAINED=0`). `TreeTerminatedVerified` alone never authorizes socket unlink; `CooperativeRoot`, `UnverifiedNonRoot`, `Uncontained`, any `D`-state drain timeout, `rmdir` `-EBUSY`, missing cgroup, missing/corrupt security classification, or cgroupfs outage falls back fail-closed to **`Quarantined`** preserving Phase 1 `.meta` / socket protections.
 
 **Alternatives Rejected**:
 - *Unlinking `MANAGED_SOCKET` after main-PID exit or `SIGCHLD` alone*: Unsafe while `setsid()` descendants can continue serving the socket.
-- *Claiming cgroup v2 prevents a full-capability `uid == 0` root binary from escaping*: Technically false under Linux DAC/capability semantics; instead require unprivileged UIDs (and future `down-logd` non-root migration / cap-drop) for automated socket reclamation.
+- *Treating `USER != root` / `uid != 0` alone as sufficient for `anti_escape = true`*: Unsafe under Linux capability/xattr semantics (`CapInh`/`CapBnd` survive `setuid()`, and `security.capability` on `tmpfs`/xattr filesystems or inherited capabilities can elevate a non-root binary); require complete zero-capability + `PR_SET_NO_NEW_PRIVS` + `fgetxattr` + `/proc/<pid>/status` + persisted classification proof.
+- *Claiming cgroup v2 prevents a full-capability `uid == 0` root binary from escaping*: Technically false under Linux DAC/capability semantics; classify root as `CooperativeRoot` (`anti_escape=false`) and require verified capability-stripped unprivileged execution for automated socket reclamation.
 
 ### 4. Staged Controller Rollout (Containment First; Accounting & Limits Later)
 Separate **containment** (`cgroup.procs`, `cgroup.kill`, `cgroup.events`, needing zero `subtree_control` controllers) from **accounting** (`+memory`, `+cpu`) and **enforcement** (`memory.high`/`memory.max`). Stage 1 enables **containment only** with zero memory/CPU caps; Stage 2 enables read-only `+memory`/`+cpu` telemetry; Stage 3 adds opt-in manifest limits (`memory.high`/`memory.max`) only after measuring QEMU workloads. Enablement of `pids.max` and `cpu.max` stays blocked until future kernel work adds `CONFIG_CGROUP_PIDS=y` and `CONFIG_CFS_BANDWIDTH=y`.
@@ -60,6 +65,6 @@ Encapsulate cgroup v2 logic inside a new `system/down-svcmgr/src/cgroup.rs` modu
 
 - **Benefits**: Closes the Phase 1 `setsid()`/`setpgid()` orphan gap cleanly for unprivileged services, enables deterministic subtree kill across manager restarts without recycled-PID hazards, and establishes a safe prerequisite before `down-init` PID 1 migration.
 - **Current Gaps Remaining for Future Milestones**:
-  - `down-logd.service` currently runs `USER=root` and must migrate to a non-root user (or cap-dropped sandbox) before qualifying for strict anti-escape socket reclamation.
+  - `down-logd.service` currently runs `USER=root` (`CooperativeRoot`) and must migrate to a non-root user meeting all [`VerifiedConfined`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md) capability, `PR_SET_NO_NEW_PRIVS`, and `fgetxattr` invariants before qualifying for unattended socket reclamation.
   - Hard `cpu.max` throttling and `pids.max` fork limits cannot be enforced until `CONFIG_CFS_BANDWIDTH=y` and `CONFIG_CGROUP_PIDS=y` are enabled in the kernel config in a future milestone.
   - `down-healthd` cgroup memory readings (`memory.current`/`memory.high`/`memory.max`) remain unimplemented and all resource limit targets remain **PROPOSED (NOT MEASURED)**.
