@@ -107,4 +107,4 @@ make -C /home/down/DOWN-BUILDS/qemu-aarch64-clean -j6 BR2_JLEVEL=6
 
 ## Next Development Milestone
 
-- **Milestone 3.3.4B (Pending M3.3.4A Approval)**: Implement `down-init` per [`down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md) & [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md), validate gated `init=/usr/bin/down-init` QEMU coexistence (`Q1–Q9`) with BusyBox rollback verification, followed by cgroup Stage 2/3 accounting/limits and non-root daemon migration.
+- **Milestone 3.3.4B (Pending M3.3.4A Approval)**: Implement `down-init` per [`down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md) & [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md), validate gated `init=/usr/bin/down-init` QEMU coexistence (`Q1–Q11`) with BusyBox rollback verification, followed by cgroup Stage 2/3 accounting/limits and non-root daemon migration.

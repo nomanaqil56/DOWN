@@ -20,7 +20,7 @@ Using Rust does **not** by itself make PID 1 fast, small, or bug-free. Speed, me
 | :--- | :--- | :--- |
 | **Linux Kernel (`6.18.7`)** | Mount initial rootfs (`root=/dev/vda`), automount `devtmpfs` on `/dev` (`CONFIG_DEVTMPFS=y`, `CONFIG_DEVTMPFS_MOUNT=y`), enforce `SIGNAL_UNKILLABLE` on global PID 1, route CAD (`SIGINT` after `LINUX_REBOOT_CMD_CAD_OFF`), enforce `cgroup2` process trees, reparent orphans to PID 1 (unless absorbed by an active subreaper), execute `reboot(2)` | Userspace mount policy (`/proc`, `/sys`, `/run`, `/sys/fs/cgroup`), log collection, service restarts, filesystem unmount order |
 | **`down-init` (`PID 1`, future)** | Parse bounded `/etc/down/init.conf`, mount/validate early virtual filesystems, remount `/` read-write, create `/run/down/` runtime directories, handle PID 1 signals + reap all direct children & adopted orphans, launch & supervise **only** `/usr/bin/down-svcmgr`, bridge early `/dev/kmsg` -> `down-logd` notices, provide emergency `/dev/console` rescue fallback on fatal boot failure, orchestrate shutdown + `sync()` + reverse `umount2()` + `MS_RDONLY` + `reboot(2)` | Parsing `.service` manifests, dependency DAG resolution, service restarts/backoffs, capability dropping, cgroup leaf creation, `SO_PEERCRED` service RPC, hardware/sensor telemetry, normal application log persistence |
-| **`down-svcmgr`** | Discover `/etc/down/services/*.service`, resolve DAG, manage `/sys/fs/cgroup/down/{manager,services/<id>}`, `fork` + pre-exec capability/FD/cgroup confinement + pinned `execveat`, supervise units (`NOTIFY_SOCKET`, `pidfd`, `EPOLLPRI`), run `DS` v1 (`/run/down/svcmgr.sock`), reverse-ordered unit shutdown (`down-logd` strictly last) | PID 1 orphan reaping after manager exit, early `/proc`/`/sys`/`/run` mounting, rootfs read-only remount, non-managed process `kill(-1)`, `reboot(2)` syscall |
+| **`down-svcmgr`** | Discover `/etc/down/services/*.service`, resolve DAG, manage `/sys/fs/cgroup/down/{manager,services/<id>}`, `fork` + pre-exec capability/FD/cgroup confinement + pinned `execveat`, supervise units (`NOTIFY_SOCKET`, `pidfd`, `EPOLLPRI`), run `DS` v1 (`/run/down/svcmgr.sock`), reverse-ordered unit shutdown (`down-logd` strictly last) | PID 1 orphan reaping after manager exit, early `/proc`/`/sys`/`/run` mounting, rootfs read-only remount, rescue shell supervision, `reboot(2)` syscall |
 | **`down-logd`** | Bind `/run/down/log.sock` (`SO_PASSCRED`), authenticate via kernel `SCM_CREDENTIALS`, persist `/var/log/down.log` + `.1` rotation (`2 x 256 KiB`), emit `READY=1`/`STOPPING=1` | Boot orchestration, reading `/dev/kmsg` or owning kernel console |
 | **`down-healthd`** | Collect `/proc/*` CPU/memory/uptime/process telemetry, probe `/run/down/svcmgr.sock` & `/run/down/log.sock`, evaluate thresholds, serve `DH` v1 on `/run/down/healthd.sock` | Process supervision, shutdown execution, killing misbehaving services |
 | **Future `down-devd` / `down-netd` / `getty`** | Hotplug uevents, DHCP/network setup, optional development TTY login | Managed by `down-svcmgr` as normal services (`Tier 1`/`Tier 2`), **not** inside `down-init` |
@@ -270,42 +270,47 @@ stateDiagram-v2
     RescueShell --> DrainingSvcmgr : shutdown_signal_or_ipc
     FaultParked --> DrainingSvcmgr : shutdown_signal_or_ipc
     DrainingSvcmgr --> EmergencyCgroupSweep : svcmgr exited non-zero OR SHUTDOWN_RPC_TIMEOUT_MS elapsed
-    DrainingSvcmgr --> PostCgroupVerify : svcmgr exited cleanly (exit 0)
-    EmergencyCgroupSweep --> PostCgroupVerify : cgroup.kill + populated=0 check done
-    PostCgroupVerify --> SyncAndUmount : cgroup2 active AND no lingering external processes
-    PostCgroupVerify --> StragglerSweep : fallback_uncontained OR lingering /proc holders block cleanup
-    StragglerSweep --> SyncAndUmount : orphans drained OR SHUTDOWN_FINAL_KILL_TIMEOUT_MS elapsed
-    SyncAndUmount --> KernelReboot : sync() + reverse umount2() + MS_RDONLY
+    DrainingSvcmgr --> DegradedAudit : cgroup2 unavailable (DisabledFallbackPhase1)
+    DrainingSvcmgr --> SyncAndUmount : svcmgr exited cleanly AND cgroup2 verified empty
+    EmergencyCgroupSweep --> DegradedAudit : cgroup.procs still non-empty OR cgroup2 unavailable
+    EmergencyCgroupSweep --> SyncAndUmount : cgroup2 populated=0 AND cgroup.procs empty
+    DegradedAudit --> SyncAndUmount : remaining /proc PIDs logged (no global kill)
+    SyncAndUmount --> KernelReboot : sync() + bounded umount2/MS_RDONLY (+ EBUSY degraded report if blocked)
     KernelReboot --> IdleHalt : reboot(2) executed or fallback pause loop
 ```
 
 Exact sequence executed during shutdown:
 
 1. **Latch shutdown target**: Record `ShutdownTarget::{PowerOff, Reboot, Halt}`; ignore subsequent conflicting shutdown triggers while shutting down. Flush final best-effort notice to `/dev/kmsg` and `down-logd` (`/run/down/log.sock`).
-2. **Delegate graceful shutdown to `down-svcmgr` (`DrainingSvcmgr`)**:
-   - If `svcmgr_pid` is alive: connect nonblockingly to `/run/down/svcmgr.sock` (`DS` v1 `RpcOp::Shutdown`) AND deliver `SIGTERM` if `svcmgr.sock` is unreachable/broken (`ENOENT`/`ECONNREFUSED`). `down-svcmgr` enforces `DEFAULT_SHUTDOWN_WALL_MS` (`15_000 ms`), stopping dependents first, killing stubborn cgroups via `cgroup.kill`, and terminating `down-logd` strictly last.
-   - PID 1 stays inside its `epoll` loop with a deadline `SHUTDOWN_RPC_TIMEOUT_MS` (`18_000 ms` — strictly `> 15_000 ms` so `down-svcmgr`'s own wall timer completes first), continuing to reap all `SIGCHLD` exits cleanly.
-   - Terminate any `down-init`-owned `rescue_pid` directly (`SIGTERM` -> bounded short wait -> `SIGKILL` targeting only `rescue_pid`) before checking global stragglers.
-3. **Fail-closed escalation (`EmergencyCgroupSweep`)**:
-   - If `down-svcmgr` exceeds `SHUTDOWN_RPC_TIMEOUT_MS` or exits abnormally during shutdown:
-     - Send `SIGKILL` to `svcmgr_pid` (if still alive) and reap it.
-     - **Never assume absent sockets prove processes exited.** Iterate `/sys/fs/cgroup/down/services/*` (plus `/sys/fs/cgroup/down/manager` if populated) directly via `O_DIRECTORY | O_NOFOLLOW`, write `"1"` to each `cgroup.kill`, await `populated 0` within bounded short timeout, and `rmdir` empty service cgroups cleanly. Log any non-empty `cgroup.procs` PIDs to `/dev/console`.
-4. **Constrained straggler audit & gated termination (`PostCgroupVerify` / `StragglerSweep`)**:
-   - **Exact Linux `6.18.7` `kill(-1)` semantics (`kernel/signal.c:1591-1600`)**: `kill_something_info(-1)` iterates `for_each_process(p)` and signals **every** process satisfying `task_pid_vnr(p) > 1 && !same_thread_group(p, current)`. Only global PID 1 (`down-init`), `current`, and kernel threads (`PF_KTHREAD` ignoring non-forced user signals via `SIG_KTHREAD_KERNEL`) are excluded; **all unrelated userland processes** (e.g., interactive shells outside `down-svcmgr`, uncontained background processes, standalone admin tools) would be signaled.
-   - **Why cgroup cleanup alone can be sufficient vs. insufficient**: Under active cgroup v2 (`CgroupRoot`), all DOWN-managed services live inside `/sys/fs/cgroup/down/services/*` and `/sys/fs/cgroup/down/manager`, so `DrainingSvcmgr` + `EmergencyCgroupSweep` + terminating `rescue_pid` already stops 100% of DOWN OS services without a global signal blast. Cgroup cleanup alone is **insufficient** only when: (a) `cgroup2` was inactive (`DisabledFallbackPhase1`), leaving escaped descendants uncontained outside `/sys/fs/cgroup/down/`, OR (b) uncontained/external userland processes hold open file descriptors blocking `umount2()` / `MS_REMOUNT | MS_RDONLY` (`EBUSY`).
-   - **Mandatory safer policy (`PostCgroupVerify` before any `kill(-1)`)**:
-     - Scan `/proc` for surviving non-kernel userland PIDs (`pid > 1`, excluding kernel threads identified safely via `/proc/<pid>/stat` / `PF_KTHREAD` or zero-mm status):
-     - If `cgroup2` containment succeeded AND no userland processes remain outside PID 1 -> **skip `kill(-1)` completely**.
-     - **Explicit permission gates for global `kill(-1)`**: Execute `kill(-1, SIGTERM)` -> wait (`signalfd` `SIGCHLD` + `TimerFd` drain) -> `kill(-1, SIGKILL)` **ONLY IF** one of two conditions holds:
-       1. `cgroup2` containment was unavailable/failed (`DisabledFallbackPhase1`) AND surviving non-PID-1 userspace processes exist; **OR**
-       2. Non-virtual/mutable filesystem `umount2()` or root `MS_REMOUNT | MS_RDONLY` returns `EBUSY` (or `/proc` confirms lingering uncontained userland holders with open writable descriptors after `EmergencyCgroupSweep`), in which case `down-init` logs the surviving PID count to `/dev/console` before sending `SIGTERM`, drains `SHUTDOWN_FINAL_KILL_TIMEOUT_MS / 2`, escalates `kill(-1, SIGKILL)` only if holders remain, and reaps all exits cleanly.
-     - *Trade-off documented*: When Gate 1 or Gate 2 activates, any non-cgroup external userspace session (e.g., interactive operator shell) is terminated cleanly after console notice to guarantee filesystem unmount/read-only integrity before power-off.
-5. **Filesystem flush, unmount & read-only root (`SyncAndUmount`)**:
+2. **Targeted shutdown of owned processes (`DrainingSvcmgr`)**:
+   - **Strict ownership rule**: `down-init` signals **only** processes whose ownership it directly establishes:
+     - `svcmgr_pid` (direct child `/usr/bin/down-svcmgr`): connect nonblockingly to `/run/down/svcmgr.sock` (`DS` v1 `RpcOp::Shutdown`) and deliver `SIGTERM` if `svcmgr.sock` is unreachable/broken (`ENOENT`/`ECONNREFUSED`). `down-svcmgr` enforces `DEFAULT_SHUTDOWN_WALL_MS` (`15_000 ms`), stopping dependents first, killing stubborn cgroups via `cgroup.kill`, and terminating `down-logd` strictly last.
+     - `rescue_pid` and any other explicitly tracked direct children of `down-init`: deliver targeted `SIGTERM` -> bounded wait -> targeted `SIGKILL` strictly to each tracked child PID.
+   - PID 1 stays inside its `epoll` loop with deadline `SHUTDOWN_RPC_TIMEOUT_MS` (`18_000 ms` > `DEFAULT_SHUTDOWN_WALL_MS`), continuously draining `SIGCHLD` via `waitpid(-1, WNOHANG)` so exited children and adopted orphans are reaped without zombies.
+   - Escalate to targeted `kill(svcmgr_pid, SIGKILL)` only if `svcmgr_pid` remains alive past `SHUTDOWN_RPC_TIMEOUT_MS`, and reap it.
+   - **Global `kill(-1)` is strictly prohibited** across all shutdown paths.
+3. **Verified DOWN cgroup v2 cleanup (`EmergencyCgroupSweep`)**:
+   - Whenever `cgroup2` is active and either `down-svcmgr` exited abnormally/timed out OR any managed cgroup remains present:
+     - Operate **exclusively** within verified root-owned DOWN cgroup directories (`/sys/fs/cgroup/down/services/*` and `/sys/fs/cgroup/down/manager`, opened via `O_DIRECTORY | O_NOFOLLOW` after confirming `CGROUP2_SUPER_MAGIC` and `uid == 0`).
+     - Write `"1"` to each live sub-cgroup's `cgroup.kill` file, verify **both** `cgroup.events` `populated=0` and empty `cgroup.procs` within `SHUTDOWN_CGROUP_DRAIN_TIMEOUT_MS`, and `rmdir` empty service leaf cgroups cleanly. Log any non-empty `cgroup.procs` PIDs to `/dev/console`.
+     - Preserve all M3.3.3C/D security and quarantine invariants: retain `CONFINEMENT_CLASS` semantics and **never** infer process-tree termination from `MANAGED_SOCKET` absence (`ENOENT`).
+4. **Shutdown policy when cgroup v2 is unavailable (`DegradedAudit`)**:
+   - When `cgroup2` is unavailable (`DisabledFallbackPhase1`) or DOWN cgroup drain cannot confirm empty `cgroup.procs`:
+     - Complete graceful `down-svcmgr` shutdown (plus targeted `SIGTERM` -> `SIGKILL` on `svcmgr_pid` if timed out), terminate all explicitly tracked direct children (`rescue_pid`), and run `waitpid(-1, WNOHANG)` to reap every exited child/adopted orphan.
+     - Perform a **read-only `/proc` audit** (enumerating non-kernel `pid > 1` userland processes without kernel threads): report remaining unowned/external PIDs and incomplete cleanup status explicitly (`[SHUTDOWN_CGROUP_UNAVAILABLE_PROCESSES_REMAIN]`) to `/dev/kmsg` and `/dev/console`.
+     - **Never send `kill(-1)` or signal unowned external processes**, and **never claim complete process-tree termination** when cgroup containment could not prove it.
+     - Proceed deterministically under this bounded degraded-shutdown policy directly to `SyncAndUmount` and `KernelReboot` so operator-requested power transitions remain bounded.
+5. **Filesystem flush, deterministic `EBUSY` handling & unmount (`SyncAndUmount`)**:
    - Call `sync()` to flush dirty buffers.
-   - Snapshot `/proc/mounts` into bounded memory **before** unmounting virtual filesystems.
-   - Unmount non-root mountpoints in strict reverse mount order (e.g., `/dev/pts`, `/dev/shm`, `/tmp`, `/run`, `/sys/fs/cgroup`, `/sys`, skipping `/` and keeping `/dev` devtmpfs safe, unmounting `/proc` only after `/proc/mounts` snapshot completes).
-   - Call `umount2(target, 0)` first. Never silently swallow failures: log every `EBUSY` / error to `/dev/console`, retry once with `umount2(target, MNT_DETACH)` only as a logged fallback after straggler resolution.
-   - Execute `mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL)` + second `sync()`. If `/` remount-RO returns `EBUSY`, print an explicit `WARNING` to `/dev/console` before power transition.
+   - Snapshot `/proc/mounts` into bounded memory before unmounting virtual filesystems.
+   - Walk non-root mountpoints in strict reverse mount order (e.g., `/dev/pts`, `/dev/shm`, `/tmp`, `/run`, `/sys/fs/cgroup`, `/sys`, skipping `/` and keeping `/dev` devtmpfs safe, unmounting `/proc` only after snapshot parsing completes) and call `umount2(target, 0)`.
+   - Attempt `mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL)`.
+   - **Deterministic `EBUSY` recovery (zero unrelated termination)**:
+     1. Log the exact blocked mountpoint (`target` or `/`) and `EBUSY` to `/dev/console` and `/dev/kmsg`.
+     2. Collect available read-only diagnostics from `/proc/mounts` and `/proc/<pid>` (if `/proc` remains mounted) strictly for reporting — **never** infer that all userland processes are responsible for the `EBUSY` mount and **never** signal unrelated processes.
+     3. Retry within explicit bounds (`SHUTDOWN_MOUNT_RETRY_COUNT`, default `2`, spaced by `250 ms` via `TimerFd`): reap any exited zombies, execute `sync()`, and retry `umount2(target, 0)` (or `MS_REMOUNT | MS_RDONLY`).
+     4. If a **non-root** mountpoint remains `EBUSY` after bounded retries, invoke `umount2(target, MNT_DETACH)` once and log `[UMOUNT_EBUSY_DETACHED]` explicitly on `/dev/console`.
+     5. If **`/` read-only remount** remains `EBUSY` after bounded retries, execute one final blocking `sync()`, log `[ROOTFS_REMOUNT_RO_EBUSY_DEGRADED]` naming `/` and diagnostic mount/process context on `/dev/console`, and continue cleanly to `KernelReboot` without hanging shutdown or terminating unowned processes.
 6. **System call `reboot(2)` (`KernelReboot` -> `IdleHalt`)**:
    - Map target using exact verified `<linux/reboot.h>` magics (`LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC`, `LINUX_REBOOT_CMD_RESTART = 0x01234567`, `LINUX_REBOOT_CMD_HALT = 0xCDEF0123`).
    - If `reboot(2)` ever returns (e.g., container without `CAP_SYS_BOOT`), report the error to `/dev/console` and stay inside an idle `epoll_wait(-1)` / `pause()` loop (`IdleHalt`) — **never return from PID 1**.
@@ -321,7 +326,7 @@ Exact sequence executed during shutdown:
    - When `down-svcmgr` crashes and `down-init` restarts it:
      - Previously running services in `/sys/fs/cgroup/down/services/<id>` remain tracked by the restarted `down-svcmgr` via `.meta` + `pidfd` + `cgroup.procs` + `cgroup.events`, **not** orphaned outside containment and **not** masked by PID 1 blindly clearing `/run/down/`.
      - Only **after** `down-init` enters explicit reboot/poweroff escalation (`EmergencyCgroupSweep`) does PID 1 invoke `cgroup.kill` on surviving service cgroups.
-2. **Never identify or kill arbitrary processes by executable name or `/proc/<pid>/cmdline`**: All PID 1 lifecycle signals target exact child `svcmgr_pid` / `rescue_pid` or the explicitly gated `StragglerSweep`.
+2. **Never use global `kill(-1)` or kill arbitrary processes by executable name / `/proc/<pid>/cmdline`**: All PID 1 termination signals target exclusively verified directly owned child PIDs (`svcmgr_pid`, `rescue_pid`, or other tracked direct children) and verified DOWN-managed cgroups (`/sys/fs/cgroup/down/{manager,services/*}` via `cgroup.kill`).
 
 ### 6.2 Exhaustive Recoverable vs. Unrecoverable Error Handling Matrix
 
@@ -339,6 +344,7 @@ Every failure path preserves PID 1 execution (**never returns from `main()`**), 
 | **Rescue-shell failure (`/bin/sh` missing/crashes or `RESCUE_SHELL=disabled`)** | **Terminal Degraded Hold** | `exec` failure, immediate exit, or `RESCUE_SHELL=disabled` | If `disabled`, enter `FaultParked` immediately. If shell fails exec or exits `< 1000 ms` consecutively (`>= 2` times), **do not tight-loop respawn**: transition cleanly to `FaultParked` (`epoll_wait(-1)` with `0%` CPU, continuing `SIGCHLD` orphan reaping and shutdown signal dispatch). Never return from `main()`. | Safe — prevents CPU storm and kernel panic. |
 | **Unexpected signal / child-process states** (`WIFSTOPPED`, unknown orphan PID, stray `SIGHUP`/`SIGQUIT`, duplicate shutdown signal) | **Recoverable** | `signalfd` dispatch & `waitpid(-1, WNOHANG)` status decode | Log warning if `svcmgr_pid` unexpectedly receives `WIFSTOPPED` without treating stop as exit; reap unknown/adopted child exits cleanly (`adopted_reaped_count += 1`); ignore duplicate shutdown signals once `DrainingSvcmgr` active; ignore stray `SIGHUP`/`SIGQUIT`. | Zero `<defunct>` zombies; zero spurious reboots. |
 | **`down-logd` down / saturated, or `down-healthd` failed** | **Recoverable (Degraded)** | `probe_connect()`, `EAGAIN`, or `DS` v1 `LIST` check | Drop/drop-oldest from PID 1 `16 KiB` pre-logd ring on overflow and keep writing `/dev/kmsg`; leave `down-logd` / `down-healthd` restarts strictly to `down-svcmgr`. | PID 1 never blocks. |
+| **`down-svcmgr` hangs on shutdown, `cgroup2` unavailable, or `umount2`/`MS_RDONLY` `EBUSY`** | **Degraded Shutdown Step** | `TimerFd` `SHUTDOWN_RPC_TIMEOUT_MS` / `DisabledFallbackPhase1` / `EBUSY` | Targeted `kill(svcmgr_pid, SIGKILL)` + tracked direct children (`rescue_pid`) + DOWN `/sys/fs/cgroup/down/*` `cgroup.kill` (`populated=0`, empty `cgroup.procs`); if `cgroup2` unavailable, read-only `/proc` audit logs remaining external PIDs without signaling them; for `EBUSY`, log mountpoint + `/proc` diagnostics without blaming/killing unrelated processes, retry `sync()` cleanly within `SHUTDOWN_MOUNT_RETRY_COUNT`, use `MNT_DETACH` only on non-root mounts, and proceed to `reboot(2)`. | Deterministic bounded poweroff; zero global `kill(-1)`. |
 | **Internal invariant violation / Rust `panic!()` / `SIGSEGV`/`SIGBUS`/`SIGILL`** | **UNRECOVERABLE** | Rust `panic_hook` (`-C panic=abort`) or kernel `force_sig_info_to_task` | Best-effort raw `write(2)` forensic trace to `/dev/kmsg` and `/dev/console` inside non-allocating hook, immediately followed by process abort -> kernel `Attempted to kill init!`. | **Unrecoverable limitation**: panic hook cannot cancel panic or launch rescue shell reliably after state corruption; prevented statically before compile. |
 
 ### 6.3 Rescue Shell & `FaultParked` Lifecycle
@@ -366,7 +372,8 @@ Parsed via `down_runtime::config::KeyValueConfig::parse_file_nofollow` (`max_byt
 | `SVCMGR_RESTART_WINDOW_MS` | `u64` (`10000..=300000`) | `60000` | Sliding crash-loop detection window |
 | `SVCMGR_RESTART_BACKOFF_MS` | `u64` (`100..=10000`) | `1000` | Delay before respawning crashed `down-svcmgr` |
 | `SHUTDOWN_RPC_TIMEOUT_MS` | `u64` (`5000..=60000`) | `18000` | Wait for `down-svcmgr` reverse teardown (`> DEFAULT_SHUTDOWN_WALL_MS` `15000`) |
-| `SHUTDOWN_FINAL_KILL_TIMEOUT_MS` | `u64` (`500..=15000`) | `3000` | Wait after emergency `cgroup.kill` & `kill(-1)` |
+| `SHUTDOWN_CGROUP_DRAIN_TIMEOUT_MS` | `u64` (`500..=15000`) | `3000` | Wait for DOWN `cgroup.kill` (`populated=0`, empty `cgroup.procs`) and tracked direct children |
+| `SHUTDOWN_MOUNT_RETRY_COUNT` | `u32` (`0..=5`) | `2` | Bounded `sync()` + `umount2`/`MS_RDONLY` retries on `EBUSY` (zero global signaling) |
 | `REMOUNT_ROOT_RW` | `bool` | `true` | Remount `/` read-write during boot |
 | `MOUNT_CGROUP2` | `bool` | `true` | Mount `cgroup2` on `/sys/fs/cgroup` (`nosuid,nodev,noexec`) |
 | `REQUIRE_CGROUP2` | `bool` | `false` | If `true`, enter rescue rather than `DisabledFallbackPhase1` on cgroup failure |
@@ -422,9 +429,11 @@ Tests execute cleanly without root privileges by injecting a clean `SystemOps` t
 | **H2** | Shutdown signal/CAD mapping & state-machine transitions | `SIGUSR1`->Halt, `SIGUSR2`->PowerOff, `SIGTERM`->Reboot, `SIGINT`->CAD policy; conflicting secondary triggers ignored once `DrainingSvcmgr` active | DESIGNED — NOT EXECUTED |
 | **H3** | Early-boot log ring buffer bound & `down-logd` handoff | Overflow above 64 messages discards oldest cleanly; `EAGAIN` on `log.sock` never blocks event loop | DESIGNED — NOT EXECUTED |
 | **H4** | Global `waitpid` drain, stop/continue handling & burst crash-loop window | Mocked adopted orphans counted cleanly; `WIFSTOPPED` does not falsely trigger restart; `> SVCMGR_MAX_RESTARTS` triggers `RescueShell` / `FaultParked` instead of exit | DESIGNED — NOT EXECUTED |
-| **H5** | Gated shutdown escalation (`EmergencyCgroupSweep` -> `PostCgroupVerify` -> conditional `StragglerSweep`) | Clean cgroup-only shutdown **skips `kill(-1)`**; simulated unresponsive `down-svcmgr` triggers `SIGKILL` + `/sys/fs/cgroup/down/services/*` sweep; `kill(-1)` runs **only** under `DisabledFallbackPhase1` or lingering `EBUSY` / external holders | DESIGNED — NOT EXECUTED |
+| **H5** | Targeted shutdown & DOWN cgroup emergency cleanup (zero `kill(-1)`) | Proves `kill(-1)` is **never** invoked in any shutdown branch; verifies targeted `RpcOp::Shutdown`/signal only to `svcmgr_pid` & `rescue_pid`, plus `cgroup.kill` strictly inside `/sys/fs/cgroup/down/{manager,services/*}` verified via `populated=0` & empty `cgroup.procs` | DESIGNED — NOT EXECUTED |
 | **H6** | Optional `/run/down/init.sock` `SO_PEERCRED` auth | Non-root `uid != 0` caller rejected (`unauthorized_uid`); oversized/malformed payload rejected without exit | DESIGNED — NOT EXECUTED |
 | **H7** | Rescue-shell failure & `FaultParked` anti-spin | Missing or immediate-crashing `/bin/sh` (`>= 2` instant exits) transitions cleanly to `FaultParked` (`0%` busy spin) rather than exiting PID 1 or tight-looping | DESIGNED — NOT EXECUTED |
+| **H8** | Shutdown when `cgroup2` unavailable (`DisabledFallbackPhase1`) | With mocked external userland processes running outside DOWN tracking: targeted shutdown signals only `svcmgr_pid` + tracked children, reaps orphans, audits/logs remaining `/proc` PIDs + incomplete cleanup cleanly, issues **zero `kill(-1)`**, never claims complete tree termination, and reaches `sync()`/`reboot(2)` | DESIGNED — NOT EXECUTED |
+| **H9** | Shutdown `EBUSY` handling without killing unrelated processes | Simulated `EBUSY` on named mountpoint & `/` with unrelated `/proc` processes running: logs exact mountpoint and `/proc` diagnostics without blaming or signaling unrelated processes, performs bounded `sync()` + retries (`MNT_DETACH` on non-root only), logs degraded root warning if still busy, and reaches `reboot(2)` | DESIGNED — NOT EXECUTED |
 
 ### 10.2 Tier 2 — ARM64 QEMU Virtual Hardware Acceptance Tests (`init=/usr/bin/down-init`)
 
@@ -436,11 +445,13 @@ Executed inside `qemu-system-aarch64` (`Linux 6.18.7`, `cortex-a53`) on disposab
 | **Q2** | Full core stack launch & cgroup placement | `down-svcmgr` in `/down/manager`; `down-logd` & `down-healthd` `Ready`; `/run/down/{,state}` perms `0755`/`0700`; `down-healthd ctl summary` `HEALTHY` | DESIGNED — NOT EXECUTED |
 | **Q3** | Adopted grandchild / orphan zombie reaping | Spawn double-forked orphan outside `down-svcmgr` (and reparented across `kill -9` of `down-svcmgr`), verify `ps`/`/proc/*/stat` shows **0** persistent `Z` (`<defunct>`) zombies | DESIGNED — NOT EXECUTED |
 | **Q4** | `down-svcmgr` live crash & M3.3.3D state continuity | `kill -9 $(pidof down-svcmgr)`: `down-init` logs crash, respawns `down-svcmgr` cleanly; restarted `down-svcmgr` recovers/quarantines `.meta` state without dropping M3.3.3D invariants; **forced `3x` crash triggers rescue shell rather than PID 1 kernel panic** | DESIGNED — NOT EXECUTED |
-| **Q5** | BusyBox `poweroff`, `reboot`, `halt` signal compat & gated `kill(-1)` skip | Run `/sbin/poweroff` and `/sbin/reboot` without `-f`: triggers `down-svcmgr` clean teardown (`down-logd` stops strictly last), confirms cgroup teardown completes with **zero global `kill(-1)` invocation** when no external userland holders remain, runs `sync()`, reverse umount, clean QEMU exit `0` | DESIGNED — NOT EXECUTED |
-| **Q6** | Hanging `down-svcmgr` on shutdown (`SIGSTOP`) | Pause `down-svcmgr` with `SIGSTOP`, issue `poweroff`: `down-init` hits `SHUTDOWN_RPC_TIMEOUT_MS`, `SIGKILL`s `down-svcmgr`, sweeps `/sys/fs/cgroup/down/services/*` via `cgroup.kill`, unmounts cleanly & powers off | DESIGNED — NOT EXECUTED |
+| **Q5** | BusyBox `poweroff`, `reboot`, `halt` signal compat without global `kill(-1)` | Run `/sbin/poweroff` and `/sbin/reboot` without `-f`: triggers `down-svcmgr` clean teardown (`down-logd` stops strictly last), confirms `/sys/fs/cgroup/down/` `populated=0` & empty `cgroup.procs` with **zero global `kill(-1)`**, runs `sync()`, reverse umount, clean QEMU exit `0` | DESIGNED — NOT EXECUTED |
+| **Q6** | Hanging `down-svcmgr` on shutdown (`SIGSTOP`) | Pause `down-svcmgr` with `SIGSTOP`, issue `poweroff`: `down-init` hits `SHUTDOWN_RPC_TIMEOUT_MS`, sends targeted `SIGKILL` to `svcmgr_pid`, sweeps `/sys/fs/cgroup/down/services/*` via `cgroup.kill` (`populated=0` & empty `cgroup.procs`), unmounts cleanly & powers off | DESIGNED — NOT EXECUTED |
 | **Q7** | Early-boot & rescue-shell failure fallback | Verify corrupt `/etc/down/init.conf` still boots with defaults; missing `SVCMGR_BIN` drops cleanly to `/bin/sh` on `/dev/console`; `RESCUE_SHELL=disabled` or missing `/bin/sh` enters `FaultParked` cleanly without `Attempted to kill init!` kernel panic | DESIGNED — NOT EXECUTED |
 | **Q8** | **Mandatory BusyBox Dual-Boot Coexistence & Recovery Check** | Reboot **the exact same image** removing `init=/usr/bin/down-init`: BusyBox `/sbin/init` boots as PID 1, `S15down-svcmgr` supervises `down-logd` + `down-healthd`, `S20down-healthd` delegates cleanly with **zero duplicate processes** and **zero socket errors**, and existing milestone verification checks pass | DESIGNED — NOT EXECUTED |
 | **Q9** | Resource & idle CPU measurement | Capture `down-init` stripped binary size, `/proc/1/smaps_rollup` `Pss`/`VmRSS`, idle `Threads: 1`, and boot time delta vs Stage 0 BusyBox | DESIGNED — NOT EXECUTED |
+| **Q10** | `cgroup2`-unavailable shutdown (`DisabledFallbackPhase1`) with unrelated userland process | Boot with `MOUNT_CGROUP2=false` and run an external background process outside `down-svcmgr`; run `/sbin/poweroff`: verifies targeted `svcmgr`/child shutdown, `/proc` audit logging surviving external PID (leaving it unsignaled by `kill(-1)`), explicit incomplete-tree log, `sync()`, and bounded poweroff | DESIGNED — NOT EXECUTED |
+| **Q11** | `EBUSY` mountpoint shutdown without signaling unrelated processes | Hold an open file on an auxiliary mountpoint alongside an unrelated userland process during `poweroff`: verifies `down-init` logs exact blocked mountpoint, performs bounded `sync()` + retries (+ `MNT_DETACH` on non-root mount), leaves unrelated process unsignaled by `kill(-1)`, and reaches clean poweroff | DESIGNED — NOT EXECUTED |
 
 ### 10.3 Tier 3 — Future Physical Target Validation (Blocked Until Milestone 5)
 

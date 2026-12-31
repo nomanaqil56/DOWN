@@ -24,7 +24,7 @@ Transitioning PID 1 to a native Rust binary (`down-init`) enables deterministic 
 2. Linux PID 1 signal dispatching and unbounded `waitpid(-1, WNOHANG)` zombie reaping for both direct children and adopted orphans.
 3. Launching and supervising solely `/usr/bin/down-svcmgr` (with sliding-window restart bounds and interactive rescue shell fallback on persistent manager crash).
 4. Early boot `/dev/kmsg` logging with bounded `16 KiB` nonblocking forwarding once `/run/down/log.sock` becomes active.
-5. Clean system shutdown (`RpcOp::Shutdown` / `SIGTERM` to `down-svcmgr` -> emergency `/sys/fs/cgroup/down/services/*` `cgroup.kill` sweep on timeout -> `/proc` audit (`PostCgroupVerify`) + strictly gated `StragglerSweep` only for fallback/blocking holders -> `sync()` + reverse `umount2()` + `MS_RDONLY` -> `reboot(2)`).
+5. Clean system shutdown (`RpcOp::Shutdown` / targeted `SIGTERM`/`SIGKILL` strictly for `down-svcmgr` & tracked direct children + emergency `/sys/fs/cgroup/down/{manager,services/*}` `cgroup.kill` verified via `populated=0` and empty `cgroup.procs` -> read-only `/proc` audit `DegradedAudit` if `cgroup2` unavailable -> `sync()` + bounded `umount2()` / `MS_RDONLY` retries + explicit `EBUSY` mount diagnostics -> `reboot(2)`, with **global `kill(-1)` prohibited**).
 
 All service manifest parsing, DAG topological ordering, capability dropping, pinned `execveat`, `ConfinementClass` classification, `DS` v1 RPC handling, and `.meta` quarantine recovery remain exclusively in `down-svcmgr`.
 
