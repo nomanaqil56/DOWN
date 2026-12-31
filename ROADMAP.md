@@ -86,8 +86,14 @@
 
 ---
 
-### Milestone 3.3.4: `down-init` PID 1 Coexistence & Staged Acceptance
-- Implement `down-init` and validate gated `init=/usr/bin/down-init` QEMU acceptance and BusyBox `/sbin/init` recovery tests before switching `/sbin/init`.
+### Milestone 3.3.4A: `down-init` (Future PID 1) Architecture & Engineering Design (Completed 2026-12-31)
+- Authored [`docs/architecture/down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md) and [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md), plus updated Section 4.5 of [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md):
+  - Separated minimal PID 1 duties (idempotent virtual mounts `/proc`, `/sys`, `/dev` fallback, `/dev/pts`, `/dev/shm`, `/tmp`, `/run`, `/run/down/{,state}`, `/sys/fs/cgroup`, `/` RW remount, `hostname`, `/etc/down/init.conf` `KEY=VALUE` `<= 8 KiB` config, global `SIGCHLD` `waitpid(-1, WNOHANG)` orphan reaping, supervision solely of `down-svcmgr`, clean `sync()` + reverse `umount2()` + `MS_RDONLY` + `reboot(2)`) from `down-svcmgr` DAG/cgroup/capability management.
+  - Verified Linux `6.18.7` `SIGNAL_UNKILLABLE` blocked-signal queuing rules (`kernel/signal.c:113`), BusyBox `1.38.0` shutdown signal compatibility (`SIGUSR1` halt, `SIGUSR2` poweroff, `SIGTERM` reboot, `SIGINT` CAD via `RB_DISABLE_CAD`), single-image Stage 2 coexistence with `down-healthd` / `/etc/init.d/S20down-healthd`, strict preservation of M3.3.3C/D cgroup v2 & `.meta` fail-closed containment invariants (including emergency `cgroup.kill` shutdown escalation), `/dev/console` emergency rescue fallback (`RESCUE_SHELL`), Host (`H1–H6`), QEMU (`Q1–Q9`, marked `DESIGNED — NOT EXECUTED`), and Physical Target test tiers, plus reversible rollback (`init=/bin/busybox init` / `BR2_INIT_BUSYBOX=y`).
+- **Specification-only milestone**: BusyBox `/sbin/init`, Buildroot configs/packages, and existing core daemons remain unmodified pending independent review of Milestone 3.3.4A.
+
+### Milestone 3.3.4B: `down-init` PID 1 Implementation & Staged QEMU Acceptance (Pending M3.3.4A Approval)
+- Implement `system/down-init/` and minimal PID 1 syscall wrappers, integrate coexistent Buildroot packaging alongside BusyBox `/sbin/init`, and pass all `H1–H6` host and `Q1–Q9` gated `init=/usr/bin/down-init` QEMU acceptance and BusyBox `/sbin/init` recovery tests before considering Stage 3 `/sbin/init` opt-in.
 
 ### Milestone 4: Graphics & UI Framework Evaluation (QEMU)
 - Evaluate lightweight Rust UI / framebuffer / DRM-KMS rendering options through measured frame-time and memory benchmarks inside QEMU before selecting the TV/embedded UI stack.

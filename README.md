@@ -14,7 +14,7 @@ DOWN OS is an independent, lightweight, Linux-based operating system designed pr
 - **System Health Monitor**: [`down-healthd`](file:///D:/DOWN/PROJECT/system/down-healthd/README.md) (`system/down-healthd/`, started by BusyBox `/etc/init.d/S20down-healthd` + `/etc/down/healthd.conf`, exposing `/run/down/healthd.sock`, built-in `down-healthd ctl` client, rate-limited `down-logd` alerts)
 - **Native Userspace Utility**: [`down-info`](file:///D:/DOWN/PROJECT/down-system/src/main.rs) linking `down-runtime`, built natively by Buildroot package `down-system` and installed to `/usr/bin/down-info`
 - **OS Release Identity**: `/usr/lib/os-release` (symlinked at `/etc/os-release`) reporting `DOWN OS` (`ID=down`, `VERSION_ID="0.1.0"`, `ID_LIKE=buildroot`)
-- **Deferred Work Status**: `down-logd` log rotation, cgroup v2 process-tree containment, automatic post-`execve()` service restarts, and `down-init` remain deferred to subsequent Milestone 3.3.3 stages and are **not** yet implemented
+- **Deferred Work Status**: `down-init` (architecture specified in [`down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md) & [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md)), cgroup v2 controller limits (`cpu.max` / `pids.max` / `memory.max` Stage 2/3), non-root `down-logd` migration, and automatic unverified service restarts remain deferred and are **not** yet implemented
 
 ## Repository Layout
 
@@ -30,7 +30,7 @@ DOWN OS is an independent, lightweight, Linux-based operating system designed pr
   - `board/qemu-aarch64/` — `rootfs-overlay/` (`/usr/lib/os-release`, `/etc/down/logd.conf`, `/etc/down/healthd.conf`, `/etc/down/services/down-logd.service`, `/etc/init.d/S15down-svcmgr`, `/etc/init.d/S20down-healthd`) and `post-build.sh`
 - `buildroot/source/` — upstream Buildroot `2026.11` checkout (excluded from Git via `.gitignore`, kept unmodified)
 - `down-system/` — Rust `down-info` crate (`Cargo.toml`, `.cargo/config.toml`, `src/main.rs`) and reproducible build script (`scripts/build-down.sh`)
-- `docs/architecture/` & `docs/decisions/` — Core services specifications (including [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md)), [ADR-0001](file:///D:/DOWN/PROJECT/docs/decisions/0001-down-system-buildroot-packaging.md), [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md)
+- `docs/architecture/` & `docs/decisions/` — Core services specifications (including [`health-monitoring.md`](file:///D:/DOWN/PROJECT/docs/architecture/health-monitoring.md), [`cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md), [`down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md)), [ADR-0001](file:///D:/DOWN/PROJECT/docs/decisions/0001-down-system-buildroot-packaging.md), [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), [ADR-0004](file:///D:/DOWN/PROJECT/docs/decisions/0004-cgroup-v2-containment.md), and [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md)
 - `tests/` — Automated verification suites ([`verify-milestone-3.2.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.2.sh), [`verify-milestone-3.3.2B.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.2B.sh), [`verify-milestone-3.3.3A.sh`](file:///D:/DOWN/PROJECT/tests/verify-milestone-3.3.3A.sh))
 - `configs/`, `kernel/`, `hal/`, `services/`, `shell/`, `graphics/`, `applications/` — Modular DOWN OS architecture directories
 
@@ -107,4 +107,4 @@ make -C /home/down/DOWN-BUILDS/qemu-aarch64-clean -j6 BR2_JLEVEL=6
 
 ## Next Development Milestone
 
-- **Milestone 3.3.4**: Gated `down-init` PID 1 coexistence (`init=/usr/bin/down-init`) with BusyBox rollback verification, followed by cgroup Stage 2/3 accounting/limits and non-root daemon migration.
+- **Milestone 3.3.4B (Pending M3.3.4A Approval)**: Implement `down-init` per [`down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md) & [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md), validate gated `init=/usr/bin/down-init` QEMU coexistence (`Q1–Q9`) with BusyBox rollback verification, followed by cgroup Stage 2/3 accounting/limits and non-root daemon migration.
