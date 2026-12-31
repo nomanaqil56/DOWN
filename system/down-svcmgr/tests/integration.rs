@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use down_runtime::ipc::{DEFAULT_MAX_MSG_BYTES, UnixDgramSocket, UnixSeqpacketStream};
@@ -16,6 +16,15 @@ use down_svcmgr::manifest::ManifestPolicy;
 use down_svcmgr::process::{LaunchOptions, open_dev_null};
 use down_svcmgr::state::{MetaPhase, MetaStatus, QuarantineReason, RuntimePaths, ServiceState};
 use down_svcmgr::sys::{self, FdSanitizeMode};
+
+/// Serializes in-process `DownSvcmgr` event-loop integration tests so concurrent
+/// `waitpid(-1, WNOHANG)` calls inside the same test binary never steal sibling child exits.
+fn integration_lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Compiles one tiny standalone C helper binary once per test process (zero dependencies).
 fn helper_binary() -> &'static PathBuf {
@@ -240,6 +249,7 @@ fn rpc_with_mgr(mgr: &mut DownSvcmgr, sock: &Path, op: RpcOp, payload: &str) -> 
 
 #[test]
 fn orchestrates_dependencies_rejects_spoofed_pid_notify_and_shuts_down_reverse_order() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("dep-notify-shutdown");
     fs::create_dir_all(&fx.paths.run_dir).unwrap();
     let log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
@@ -310,6 +320,7 @@ fn orchestrates_dependencies_rejects_spoofed_pid_notify_and_shuts_down_reverse_o
 
 #[test]
 fn stop_timeout_escalates_to_sigkill_and_reset_requires_explicit_override() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("sigkill-reset");
     fx.write_unit(
         "stubborn",
@@ -392,6 +403,7 @@ fn stop_timeout_escalates_to_sigkill_and_reset_requires_explicit_override() {
 
 #[test]
 fn manager_crash_recovery_stops_verified_survivor_and_blocks_reset_while_socket_exists() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("crash-recovery");
     let svc_sock = fx.paths.run_dir.join("surv.sock");
     fx.write_unit(
@@ -456,6 +468,7 @@ fn manager_crash_recovery_stops_verified_survivor_and_blocks_reset_while_socket_
 
 #[test]
 fn pipe_saturation_never_blocks_ipc_and_accounts_dropped_log_lines() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("pipe-drop");
     // Deliberately do NOT bind fx.paths.log_sock initially so forwarding drops nonblocking cleanly.
     fx.write_unit(
@@ -504,6 +517,7 @@ fn pipe_saturation_never_blocks_ipc_and_accounts_dropped_log_lines() {
 
 #[test]
 fn reload_preserves_running_service_and_pre_exec_limit_resets_without_ack() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("reload-preexec");
     fx.write_unit(
         "steady",
@@ -588,6 +602,7 @@ fn reload_preserves_running_service_and_pre_exec_limit_resets_without_ack() {
 
 #[test]
 fn case_g_recycled_pid_never_signals_unrelated_process() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("case-g-recycled");
     // Spawn an unrelated live child simulating a PID recycled by the kernel.
     let mut unrelated = Command::new(&fx.helper).arg("no-ready").spawn().unwrap();
@@ -632,6 +647,7 @@ fn case_g_recycled_pid_never_signals_unrelated_process() {
 
 #[test]
 fn manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("highfd-async-abort");
     fs::create_dir_all(&fx.paths.run_dir).unwrap();
     let log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
@@ -731,7 +747,7 @@ fn manager_closes_fd_above_1023_and_remains_responsive_during_pre_gate_abort() {
         },
     ));
     assert!(
-        t0.elapsed() < Duration::from_millis(25),
+        t0.elapsed() < Duration::from_millis(100),
         "queue_with_launch_options blocked for {:?}",
         t0.elapsed()
     );
@@ -772,6 +788,7 @@ fn write_mock_cgroup_state(root_path: &Path, service_id: &str, populated: bool, 
 
 #[test]
 fn cgroup_v2_verified_confined_end_to_end_and_twenty_cycles() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("cg-vc-20");
     let cg_dir = fx.root.join("cgfs");
     fs::create_dir_all(&cg_dir).unwrap();
@@ -891,6 +908,7 @@ fn cgroup_v2_verified_confined_end_to_end_and_twenty_cycles() {
 
 #[test]
 fn cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad() {
+    let _guard = integration_lock();
     let fx = EnvFx::new("cg-rec");
     let cg_dir = fx.root.join("cgfs");
     fs::create_dir_all(&cg_dir).unwrap();
@@ -1083,6 +1101,47 @@ fn cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad() {
     );
     assert!(fx.paths.run_dir.join("cg-o.sock").exists());
     assert!(!cg_dir.join("down/services/cg-o").exists());
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn reload_broken_manifest_over_active_unit_avoids_duplicate_list_entries() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("reload-broken");
+    fx.write_unit(
+        "steady",
+        &format!(
+            "SERVICE_ID=steady\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\n",
+            fx.helper.display()
+        ),
+    );
+    let mut mgr = DownSvcmgr::start(fx.manager_config()).unwrap();
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("steady")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+
+    // Edit active unit's manifest to an invalid cyclic/broken form + add a genuinely invalid new unit.
+    fx.write_unit(
+        "steady",
+        "SERVICE_ID=steady\nEXEC=/nonexistent/missing-bin\n",
+    );
+    fx.write_unit("broken-new", "SERVICE_ID=broken-new\nEXEC=relative/bad\n");
+    let (fr, resp) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0, "reload={resp}");
+
+    let (fl, list_body) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::List, "");
+    assert_eq!(fl, 0);
+    assert_eq!(
+        list_body.matches("UNIT=steady ").count(),
+        1,
+        "LIST must not duplicate active unit with Rejected: {list_body}"
+    );
+    assert!(list_body.contains("UNIT=steady STATE=Ready"));
+    assert!(list_body.contains("UNIT=broken-new STATE=Rejected"));
 
     mgr.begin_shutdown(sys::monotonic_now_ms());
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));

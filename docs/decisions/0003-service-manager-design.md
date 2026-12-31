@@ -1,12 +1,12 @@
 # ADR-0003: DOWN Service Manager (`down-svcmgr`) Design Decisions
 
-- **Status**: Accepted (Design Specification — **Not yet implemented**)
+- **Status**: Accepted (Implemented in Milestones 3.3.2B & 3.3.3D)
 - **Date**: 2026-12-30
 - **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
 
 ## Context
 
-Milestones 3.3.1A and 3.3.1B implemented [`down-runtime`](file:///D:/DOWN/PROJECT/system/down-runtime/README.md) (`epoll`, `timerfd`, `signalfd`, `AF_UNIX` IPC with `SO_PEERCRED` and `SO_PASSCRED`/`SCM_CREDENTIALS`, non-blocking `UnixSeqpacketStream` completion, `KEY=VALUE` parser, `/proc` readers, and `NOTIFY_SOCKET` helpers) and the centralized logging daemon [`down-logd`](file:///D:/DOWN/PROJECT/system/down-logd/README.md).
+Milestones 3.3.1A and 3.3.1B implemented [`down-runtime`](../../system/down-runtime/README.md) (`epoll`, `timerfd`, `signalfd`, `AF_UNIX` IPC with `SO_PEERCRED` and `SO_PASSCRED`/`SCM_CREDENTIALS`, non-blocking `UnixSeqpacketStream` completion, `KEY=VALUE` parser, `/proc` readers, and `NOTIFY_SOCKET` helpers) and the centralized logging daemon [`down-logd`](../../system/down-logd/README.md).
 
 `down-logd` intentionally refuses to auto-unlink pre-existing `/run/down/log.sock` paths on bind or destructor teardown (avoiding TOCTOU unlink hazards), leaving managed runtime socket lifecycle ownership and service supervision to `down-svcmgr`. Meanwhile, BusyBox `/sbin/init` remains PID 1 with no dependency DAG, service readiness tracking, crash-loop burst limits, or non-blocking child supervision.
 

@@ -26,7 +26,17 @@ echo "=== 1. Workspace fmt, warnings-as-errors tests, and zero-external-dep chec
 (
     cd "${PROJECT_ROOT}"
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
-    TEST_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1)"
+    TEST_LOG="$(mktemp)"
+    TEST_ERR="$(mktemp)"
+    if ! PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1 >"${TEST_LOG}" 2>"${TEST_ERR}"; then
+        cat "${TEST_LOG}"
+        cat "${TEST_ERR}" >&2
+        rm -f "${TEST_LOG}" "${TEST_ERR}"
+        fail "cargo test --workspace failed"
+    fi
+    cat "${TEST_ERR}" >&2
+    TEST_OUT="$(cat "${TEST_LOG}")"
+    rm -f "${TEST_LOG}" "${TEST_ERR}"
     echo "${TEST_OUT}"
     for req_test in \
         closes_inherited_fds_above_1023_via_close_range_and_proc_fallback_and_fails_on_error \

@@ -1,13 +1,13 @@
 # ADR-0004: Cgroup v2 Process Containment Architecture (`down-svcmgr`)
 
-- **Status**: Accepted (Design Specification — **Not yet implemented**)
+- **Status**: Accepted (Stage 1 Implemented in Milestone 3.3.3D; Stage 2/3 Resource Limits Deferred)
 - **Date**: 2026-12-30
 - **Milestone**: 3.3.3C — Cgroup v2 Process Containment Architecture & Engineering Specification
-- **Detailed Specification**: [`cgroup-v2-containment.md`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md)
+- **Detailed Specification**: [`cgroup-v2-containment.md`](../architecture/cgroup-v2-containment.md)
 
 ## Context
 
-Phase 1 [`down-svcmgr`](file:///D:/DOWN/PROJECT/system/down-svcmgr/README.md) (Milestones 3.3.2A / 3.3.2B) intentionally operates conservatively because POSIX process groups (`setpgid`), direct-child `PR_SET_PDEATHSIG`, and `PR_SET_CHILD_SUBREAPER` cannot prevent or detect child escapes through `setsid()` / `setpgid()` or manager restarts. As a result, Phase 1 quarantines all post-`execve()` stops, crashes, and recovery cases and prohibits automatic `MANAGED_SOCKET` reclamation.
+Phase 1 [`down-svcmgr`](../../system/down-svcmgr/README.md) (Milestones 3.3.2A / 3.3.2B) intentionally operates conservatively because POSIX process groups (`setpgid`), direct-child `PR_SET_PDEATHSIG`, and `PR_SET_CHILD_SUBREAPER` cannot prevent or detect child escapes through `setsid()` / `setpgid()` or manager restarts. As a result, Phase 1 quarantines all post-`execve()` stops, crashes, and recovery cases and prohibits automatic `MANAGED_SOCKET` reclamation.
 
 An empirical audit of Linux `6.18.7` (`board/qemu/aarch64-virt/linux.config` and live QEMU `cortex-a53`) confirmed:
 - Kernel `6.18.7` compiles `CONFIG_CGROUPS=y`, `CONFIG_MEMCG=y`, `CONFIG_CGROUP_SCHED=y` (`CONFIG_FAIR_GROUP_SCHED=y`), `cgroup.kill`, `cgroup.events` (`EPOLLPRI`/`EPOLLERR` notifications), and `cgroup.freeze`, while `# CONFIG_CGROUP_PIDS is not set`, `# CONFIG_CFS_BANDWIDTH is not set` (no `cpu.max`), `# CONFIG_CGROUP_BPF is not set`, and `# CONFIG_USER_NS is not set`.
@@ -65,6 +65,6 @@ Encapsulate cgroup v2 logic inside a new `system/down-svcmgr/src/cgroup.rs` modu
 
 - **Benefits**: Closes the Phase 1 `setsid()`/`setpgid()` orphan gap cleanly for unprivileged services, enables deterministic subtree kill across manager restarts without recycled-PID hazards, and establishes a safe prerequisite before `down-init` PID 1 migration.
 - **Current Gaps Remaining for Future Milestones**:
-  - `down-logd.service` currently runs `USER=root` (`CooperativeRoot`) and must migrate to a non-root user meeting all [`VerifiedConfined`](file:///D:/DOWN/PROJECT/docs/architecture/cgroup-v2-containment.md) capability, `PR_SET_NO_NEW_PRIVS`, and `fgetxattr` invariants before qualifying for unattended socket reclamation.
+  - `down-logd.service` currently runs `USER=root` (`CooperativeRoot`) and must migrate to a non-root user meeting all [`VerifiedConfined`](../architecture/cgroup-v2-containment.md) capability, `PR_SET_NO_NEW_PRIVS`, and `fgetxattr` invariants before qualifying for unattended socket reclamation.
   - Hard `cpu.max` throttling and `pids.max` fork limits cannot be enforced until `CONFIG_CFS_BANDWIDTH=y` and `CONFIG_CGROUP_PIDS=y` are enabled in the kernel config in a future milestone.
   - `down-healthd` cgroup memory readings (`memory.current`/`memory.high`/`memory.max`) remain unimplemented and all resource limit targets remain **PROPOSED (NOT MEASURED)**.

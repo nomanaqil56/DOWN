@@ -351,7 +351,6 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> c_int;
     fn flock(fd: c_int, operation: c_int) -> c_int;
-    fn umask(mask: mode_t) -> mode_t;
     fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
     fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
     fn getppid() -> pid_t;
@@ -982,19 +981,6 @@ pub fn dup_fd_no_cloexec_at(fd: &impl AsRawFd, min_fd: RawFd) -> io::Result<Owne
     }
     // SAFETY: `raw` is a fresh owned FD.
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-pub fn swap_umask(new_mask: mode_t) -> mode_t {
-    // SAFETY: `umask` sets process mask atomically and returns previous mask.
-    unsafe { umask(new_mask) }
-}
-
-/// Executes `f()` while temporarily setting `umask`, always restoring original mask afterwards.
-pub fn with_umask<T>(temp_mask: mode_t, f: impl FnOnce() -> T) -> T {
-    let old = swap_umask(temp_mask);
-    let out = f();
-    let _ = swap_umask(old);
-    out
 }
 
 /// Forks child cleanly. Returns `Ok(Some(child_pid))` in parent, `Ok(None)` in child.

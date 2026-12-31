@@ -7,8 +7,6 @@ use down_runtime::error::Result;
 use down_runtime::ipc::{PeerCredentials, UnixDgramSocket};
 use down_runtime::notify::{NotifyReceiver, NotifyState};
 
-use crate::sys;
-
 pub const LOG_MAX_DATAGRAM_BYTES: usize = 576;
 pub const LOG_MAX_SERVICE_BYTES: usize = 32;
 pub const LOG_MAX_MESSAGE_BYTES: usize = 512;
@@ -148,7 +146,7 @@ fn truncate_utf8_and_strip_nuls(input: &str, max_bytes: usize) -> String {
 
 /// Binds `/run/down/notify.sock` safely with mode `0666` so unprivileged services can notify.
 pub fn bind_notify_receiver(path: &Path) -> Result<NotifyReceiver> {
-    sys::with_umask(0o111, || NotifyReceiver::bind(path))
+    NotifyReceiver::bind_with_mode(path, 0o666)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6,7 +6,6 @@ pub mod eval;
 pub mod ipc;
 pub mod logger;
 pub mod svcmgr_client;
-mod sys;
 pub mod telemetry;
 
 pub use config::HealthdConfig;

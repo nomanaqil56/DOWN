@@ -22,15 +22,40 @@ fail() {
     exit 1
 }
 
-echo "=== 1. Workspace fmt, Clippy (-p down-svcmgr --no-deps), tests, containment invariants, and zero-dep check ==="
+echo "=== 1. Workspace fmt, full workspace Clippy, serial & parallel tests, containment invariants, and zero-dep check ==="
 (
     cd "${PROJECT_ROOT}"
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
-    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo clippy -p down-svcmgr --offline --locked --no-deps --all-targets -- -D warnings
-    TEST_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1)"
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo clippy --workspace --offline --locked --all-targets -- -D warnings
+
+    TEST_LOG="$(mktemp)"
+    TEST_ERR="$(mktemp)"
+    if ! PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1 >"${TEST_LOG}" 2>"${TEST_ERR}"; then
+        cat "${TEST_LOG}"
+        cat "${TEST_ERR}" >&2
+        rm -f "${TEST_LOG}" "${TEST_ERR}"
+        fail "serial cargo test --workspace failed"
+    fi
+    cat "${TEST_ERR}" >&2
+    TEST_OUT="$(cat "${TEST_LOG}")"
+    rm -f "${TEST_LOG}" "${TEST_ERR}"
     echo "${TEST_OUT}"
+    TOTAL_PASSED="$(awk '/test result: ok\./ {sum += $4} END {print sum+0}' <<<"${TEST_OUT}")"
+    [ "${TOTAL_PASSED}" -ge 124 ] || fail "Expected at least 124 passing tests, got ${TOTAL_PASSED}"
+
+    PAR_LOG="$(mktemp)"
+    PAR_ERR="$(mktemp)"
+    if ! PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked >"${PAR_LOG}" 2>"${PAR_ERR}"; then
+        cat "${PAR_LOG}"
+        cat "${PAR_ERR}" >&2
+        rm -f "${PAR_LOG}" "${PAR_ERR}"
+        fail "parallel cargo test --workspace failed"
+    fi
+    rm -f "${PAR_LOG}" "${PAR_ERR}"
+
     for req_test in \
         event_mask_pri_matches_linux_epollpri \
+        bind_with_mode_and_parent_dir_validation_avoid_symlinks_and_set_modes \
         parses_cgroup_events_and_proc_cgroup \
         initializes_hierarchy_places_manager_and_checks_permissions \
         fallback_handles_missing_mount_and_fault_injections \
@@ -41,7 +66,8 @@ echo "=== 1. Workspace fmt, Clippy (-p down-svcmgr --no-deps), tests, containmen
         cap_drop_faults_and_proc_status_checks_abort_pre_gate_before_exec \
         post_exec_reclaim_requires_both_tree_terminated_and_verified_confined \
         cgroup_v2_verified_confined_end_to_end_and_twenty_cycles \
-        cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad; do
+        cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad \
+        reload_broken_manifest_over_active_unit_avoids_duplicate_list_entries; do
         grep -q "test .*${req_test} \.\.\. ok" <<<"${TEST_OUT}" || fail "Missing or failed test: ${req_test}"
     done
 
@@ -61,18 +87,19 @@ echo "=== 1. Workspace fmt, Clippy (-p down-svcmgr --no-deps), tests, containmen
     MANAGER_PROD="$(awk '/^#\[cfg\(test\)\]/{exit} {print}' "${PROJECT_ROOT}/system/down-svcmgr/src/manager.rs")"
     grep -q "EventMask::PRI" <<<"${MANAGER_PROD}" || fail "manager.rs missing EventMask::PRI"
 
-    for src_rs in "${PROJECT_ROOT}/system/down-svcmgr/src/"*.rs; do
+    for src_rs in "${PROJECT_ROOT}/system/down-svcmgr/src/"*.rs "${PROJECT_ROOT}/system/down-runtime/src/"*.rs; do
         PROD_CODE="$(awk '/^#\[cfg\(test\)\]/{exit} {print}' "${src_rs}")"
-        ! grep -qE 'thread::sleep|tokio|std::thread::spawn|4\.\.1024|setgroups\(0,' <<<"${PROD_CODE}" || fail "Disallowed pattern in production code of ${src_rs}"
+        ! grep -qE 'thread::sleep|tokio|std::thread::spawn|4\.\.1024|setgroups\(0,|umask\(' <<<"${PROD_CODE}" || fail "Disallowed pattern in production code of ${src_rs}"
     done
 
+    echo "TOTAL_PASSED=${TOTAL_PASSED}"
     TREE_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo tree --workspace --offline)"
     echo "${TREE_OUT}"
     ! echo "${TREE_OUT}" | grep -E ' v[0-9]' | grep -qvE 'down-(healthd|info|logd|runtime|svcmgr) ' || fail "Unexpected external crate found in cargo tree"
 )
-pass "Workspace fmt, down-svcmgr Clippy, 124 tests (-D warnings), containment invariants, and zero external deps verified"
+pass "Workspace fmt, workspace Clippy, serial + parallel tests (-D warnings), containment invariants, and zero external deps verified"
 
-echo "=== 2. BR2_EXTERNAL cgroup2 fstab & packaging checks ==="
+echo "=== 2. BR2_EXTERNAL cgroup2 fstab, packaging, and init-script checks ==="
 for f in \
     "${BR2_EXTERNAL_DIR}/external.desc" \
     "${BR2_EXTERNAL_DIR}/Config.in" \
@@ -81,12 +108,16 @@ for f in \
     "${BR2_EXTERNAL_DIR}/package/down-svcmgr/down-svcmgr.mk" \
     "${BR2_EXTERNAL_DIR}/configs/down_qemu_aarch64_defconfig" \
     "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/post-build.sh" \
-    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr"; do
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr" \
+    "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S20down-healthd"; do
     [ -f "${f}" ] || fail "Missing expected file ${f}"
     ! grep -q $'\r' "${f}" || fail "CRLF line endings found in ${f}"
 done
 grep -q "cgroup2" "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/post-build.sh" || fail "post-build.sh missing cgroup2 fstab wiring"
-pass "BR2_EXTERNAL packaging and post-build.sh cgroup2 mount integration verified (LF clean)"
+grep -qE '^[[:space:]]*select BR2_PACKAGE_DOWN_LOGD$' "${BR2_EXTERNAL_DIR}/package/down-svcmgr/Config.in" || fail "down-svcmgr/Config.in missing select BR2_PACKAGE_DOWN_LOGD"
+grep -q '\-\-stop --test' "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr" || fail "S15down-svcmgr missing liveness/exit verification"
+grep -q '\-\-stop --test' "${BR2_EXTERNAL_DIR}/board/qemu-aarch64/rootfs-overlay/etc/init.d/S20down-healthd" || fail "S20down-healthd missing liveness/exit verification"
+pass "BR2_EXTERNAL packaging, Config.in deps, init script failure checks, and post-build.sh cgroup2 mount integration verified (LF clean)"
 
 echo "=== 3. ARM64 ELF & glibc symbol compatibility for down-svcmgr ==="
 TARGET_BIN="${BUILDROOT_OUT}/target/usr/bin/down-svcmgr"

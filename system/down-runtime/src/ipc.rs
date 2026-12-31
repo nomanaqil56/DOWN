@@ -1,9 +1,11 @@
 //! Unix domain socket (`AF_UNIX`) IPC primitives with kernel peer authentication.
 
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::error::{DownError, Result};
@@ -53,6 +55,16 @@ impl UnixSeqpacketListener {
     }
 
     pub fn bind_with_backlog(path: &Path, backlog: i32) -> Result<Self> {
+        Self::bind_internal(path, backlog, None)
+    }
+
+    /// Binds a `SOCK_SEQPACKET` listener with exact requested permissions (`mode & 0o777`)
+    /// without mutating process-wide `umask`.
+    pub fn bind_with_mode(path: &Path, backlog: i32, mode: u32) -> Result<Self> {
+        Self::bind_internal(path, backlog, Some(mode))
+    }
+
+    fn bind_internal(path: &Path, backlog: i32, mode: Option<u32>) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
 
         let raw = unsafe {
@@ -66,7 +78,7 @@ impl UnixSeqpacketListener {
             return Err(DownError::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        bind_unix_socket(&fd, &addr, addr_len)?;
+        bind_unix_socket(&fd, path, &addr, addr_len, mode)?;
 
         let rc = unsafe { ffi::listen(fd.as_raw_fd(), backlog) };
         if rc < 0 {
@@ -377,9 +389,19 @@ impl UnixDgramSocket {
     }
 
     pub fn bind(path: &Path, enable_passcred: bool) -> Result<Self> {
+        Self::bind_internal(path, enable_passcred, None)
+    }
+
+    /// Binds a `SOCK_DGRAM` socket with exact requested permissions (`mode & 0o777`)
+    /// without mutating process-wide `umask`.
+    pub fn bind_with_mode(path: &Path, enable_passcred: bool, mode: u32) -> Result<Self> {
+        Self::bind_internal(path, enable_passcred, Some(mode))
+    }
+
+    fn bind_internal(path: &Path, enable_passcred: bool, mode: Option<u32>) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
         let fd = create_dgram_fd()?;
-        bind_unix_socket(&fd, &addr, addr_len)?;
+        bind_unix_socket(&fd, path, &addr, addr_len, mode)?;
 
         let bound = Self { fd };
 
@@ -557,7 +579,23 @@ fn create_dgram_fd() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn bind_unix_socket(fd: &OwnedFd, addr: &ffi::SockAddrUn, addr_len: ffi::socklen_t) -> Result<()> {
+fn bind_unix_socket(
+    fd: &OwnedFd,
+    path: &Path,
+    addr: &ffi::SockAddrUn,
+    addr_len: ffi::socklen_t,
+    mode: Option<u32>,
+) -> Result<()> {
+    if let Some(target_mode) = mode {
+        let masked = target_mode & 0o777;
+        // Apply mode to the unbound socket inode before bind(2) so Linux unix_bind_bsd()
+        // creates the socket atomically at `masked & ~umask` without process-wide umask races.
+        let rc = unsafe { ffi::fchmod(fd.as_raw_fd(), masked) };
+        if rc < 0 {
+            return Err(DownError::last_os_error());
+        }
+    }
+
     // Let kernel bind(2) fail atomically with EADDRINUSE if any dirent exists at `path`.
     let rc = unsafe {
         ffi::bind(
@@ -569,7 +607,79 @@ fn bind_unix_socket(fd: &OwnedFd, addr: &ffi::SockAddrUn, addr_len: ffi::socklen
     if rc < 0 {
         return Err(DownError::last_os_error());
     }
+
+    if let Some(target_mode) = mode {
+        let expected = target_mode & 0o777;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(DownError::InvalidInput(
+                "bound socket path is no longer a socket",
+            ));
+        }
+        if (meta.mode() & 0o777) != expected {
+            fs::set_permissions(path, Permissions::from_mode(expected))?;
+        }
+    }
     Ok(())
+}
+
+/// Ensures the parent directory hierarchy of `socket_path` exists as real directories
+/// without following symlinks on created/leaf parent paths.
+pub fn ensure_socket_parent_dir(socket_path: &Path) -> Result<()> {
+    let Some(parent) = socket_path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    ensure_dir_chain(parent, 0)
+}
+
+fn ensure_dir_chain(dir: &Path, depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Err(DownError::InvalidInput(
+            "socket parent path depth exceeds bound",
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Ok(());
+            }
+            if depth > 0
+                && meta.file_type().is_symlink()
+                && fs::metadata(dir).is_ok_and(|m| m.is_dir())
+            {
+                return Ok(());
+            }
+            return Err(DownError::InvalidInput(
+                "socket parent path is not a directory",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(DownError::Io(err)),
+    }
+
+    if let Some(grandparent) = dir.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        ensure_dir_chain(grandparent, depth + 1)?;
+    }
+
+    match DirBuilder::new().mode(0o755).create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_dir() {
+                Ok(())
+            } else {
+                Err(DownError::InvalidInput(
+                    "socket parent path is not a directory",
+                ))
+            }
+        }
+        Err(err) => Err(DownError::Io(err)),
+    }
 }
 
 fn classify_connect_result(rc: ffi::c_int, err: io::Error) -> Result<ConnectionState> {
@@ -653,17 +763,26 @@ fn extract_scm_credentials(ctrl: &[u8]) -> Option<PeerCredentials> {
     let min_ucred_cmsg = ffi::cmsg_len(size_of::<ffi::UCred>());
     let mut offset = 0usize;
 
-    while offset + hdr_size <= ctrl.len() {
+    while let Some(hdr_end) = offset.checked_add(hdr_size) {
+        if hdr_end > ctrl.len() {
+            break;
+        }
         let hdr =
             unsafe { core::ptr::read_unaligned(ctrl.as_ptr().add(offset).cast::<ffi::CMsgHdr>()) };
-        if hdr.cmsg_len < hdr_size || offset + hdr.cmsg_len > ctrl.len() {
+        let Some(msg_end) = offset.checked_add(hdr.cmsg_len) else {
+            break;
+        };
+        if hdr.cmsg_len < hdr_size || msg_end > ctrl.len() {
             break;
         }
         if hdr.cmsg_level == ffi::SOL_SOCKET
             && hdr.cmsg_type == ffi::SCM_CREDENTIALS
             && hdr.cmsg_len >= min_ucred_cmsg
         {
-            let ucred_ptr = unsafe { ctrl.as_ptr().add(offset + data_offset).cast::<ffi::UCred>() };
+            let Some(ucred_off) = offset.checked_add(data_offset) else {
+                break;
+            };
+            let ucred_ptr = unsafe { ctrl.as_ptr().add(ucred_off).cast::<ffi::UCred>() };
             let uc = unsafe { core::ptr::read_unaligned(ucred_ptr) };
             return Some(PeerCredentials {
                 pid: uc.pid,
@@ -675,7 +794,10 @@ fn extract_scm_credentials(ctrl: &[u8]) -> Option<PeerCredentials> {
         if step == 0 {
             break;
         }
-        offset += step;
+        let Some(next) = offset.checked_add(step) else {
+            break;
+        };
+        offset = next;
     }
 
     None
@@ -1294,5 +1416,35 @@ mod tests {
             DownError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
         ));
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn bind_with_mode_and_parent_dir_validation_avoid_symlinks_and_set_modes() {
+        let sock_0600 = test_sock_path("mode-0600");
+        let l600 = UnixSeqpacketListener::bind_with_mode(&sock_0600, 8, 0o600).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&sock_0600).unwrap().mode() & 0o777,
+            0o600
+        );
+        drop(l600);
+        fs::remove_file(&sock_0600).unwrap();
+
+        let dgram_0666 = test_sock_path("mode-0666");
+        let d666 = UnixDgramSocket::bind_with_mode(&dgram_0666, true, 0o666).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&dgram_0666).unwrap().mode() & 0o777,
+            0o666
+        );
+        drop(d666);
+        fs::remove_file(&dgram_0666).unwrap();
+
+        let sym_target = test_sock_path("parent-target");
+        let sym_dir = test_sock_path("parent-sym");
+        fs::create_dir(&sym_target).unwrap();
+        symlink(&sym_target, &sym_dir).unwrap();
+        let err = ensure_socket_parent_dir(&sym_dir.join("child.sock")).unwrap_err();
+        assert!(matches!(err, DownError::InvalidInput(_)));
+        fs::remove_file(&sym_dir).unwrap();
+        fs::remove_dir(&sym_target).unwrap();
     }
 }

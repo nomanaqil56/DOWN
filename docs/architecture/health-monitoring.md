@@ -4,7 +4,7 @@
 - **Status**: Implemented & QEMU ARM64 Verified (`BR2_PACKAGE_DOWN_HEALTHD=y`, `/etc/down/healthd.conf`, `/etc/init.d/S20down-healthd`, `/run/down/healthd.sock`, and `down-healthd ctl`)
 - **Approved Baseline**: `2c01b5c4c0613dadc71e567c68b648280e5e1ae8` (Milestone 3.3.2B approved)
 - **Target Platform**: Linux `6.18.7` (`aarch64` QEMU `virt`), glibc `2.44`, Rust `1.101.0` (`edition = "2024"`), Buildroot `2026.11`
-- **Explicitly Deferred Scope**: Cgroup v2 enforcement (`cgroup.kill`, `memory.current`/`memory.high`/`memory.max`), log rotation (`down-logd` ring/rotation), automatic service restarts, and `down-init` remain deferred to subsequent Milestone 3.3.3 stages and are **NOT** implemented here.
+- **Explicitly Deferred Scope (M3.3.3A Target Scope & Remaining Deferred Features)**: When M3.3.3A landed, log rotation (`down-logd`), cgroup v2 containment, and `down-init` were deferred (`down-logd` `.1` rotation and Stage 1 `down-svcmgr` cgroup v2 containment were subsequently implemented in M3.3.3B and M3.3.3D); `down-healthd` cgroup memory-controller reporting (`memory.current`/`memory.high`/`memory.max`), automatic `down-healthd` restarts as `VerifiedConfined`, and `down-init` remain **NOT** implemented here.
 
 ---
 
@@ -31,15 +31,15 @@ Before designing metrics, the running QEMU `virt` (`cortex-a53`, `Linux 6.18.7`)
    - `down-healthd` is a read-only telemetry observer, threshold evaluator, and health publisher.
    - It never invokes mutating supervisor RPCs (`START`, `STOP`, `RESTART`, `RESET`, `SHUTDOWN`, `RELOAD`), never forks/signals managed services, and never unlinks other daemons' sockets.
 2. **Single-Threaded `epoll` Loop (`zero` extra threads, `zero` external crates)**:
-   - Reuses [`down_runtime::event`](file:///D:/DOWN/PROJECT/system/down-runtime/src/event.rs) (`Epoll`, `TimerFd`, `SignalFd`, `SignalMaskGuard`) and [`down_runtime::ipc`](file:///D:/DOWN/PROJECT/system/down-runtime/src/ipc.rs) (`UnixSeqpacketListener`, `UnixSeqpacketStream` with explicit `ConnectionState` + `finish_connect()`, `UnixDgramSocket`).
+   - Reuses [`down_runtime::event`](../../system/down-runtime/src/event.rs) (`Epoll`, `TimerFd`, `SignalFd`, `SignalMaskGuard`) and [`down_runtime::ipc`](../../system/down-runtime/src/ipc.rs) (`UnixSeqpacketListener`, `UnixSeqpacketStream` with explicit `ConnectionState` + `finish_connect()`, `UnixDgramSocket`).
    - One periodic `TimerFd` drives sampling at `sample_interval_ms` (`10,000 ms` default), delivering `0` CPU wakeups while idle between samples.
    - Nonblocking IPC polling against `/run/down/svcmgr.sock` uses `UnixSeqpacketStream`'s state machine (`InProgress` / `PendingRetry` / `Connected`) inside the same `Epoll` loop with bounded per-probe deadlines (`ipc_timeout_ms`), preventing a stalled supervisor from blocking signal handling, health sampling, or `/run/down/healthd.sock` queries.
 3. **Reusable Extensions in `down-runtime`**:
-   - Extend [`down_runtime::sysinfo`](file:///D:/DOWN/PROJECT/system/down-runtime/src/sysinfo.rs) cleanly with:
+   - Extend [`down_runtime::sysinfo`](../../system/down-runtime/src/sysinfo.rs) cleanly with:
      - `swap_total_kb` / `swap_free_kb` fields on `MemInfo` (`parse_meminfo`)
      - `ProcStatTimes { utime_ticks, stime_ticks, starttime_ticks }` (`parse_proc_stat_times`, `read_proc_stat_times`)
      - `read_proc_pss_kb` / `parse_smaps_rollup_pss_kb` (returning `Option<u64>`)
-     - `cpu_ticks_per_second()` (`sysconf(_SC_CLK_TCK)`) and `monotonic_millis()` (`clock_gettime(CLOCK_MONOTONIC)`) via verified [`down_runtime::ffi`](file:///D:/DOWN/PROJECT/system/down-runtime/src/ffi.rs) bindings.
+     - `cpu_ticks_per_second()` (`sysconf(_SC_CLK_TCK)`) and `monotonic_millis()` (`clock_gettime(CLOCK_MONOTONIC)`) via verified [`down_runtime::ffi`](../../system/down-runtime/src/ffi.rs) bindings.
 4. **BusyBox Coexistence & Startup Ordering**:
    - BusyBox `/sbin/init` remains PID 1 untouched; existing `/etc/down/services/down-logd.service` supervision under `down-svcmgr` remains completely unchanged.
    - Built as Buildroot package `BR2_PACKAGE_DOWN_HEALTHD` installing `/usr/bin/down-healthd`, `/etc/down/healthd.conf`, and BusyBox `/etc/init.d/S20down-healthd` (running after `S15down-svcmgr`, waiting boundedly for `/run/down/svcmgr.sock` and `/run/down/log.sock` at boot before backgrounding `/usr/bin/down-healthd`).
@@ -55,7 +55,7 @@ Parsed via `KeyValueConfig::parse_file_nofollow()` bounded to **`8,192` bytes**,
 | Key | Default | Valid Range / Constraint | Description |
 | :--- | :--- | :--- | :--- |
 | `socket_path` | `/run/down/healthd.sock` | Non-empty, `<= 107` bytes, NUL-free | Unix `SOCK_SEQPACKET` server socket path. |
-| `socket_mode` | `0600` | Octal, no `+x` (`0o111`), no world-write (`0o002`) | Atomic bind permissions applied via `umask`. |
+| `socket_mode` | `0600` | Octal, no `+x` (`0o111`), no world-write (`0o002`) | Bind permissions enforced via `bind_with_mode` (pre-bind `fchmod`, without mutating process `umask`). |
 | `svcmgr_socket` | `/run/down/svcmgr.sock` | Non-empty, `<= 107` bytes | Supervisor RPC endpoint probed for health. |
 | `log_socket` | `/run/down/log.sock` | Non-empty, `<= 107` bytes | `down-logd` datagram socket path. |
 | `sample_interval_ms` | `10000` | `100 ..= 3600000` | Periodic sampling timer interval (`ms`). |

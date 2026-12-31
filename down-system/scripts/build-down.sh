@@ -92,10 +92,13 @@ for req_pkg in BR2_PACKAGE_DOWN_SYSTEM BR2_PACKAGE_DOWN_LOGD BR2_PACKAGE_DOWN_SV
     fi
 done
 
-echo "[5/9] Running Rust workspace unit tests (${HOST_TARGET})..."
+echo "[5/9] Running fmt, Clippy, and Rust workspace unit tests (${HOST_TARGET})..."
 (
     cd "${PROJECT_ROOT}"
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo clippy --workspace --offline --locked --all-targets -- -D warnings
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked --target "${HOST_TARGET}" -- --test-threads=1
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked --target "${HOST_TARGET}"
 )
 
 build_or_rebuild_br_pkg() {
@@ -226,7 +229,21 @@ for expected in 'NAME="DOWN OS"' 'ID=down' 'PRETTY_NAME="DOWN OS"' 'VERSION_ID="
     fi
 done
 
-echo "SUCCESS: DOWN OS build and rootfs verification completed (Milestone 3.2 + 3.3.2B + 3.3.3A)."
+FSTAB_CONTENT="$("${DEBUGFS_BIN}" -R "cat /etc/fstab" "${ROOTFS_IMG}" 2>/dev/null)"
+if ! echo "${FSTAB_CONTENT}" | grep -qE '^cgroup2[[:space:]]+/sys/fs/cgroup[[:space:]]+cgroup2[[:space:]]+nosuid,nodev,noexec'; then
+    echo "ERROR: /etc/fstab missing cgroup2 mount entry in ${ROOTFS_IMG}" >&2
+    exit 1
+fi
+
+LOGD_CONF_CONTENT="$("${DEBUGFS_BIN}" -R "cat /etc/down/logd.conf" "${ROOTFS_IMG}" 2>/dev/null)"
+for expected_logd in 'max_file_bytes=262144' 'backup_count=1' 'log_file_mode=0640'; do
+    if ! echo "${LOGD_CONF_CONTENT}" | grep -qxF "${expected_logd}"; then
+        echo "ERROR: /etc/down/logd.conf missing expected line: ${expected_logd}" >&2
+        exit 1
+    fi
+done
+
+echo "SUCCESS: DOWN OS build and rootfs verification completed (Milestone 3.2 + 3.3.2B + 3.3.3A + 3.3.3B + 3.3.3D)."
 echo "  Kernel : ${KERNEL_IMG}"
 echo "  RootFS : ${ROOTFS_IMG}"
 echo "  QEMU   : ${QEMU_SCRIPT}"

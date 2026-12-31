@@ -27,7 +27,17 @@ echo "=== 1. Workspace fmt, Clippy (-p down-healthd --no-deps), warnings-as-erro
     cd "${PROJECT_ROOT}"
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo fmt --all -- --check
     PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo clippy -p down-healthd --offline --locked --no-deps --all-targets -- -D warnings
-    TEST_OUT="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1)"
+    TEST_LOG="$(mktemp)"
+    TEST_ERR="$(mktemp)"
+    if ! PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked -- --test-threads=1 >"${TEST_LOG}" 2>"${TEST_ERR}"; then
+        cat "${TEST_LOG}"
+        cat "${TEST_ERR}" >&2
+        rm -f "${TEST_LOG}" "${TEST_ERR}"
+        fail "cargo test --workspace failed"
+    fi
+    cat "${TEST_ERR}" >&2
+    TEST_OUT="$(cat "${TEST_LOG}")"
+    rm -f "${TEST_LOG}" "${TEST_ERR}"
     echo "${TEST_OUT}"
     for req_test in \
         dgram_probe_connect_checks_listener_without_transmitting_data \

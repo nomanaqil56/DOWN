@@ -74,6 +74,9 @@ pub fn notify_watchdog() -> Result<bool> {
     send_notify(None, NotifyState::Watchdog)
 }
 
+/// Parsed notification state, raw wire payload, and kernel sender credentials.
+pub type ReceivedNotify = (Option<NotifyState>, Vec<u8>, PeerCredentials);
+
 /// Supervisor-side authenticated receiver for `NOTIFY_SOCKET` (`SO_PASSCRED` + `SCM_CREDENTIALS`).
 pub struct NotifyReceiver {
     socket: UnixDgramSocket,
@@ -86,10 +89,13 @@ impl NotifyReceiver {
         })
     }
 
-    pub fn recv(
-        &self,
-        buf: &mut [u8],
-    ) -> Result<Option<(Option<NotifyState>, Vec<u8>, PeerCredentials)>> {
+    pub fn bind_with_mode(path: &Path, mode: u32) -> Result<Self> {
+        Ok(Self {
+            socket: UnixDgramSocket::bind_with_mode(path, true, mode)?,
+        })
+    }
+
+    pub fn recv(&self, buf: &mut [u8]) -> Result<Option<ReceivedNotify>> {
         let Some((n, creds)) = self.socket.recv_authenticated(buf)? else {
             return Ok(None);
         };
@@ -153,7 +159,7 @@ mod tests {
 
         // When no NOTIFY_SOCKET is configured in env (check via explicit guard if unset).
         if env::var_os(NOTIFY_ENV_VAR).is_none() {
-            assert_eq!(notify_ready().unwrap(), false);
+            assert!(!notify_ready().unwrap());
         }
     }
 }

@@ -722,18 +722,6 @@ fn sync_dir_best_effort(dir_file: &File) -> Result<()> {
     }
 }
 
-pub fn ensure_socket_parent_dir(socket_path: &Path) -> Result<()> {
-    if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !parent.is_dir()
-    {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(parent)?;
-    }
-    Ok(())
-}
-
 /// Inspects restrictive file permission bits on `path` (`mode & 0o777`).
 pub fn file_mode_bits(path: &Path) -> Result<u32> {
     let meta = fs::symlink_metadata(path)?;

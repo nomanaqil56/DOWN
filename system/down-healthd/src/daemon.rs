@@ -2,16 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use down_runtime::error::{DownError, Result};
+use down_runtime::error::Result;
 use down_runtime::event::{
     Epoll, EpollEvent, EventMask, SignalFd, SignalMaskGuard, SignalSet, TimerFd, signals,
 };
+use down_runtime::ipc::ensure_socket_parent_dir;
 use down_runtime::notify::{NotifyState, send_notify};
 use down_runtime::sysinfo::monotonic_millis;
 
@@ -579,8 +577,6 @@ impl DownHealthd {
             &self.snapshot.reasons,
             note,
         );
-
-        let _ = units_count_helper(&units);
     }
 
     fn handle_ipc_client_event(&mut self, client_id: u64, now_ms: u64) {
@@ -860,10 +856,6 @@ impl DownHealthd {
     }
 }
 
-fn units_count_helper(_units: &[SvcmgrUnitInfo]) -> usize {
-    _units.len()
-}
-
 fn push_tracked_unit(
     procs: &mut Vec<ProcessHealthSample>,
     collector: &mut TelemetryCollector,
@@ -928,42 +920,4 @@ fn truncate_to_line_boundary(buf: &mut String, max_len: usize) {
     } else {
         buf.truncate(end);
     }
-}
-
-fn ensure_socket_parent_dir(socket_path: &Path) -> Result<()> {
-    let Some(parent) = socket_path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    if parent.as_os_str().as_bytes() == b"/run/down"
-        && let Some(run_dir) = parent.parent()
-        && !run_dir.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(run_dir) {
-            Ok(m) if m.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(DownError::InvalidInput(
-                    "socket grandparent is not a directory",
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(run_dir)?,
-            Err(err) => return Err(DownError::Io(err)),
-        }
-    }
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(DownError::InvalidInput(
-                    "socket parent path is not a directory",
-                ));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(parent)?;
-        }
-        Err(err) => return Err(DownError::Io(err)),
-    }
-    Ok(())
 }

@@ -2,6 +2,7 @@ config BR2_PACKAGE_DOWN_SVCMGR
 	bool "down-svcmgr"
 	depends on BR2_aarch64
 	depends on BR2_TOOLCHAIN_USES_GLIBC
+	select BR2_PACKAGE_DOWN_LOGD
 	help
 	  Core single-threaded service manager and supervisor (down-svcmgr) for DOWN OS.
 

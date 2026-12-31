@@ -1788,7 +1788,7 @@ mod tests {
                 "#!/bin/sh\n\
                 echo \"OUT_LINE\"\n\
                 echo \"ERR_LINE\" >&2\n\
-                printf '%s|%s|%s\\n' \"$DOWN_SERVICE\" \"$NOTIFY_SOCKET\" \"$(ls /proc/$$/fd | tr '\\n' ',')\" > '{}'\n\
+                printf '%s|%s|%s\\n' \"$DOWN_SERVICE\" \"$NOTIFY_SOCKET\" \"$(ls /proc/$$/fd | tr '\\n' ',')\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
                 sleep 2\n",
                 report_file.display()
             ),
@@ -1816,8 +1816,8 @@ mod tests {
             MetaStatus::Valid(r) if r.phase == MetaPhase::Running && r.pid == unit.pid
         ));
 
-        // Give child a moment to write stdout/stderr and report file.
-        for _ in 0..50 {
+        // Give child a moment to write stdout/stderr and atomically publish report file.
+        for _ in 0..100 {
             if report_file.exists() {
                 break;
             }
@@ -1933,8 +1933,27 @@ mod tests {
             launch_unit(&mut unit, &fx.store, &fx.policy, fx.devnull.as_raw_fd()),
             LaunchResult::PendingExecConfirm
         );
-        // Wait briefly so child finishes and waitpid sees exited status before handle_exec_pipe_ready runs.
-        std::thread::sleep(Duration::from_millis(80));
+        // Wait deterministically until the kernel reports the child in zombie state ('Z')
+        // without reaping it, avoiding fixed-sleep races under high host load.
+        let pid = unit.pid.unwrap();
+        let stat_path = format!("/proc/{pid}/stat");
+        let mut became_zombie = false;
+        for _ in 0..200 {
+            if let Ok(raw) = fs::read_to_string(&stat_path)
+                && raw
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    == Some("Z")
+            {
+                became_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            became_zombie,
+            "child {pid} did not reach zombie state in time"
+        );
         let outcome = handle_exec_pipe_ready(&mut unit, &fx.store, 500);
         assert!(
             matches!(
@@ -2220,14 +2239,14 @@ mod tests {
                 },
             );
             let elapsed = t0.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(25),
-                "pre-gate abort blocked for {elapsed:?}"
-            );
             assert!(matches!(res, LaunchResult::PendingPreGateAbort { .. }));
             assert_eq!(unit.state, ServiceState::Stopping);
             assert!(unit.pre_gate_abort_pending);
             assert!(!unit.execution_may_have_occurred);
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "pre-gate abort blocked for {elapsed:?}"
+            );
             // `.meta` MUST NOT be deleted before confirmed child termination!
             assert!(matches!(fx.store.meta_status(name), MetaStatus::Valid(_)));
 

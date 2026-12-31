@@ -7,7 +7,7 @@ use down_runtime::error::{DownError, Result};
 use down_runtime::event::{
     Epoll, EpollEvent, EventMask, SignalFd, SignalMaskGuard, SignalSet, signals,
 };
-use down_runtime::ipc::UnixDgramSocket;
+use down_runtime::ipc::{UnixDgramSocket, ensure_socket_parent_dir};
 use down_runtime::notify::{NotifyState, send_notify};
 
 use crate::config::LogdConfig;
@@ -15,7 +15,7 @@ use crate::protocol::{
     MAX_DATAGRAM_BYTES, MAX_FORMATTED_LINE_BYTES, current_timestamp, format_log_record,
     parse_log_datagram,
 };
-use crate::storage::{LogWriter, ensure_socket_parent_dir};
+use crate::storage::LogWriter;
 
 const TOKEN_SOCKET: u64 = 1;
 const TOKEN_SIGNAL: u64 = 2;

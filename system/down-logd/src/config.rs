@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use down_runtime::config::KeyValueConfig;
+use down_runtime::config::{ConfigOptions, KeyValueConfig};
 use down_runtime::error::{DownError, Result};
 use down_runtime::ipc::MAX_UNIX_PATH_LEN;
 
@@ -17,6 +17,7 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_BACKUP_COUNT: usize = 1;
 pub const SUPPORTED_BACKUP_COUNT: usize = 1;
 pub const MIN_MAX_FILE_BYTES: usize = 256;
+pub const MAX_CONFIG_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogdConfig {
@@ -75,7 +76,11 @@ impl LogdConfig {
             (None, None) => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
         };
 
-        match KeyValueConfig::parse_file(&path) {
+        let opts = ConfigOptions {
+            allow_duplicates: false,
+            max_bytes: MAX_CONFIG_BYTES,
+        };
+        match KeyValueConfig::parse_file_nofollow(&path, opts) {
             Ok(kv) => Self::from_key_values(&kv),
             Err(DownError::Io(ref err)) if !required && err.kind() == io::ErrorKind::NotFound => {
                 Ok(Self::default())
@@ -307,5 +312,21 @@ backup_count=1
             LogdConfig::load(Some(&missing)),
             Err(DownError::Io(_))
         ));
+
+        let real = temp_conf_path("real-sym");
+        let link = temp_conf_path("link-sym");
+        fs::write(&real, "log_file_mode=0600\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(
+            LogdConfig::load(Some(&link)),
+            Err(DownError::Io(_))
+        ));
+        fs::remove_file(&link).unwrap();
+        fs::write(&real, "#".repeat(MAX_CONFIG_BYTES + 8)).unwrap();
+        assert!(matches!(
+            LogdConfig::load(Some(&real)),
+            Err(DownError::LimitExceeded { .. })
+        ));
+        fs::remove_file(&real).unwrap();
     }
 }

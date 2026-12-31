@@ -306,14 +306,14 @@ pub fn verify_exec_file(path: &str, trusted_exec_uid: Option<u32>, do_stat: bool
         return Ok(());
     }
 
-    let meta = fs::metadata(path).map_err(|err| DownError::Config {
+    let meta = fs::symlink_metadata(path).map_err(|err| DownError::Config {
         line: 0,
         message: format!("cannot stat EXEC '{path}': {err}"),
     })?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(DownError::Config {
             line: 0,
-            message: format!("EXEC '{path}' is not a regular file"),
+            message: format!("EXEC '{path}' must be a regular non-symlink file"),
         });
     }
     let mode = meta.mode();
@@ -1262,6 +1262,14 @@ mod tests {
         // Executable with .. component or non-exec permission rejected
         let bad_exec = fx.write_service("dotdot", "SERVICE_ID=dotdot\nEXEC=/usr/../bin/true\n");
         assert!(parse_service_manifest(&bad_exec, &fx.policy()).is_err());
+
+        let sym_exec = fx.root.join("sym-exec");
+        std::os::unix::fs::symlink(&fx.exec_path, &sym_exec).unwrap();
+        let se = fx.write_service(
+            "symexec",
+            &format!("SERVICE_ID=symexec\nEXEC={}\n", sym_exec.display()),
+        );
+        assert!(parse_service_manifest(&se, &fx.policy()).is_err());
 
         let nonexec = fx.root.join("nonexec-bin");
         fs::write(&nonexec, b"data").unwrap();

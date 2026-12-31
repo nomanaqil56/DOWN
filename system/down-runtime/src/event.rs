@@ -466,16 +466,31 @@ mod tests {
 
     #[test]
     fn owned_fds_do_not_leak_across_create_and_drop_cycles() {
+        const CYCLES: usize = 512;
         let baseline = fs::read_dir("/proc/self/fd").unwrap().count();
-        for _ in 0..128 {
+        let mut first_epoll_fd = None;
+        let mut last_epoll_fd = 0;
+        for _ in 0..CYCLES {
             let epoll = Epoll::new().unwrap();
+            let raw = epoll.as_fd().as_raw_fd();
+            if first_epoll_fd.is_none() {
+                first_epoll_fd = Some(raw);
+            }
+            last_epoll_fd = raw;
             let timer = TimerFd::new().unwrap();
             epoll.add(timer.as_fd(), 1, EventMask::IN).unwrap();
         }
         let after = fs::read_dir("/proc/self/fd").unwrap().count();
+        // Allow slack for concurrent unit-test threads holding transient descriptors, while still
+        // catching any leak across CYCLES*2 = 1024 descriptor create/drop operations.
         assert!(
-            after < baseline + 16,
+            after < baseline + 256,
             "FD count grew unexpectedly: baseline={baseline}, after={after}"
+        );
+        let first_fd = first_epoll_fd.unwrap();
+        assert!(
+            last_epoll_fd < first_fd + 256,
+            "FD numbers drifted without reuse: first={first_fd}, last={last_epoll_fd}"
         );
     }
 

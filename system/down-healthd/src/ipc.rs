@@ -8,8 +8,6 @@ use down_runtime::ipc::{
     DEFAULT_MAX_MSG_BYTES, PeerCredentials, UnixSeqpacketListener, UnixSeqpacketStream,
 };
 
-use crate::sys;
-
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"DH";
 pub const PROTOCOL_VERSION: u8 = 0x01;
 pub const HEADER_BYTES: usize = 8;
@@ -124,8 +122,8 @@ pub struct HealthControlServer {
 impl HealthControlServer {
     /// Binds the health socket atomically under `socket_mode` without unlinking existing paths.
     pub fn bind(path: &Path, socket_mode: u32) -> Result<Self> {
-        let mask = (!socket_mode) & 0o777;
-        let listener = sys::with_umask(mask, || UnixSeqpacketListener::bind(path))?;
+        let listener =
+            UnixSeqpacketListener::bind_with_mode(path, MAX_IPC_CLIENTS as i32, socket_mode)?;
         Ok(Self {
             listener,
             clients: Vec::with_capacity(MAX_IPC_CLIENTS),

@@ -3,8 +3,8 @@
 - **Date**: 2026-12-31
 - **Status**: Proposed (Milestone M3.3.4A — awaiting implementation approval for M3.3.4B; BusyBox `/sbin/init` remains unchanged and active)
 - **Milestone**: M3.3.4A
-- **Related Specification**: [`docs/architecture/down-init.md`](file:///D:/DOWN/PROJECT/docs/architecture/down-init.md)
-- **Supersedes / Extends**: Extends Section 4.5 of [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md) and preserves [ADR-0002](file:///D:/DOWN/PROJECT/docs/decisions/0002-core-services-architecture.md), [ADR-0003](file:///D:/DOWN/PROJECT/docs/decisions/0003-service-manager-design.md), and [ADR-0004](file:///D:/DOWN/PROJECT/docs/decisions/0004-cgroup-v2-containment.md)
+- **Related Specification**: [`docs/architecture/down-init.md`](../architecture/down-init.md)
+- **Supersedes / Extends**: Extends Section 4.5 of [`core-services.md`](../architecture/core-services.md) and preserves [ADR-0002](0002-core-services-architecture.md), [ADR-0003](0003-service-manager-design.md), and [ADR-0004](0004-cgroup-v2-containment.md)
 
 ---
 
@@ -12,7 +12,7 @@
 
 DOWN OS currently boots Buildroot `2026.11` / Linux `6.18.7` (`aarch64` QEMU `virt`) with BusyBox `/sbin/init` (`BR2_INIT_BUSYBOX=y`) running `/etc/inittab` and `/etc/init.d/rcS` (`S15down-svcmgr`, `S20down-healthd`). Native Rust core daemons (`down-runtime`, `down-logd`, `down-svcmgr`, `down-healthd`) and Stage 1 cgroup v2 process containment are implemented and verified under BusyBox PID 1.
 
-Transitioning PID 1 to a native Rust binary (`down-init`) enables deterministic embedded/TV boot sequencing without shell startup scripts while preserving strict crash containment and rollback guarantees. Milestone M3.3.4A establishes the engineering design and constraints prior to coding in Milestone M3.3.4B.
+Transitioning PID 1 to a native Rust binary (`down-init`) enables structured embedded/TV boot sequencing without shell startup scripts while preserving strict crash containment and rollback guarantees. Milestone M3.3.4A establishes the engineering design and constraints prior to coding in Milestone M3.3.4B.
 
 ---
 
@@ -24,7 +24,7 @@ Transitioning PID 1 to a native Rust binary (`down-init`) enables deterministic 
 2. Linux PID 1 signal dispatching and unbounded `waitpid(-1, WNOHANG)` zombie reaping for both direct children and adopted orphans.
 3. Launching and supervising solely `/usr/bin/down-svcmgr` (with sliding-window restart bounds and interactive rescue shell fallback on persistent manager crash).
 4. Early boot `/dev/kmsg` logging with bounded `16 KiB` nonblocking forwarding once `/run/down/log.sock` becomes active.
-5. Clean system shutdown (`RpcOp::Shutdown` / targeted `SIGTERM`/`SIGKILL` strictly for `down-svcmgr` & tracked direct children + emergency `/sys/fs/cgroup/down/{manager,services/*}` `cgroup.kill` verified via `populated=0` and empty `cgroup.procs` -> read-only `/proc` audit `DegradedAudit` if `cgroup2` unavailable -> `sync()` + bounded `umount2()` / `MS_RDONLY` retries + explicit `EBUSY` mount diagnostics -> `reboot(2)`, with **global `kill(-1)` prohibited**).
+5. Clean system shutdown (`RpcOp::Shutdown` / targeted `SIGTERM`/`SIGKILL` strictly for `down-svcmgr` & tracked direct children + emergency `/sys/fs/cgroup/down/{manager,services/*}` `cgroup.kill` verified via `populated=0` and empty `cgroup.procs` -> read-only `/proc` audit `DegradedAudit` if `cgroup2` unavailable -> `sync()` + bounded userspace `umount2()` / `MS_RDONLY` retries + lazy non-root `MNT_DETACH` + explicit `EBUSY` mount diagnostics acknowledging kernel VFS I/O may block -> `reboot(2)`, with **global `kill(-1)` prohibited**).
 
 All service manifest parsing, DAG topological ordering, capability dropping, pinned `execveat`, `ConfinementClass` classification, `DS` v1 RPC handling, and `.meta` quarantine recovery remain exclusively in `down-svcmgr`.
 
@@ -43,7 +43,7 @@ During Stage 2 (`init=/usr/bin/down-init` QEMU testing), the Buildroot image ret
 `down-init` sits in root cgroup `/`, creates `/run/down` (`0755`) and `/run/down/state` (`0700`) safely with `O_NOFOLLOW` verification, never wipes `.meta` files across `down-svcmgr` restarts, never treats missing `MANAGED_SOCKET` paths as process-tree termination proof, and invokes `cgroup.kill` sweep over `/sys/fs/cgroup/down/services/*` strictly during explicit OS shutdown escalation after manager timeout/failure.
 
 ### Decision 6: Keep PID 1 Only Syscalls Out of Unrelated Daemons Until M3.3.4B
-POSIX/Linux syscalls absent from `down-runtime::ffi` (`mount`, `umount2`, `sync`, `reboot`, `waitpid`, `fork`, `execve`, `kill`, `sethostname`, `setsid`, `tcsetpgrp`, `umask`) will remain cleanly scoped to `down-init/src/sys.rs` (or an isolated platform helper module) during Milestone M3.3.4B, keeping `down-logd` and `down-healthd` attack surfaces unchanged.
+POSIX/Linux syscalls absent from `down-runtime::ffi` (`mount`, `umount2`, `sync`, `reboot`, `waitpid`, `fork`, `execve`, `kill`, `sethostname`, `setsid`, `tcsetpgrp`, `umask`) will remain cleanly scoped to `down-init/src/sys.rs` (or an isolated platform helper module) during Milestone M3.3.4B, keeping `down-logd` and `down-healthd` attack surfaces unchanged (runtime socket permissions already use pre-bind `fchmod` via `down-runtime` without touching process-wide `umask`).
 
 ---
 

@@ -3,7 +3,7 @@
 - **Milestone**: M3.3.4A — `down-init` (Future PID 1) Architecture and Engineering Design
 - **Status**: **Specification ONLY (NOT yet implemented)**; BusyBox `/sbin/init` remains the active PID 1 across `BR2_INIT_BUSYBOX=y` until Milestone M3.3.4B implementation and Stage 2 acceptance + recovery gates pass
 - **Primary Component**: Future `system/down-init/` (`/usr/bin/down-init`)
-- **Decision Record**: [ADR-0005](file:///D:/DOWN/PROJECT/docs/decisions/0005-down-init-architecture.md)
+- **Decision Record**: [ADR-0005](../decisions/0005-down-init-architecture.md)
 - **Baseline Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` `cortex-a53`), glibc `2.44`, Rust `1.101.0` (edition `2024`), Buildroot `2026.11` (`buildroot/down-external/`)
 
 ---
@@ -126,7 +126,7 @@ flowchart LR
 6. **Phase 5 — Service Orchestration & System Readiness Definition**
    - `down-svcmgr` orchestrates all core and platform daemons cleanly in topological order:
      - **Tier 1a**: `down-logd` (`REQUIRED=true`, binds `/run/down/log.sock`, emits `READY=1`).
-     - **Tier 1b**: `down-healthd` (`DEPENDS_ON=down-logd`, `WANTS=down-logd`, `READINESS_MODE=notify`, binds `/run/down/healthd.sock`, emits `READY=1`) — see Section 4.2 for the exact single-image coexistence contract with `/etc/init.d/S20down-healthd`.
+     - **Tier 1b**: `down-healthd` (`DEPENDS_ON=down-logd`, `READINESS_MODE=notify`, binds `/run/down/healthd.sock`, emits `READY=1`) — see Section 4.2 for the exact single-image coexistence contract with `/etc/init.d/S20down-healthd`.
      - **Tier 1c (Optional Dev/QEMU Console Unit)**: In Stage 2 QEMU testing images, interactive serial login (`/sbin/getty -L console 0 vt100`) may run as a dedicated `down-svcmgr` manifest (or `down-init` dev-profile console toggle when explicitly configured), decoupled from production TV images.
      - **Tier 2 (Future)**: `down-devd`, `down-netd`, `down-displayd`, `down-audiod`, `down-tv-ui`.
    - **System Readiness Definition (`SYSTEM_READY`)**:
@@ -142,7 +142,7 @@ flowchart LR
 
 ### 3.1 Verified Kernel `6.18.7` Signal Semantics & Rust Panic Strategy for PID 1
 
-Audited directly from Linux `6.18.7` `kernel/signal.c` (`sig_task_ignored()`, `sig_ignored()`, `force_sig_info_to_task()`) and workspace [`Cargo.toml`](file:///D:/DOWN/PROJECT/Cargo.toml):
+Audited directly from Linux `6.18.7` `kernel/signal.c` (`sig_task_ignored()`, `sig_ignored()`, `force_sig_info_to_task()`) and workspace [`Cargo.toml`](../../Cargo.toml):
 
 - **Kernel `SIGNAL_UNKILLABLE` & `SignalFd` queuing (`kernel/signal.c:113`)**: Global PID 1 drops unhandled signals whose disposition is `SIG_DFL`, **except** that signals blocked via `pthread_sigmask(SIG_BLOCK)` (`down_runtime::event::SignalMaskGuard`) remain queued cleanly into `SignalFd::new(&sigset)` even with `sa_handler == SIG_DFL`.
 - **Signal mask lifetime invariant**: PID 1 must **never** drop its `SignalMaskGuard` while blocked power/child signals can arrive (unblocking with `SIG_DFL` falls back to `SIGNAL_UNKILLABLE` silently dropping `SIGTERM`/`SIGUSR1`/`SIGUSR2`). Caught asynchronous signals remain blocked and drained exclusively through `signalfd` inside PID 1's `epoll` loop, while forked children restore an empty signal mask and `SIGPIPE=SIG_DFL` prior to `execve()`.
@@ -150,7 +150,7 @@ Audited directly from Linux `6.18.7` `kernel/signal.c` (`sig_task_ignored()`, `s
 - **Honest Rust Panic Model & Cargo Strategy**:
   1. **Recoverable operational errors vs. internal invariant violations**: Operational failures (corrupt config, failed mounts, missing `down-svcmgr`, child crashes, `EAGAIN` IPC, `EBUSY` unmounts) MUST be represented solely as explicit `Result` errors and never invoke `panic!()`. Internal invariant violations (memory/bounds/logic bugs reaching Rust's panic machinery) are an entirely separate class.
   2. **Why `std::panic::set_hook` cannot preserve PID 1**: A Rust panic hook runs only for side-effect reporting and **cannot cancel a panic**. Returning from the hook resumes either stack unwinding out of `main()` (terminating PID 1 with non-zero exit) or process abort — both of which cause kernel panic (`Attempted to kill init!`). Wrapping an entire corrupt runtime in `catch_unwind` is also unsound because partially mutated FDs/state machines during unwind cannot be relied upon safely, and `panic = "abort"` bypasses unwinding altogether.
-  3. **Exact Cargo panic strategy (`down-init`)**: Workspace [`Cargo.toml`](file:///D:/DOWN/PROJECT/Cargo.toml) defines `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) without global `panic = "abort"` so workspace unit tests remain compatible. In M3.3.4B, the PID 1 target binary (`/usr/bin/down-init`) builds with **`-C panic=abort`** (via Buildroot `down-init.mk` `RUSTFLAGS` / dedicated release configuration), eliminating unwind tables and guaranteeing deterministic abort behavior rather than undefined partial unwinds.
+  3. **Exact Cargo panic strategy (`down-init`)**: Workspace [`Cargo.toml`](../../Cargo.toml) defines `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) without global `panic = "abort"` so workspace unit tests remain compatible. In M3.3.4B, the PID 1 target binary (`/usr/bin/down-init`) builds with **`-C panic=abort`** (via Buildroot `down-init.mk` `RUSTFLAGS` / dedicated release configuration), eliminating unwind tables and guaranteeing deterministic abort behavior rather than undefined partial unwinds.
   4. **Primary prevention + bounded forensic hook**: Prevent panics statically and structurally — zero `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or unchecked slice indexing (`#![deny(clippy::unwrap_used)]`, `#![deny(clippy::expect_used)]`, `#![deny(clippy::indexing_slicing)]` in `system/down-init/`, plus checked/saturating arithmetic and bounded pre-allocated buffers). Install a minimal non-allocating `std::panic::set_hook` **strictly as best-effort forensics** to flush a stack-formatted diagnostic line directly to `/dev/kmsg` and `/dev/console` via raw `write(2)` before aborting.
   5. **Honest unrecoverability boundary**: If a genuine internal Rust invariant panic or unrecoverable synchronous memory fault (`SIGSEGV`/`SIGBUS`) still occurs in PID 1 despite static guards, an interactive rescue shell **cannot** safely recover PID 1; PID 1 terminates after flushing diagnostics and triggers a kernel panic / external reset.
 
@@ -217,7 +217,7 @@ Verified against BusyBox `1.38.0` (`init/halt.c` & `init/init.c`) and ARM64 sysr
 
 4. **`down-healthd` (`system/down-healthd/`)**:
    - Already supports `NOTIFY_SOCKET` (`READY=1`/`STOPPING=1`) via `DownHealthd::notify_ready_once()` / `run()`, serves `DH` v1 on `/run/down/healthd.sock`, and binds `/run/down/healthd.sock` via `HealthControlServer::bind` (`UnixSeqpacketListener::bind` without unlinking existing socket paths).
-   - Supervised cleanly under `down-svcmgr` using `/etc/down/services/down-healthd.service` (`DEPENDS_ON=down-logd`, `WANTS=down-logd`) per the unified coexistence contract in Section 4.2.
+   - Supervised cleanly under `down-svcmgr` using `/etc/down/services/down-healthd.service` (`DEPENDS_ON=down-logd`) per the unified coexistence contract in Section 4.2.
 
 ### 4.2 Resolved `down-healthd` Single-Image Coexistence Contract (`BusyBox` vs `down-init`)
 
@@ -225,14 +225,15 @@ A single build artifact (`/etc/down/services/down-healthd.service` + guarded `/e
 
 1. **Manifest Contract (`/etc/down/services/down-healthd.service`)**:
    - `SERVICE_ID=down-healthd`, `EXEC=/usr/bin/down-healthd`, `ARGUMENTS=--config /etc/down/healthd.conf`
-   - `DEPENDS_ON=down-logd`, `WANTS=down-logd`, `READINESS_MODE=notify`, `REQUIRED=false`
+   - `DEPENDS_ON=down-logd`, `READINESS_MODE=notify`, `REQUIRED=false`
    - `USER=root`, `GROUP=root`, `MANAGED_SOCKET=/run/down/healthd.sock` (running as `root` today because `down-svcmgr`'s `/run/down/svcmgr.sock` uses mode `0600` `root:root` and `down-healthd` reads root-owned `/proc/<pid>/smaps_rollup`; classified `CooperativeRoot` under M3.3.3D).
 2. **How `down-init` starts `down-healthd`**:
    - `down-init` launches only `/usr/bin/down-svcmgr` (`/etc/down/services`); `/etc/inittab` and `/etc/init.d/S20down-healthd` never run.
    - `down-svcmgr` satisfies `DEPENDS_ON=down-logd` (`Ready`), places `down-healthd` inside `/sys/fs/cgroup/down/services/down-healthd`, passes `NOTIFY_SOCKET=/run/down/notify.sock`, and tracks `READY=1`.
 3. **How BusyBox starts `down-healthd`**:
-   - Under BusyBox `/sbin/init`, `/etc/init.d/S15down-svcmgr` launches `/usr/bin/down-svcmgr`, which already discovers `down-healthd.service` and launches `down-healthd`.
-   - `/etc/init.d/S20down-healthd` remains at `0755 root:root` (preserving `verify-milestone-3.3.3A.sh` script structure), but **delegates** lifecycle cleanly to `down-svcmgr` whenever `/etc/down/services/down-healthd.service` is registered (`down-svcmgr ctl status down-healthd` returns `OK=1`) instead of invoking `start-stop-daemon` directly. Standalone `start-stop-daemon` launch runs **only** when `down-svcmgr` explicitly reports `ERROR=unknown_service` or `down-svcmgr` itself is absent.
+   - In the **current Stage 0** BusyBox image, `/etc/down/services/down-healthd.service` is not yet deployed and `/etc/init.d/S20down-healthd` starts `down-healthd` standalone via `start-stop-daemon`.
+   - Once **Stage 1 (Milestone M3.3.4B)** deploys `/etc/down/services/down-healthd.service` alongside the updated `S20down-healthd` delegation guard, `/etc/init.d/S15down-svcmgr` launches `/usr/bin/down-svcmgr`, which discovers `down-healthd.service` and launches `down-healthd`.
+   - `/etc/init.d/S20down-healthd` remains at `0755 root:root` (preserving `verify-milestone-3.3.3A.sh` script structure), but in Stage 1+ **delegates** lifecycle cleanly to `down-svcmgr` whenever `/etc/down/services/down-healthd.service` is registered (`down-svcmgr ctl status down-healthd` returns `OK=1`) instead of invoking `start-stop-daemon` directly. Standalone `start-stop-daemon` launch runs **only** when `down-svcmgr` explicitly reports `ERROR=unknown_service` or `down-svcmgr` itself is absent.
 4. **Duplicate Startup Prevention**:
    - **Primary guard**: Single-instance `/run/down/svcmgr.lock` + single `SERVICE_ID=down-healthd` unit inside `down-svcmgr`.
    - **Script guard (`S20down-healthd start`)**: Queries `/usr/bin/down-svcmgr ctl status down-healthd` (waiting briefly up to a bounded 3s window if `down-svcmgr.sock` is still initializing right after `S15down-svcmgr`). If `down-healthd` exists in **any** `down-svcmgr` state (`Queued`, `Starting`, `Running`, `Ready`, `Stopped`, `Failed`, `Restarting`, `Quarantined`, `Inactive`, `Rejected`), `S20down-healthd` **never** invokes `start-stop-daemon --start` and does not create `/var/run/down-healthd.pid`.
@@ -257,7 +258,7 @@ A single build artifact (`/etc/down/services/down-healthd.service` + guarded `/e
 1. **Standard BusyBox / POSIX PID 1 signals**: `/sbin/poweroff` -> `SIGUSR2`, `/sbin/reboot` -> `SIGTERM`, `/sbin/halt` -> `SIGUSR1`, Ctrl-Alt-Del -> `SIGINT`. Requires zero wrapper breakage for existing BusyBox/shell admin tools.
 2. **Optional authenticated IPC socket (`/run/down/init.sock`)**: Small `SOCK_SEQPACKET` listener (`0600` `root:root`, `SO_PEERCRED` requiring `cred.uid == 0`), accepting minimal bounded request (`POWEROFF`, `REBOOT`, `HALT`, `STATUS`) for a future `down-init ctl <cmd>` CLI so Stage 3 images don't rely strictly on BusyBox `halt` applets. Socket creation failure is non-fatal (signals remain authoritative).
 
-### 5.2 Deterministic Shutdown State Machine
+### 5.2 Shutdown State Machine (Bounded Userspace Timers & Honest Kernel I/O Limits)
 
 ```mermaid
 stateDiagram-v2
@@ -275,7 +276,7 @@ stateDiagram-v2
     EmergencyCgroupSweep --> DegradedAudit : cgroup.procs still non-empty OR cgroup2 unavailable
     EmergencyCgroupSweep --> SyncAndUmount : cgroup2 populated=0 AND cgroup.procs empty
     DegradedAudit --> SyncAndUmount : remaining /proc PIDs logged (no global kill)
-    SyncAndUmount --> KernelReboot : sync() + bounded umount2/MS_RDONLY (+ EBUSY degraded report if blocked)
+    SyncAndUmount --> KernelReboot : sync() + bounded umount2/MS_RDONLY retry budget (+ EBUSY report; kernel I/O may block)
     KernelReboot --> IdleHalt : reboot(2) executed or fallback pause loop
 ```
 
@@ -299,18 +300,19 @@ Exact sequence executed during shutdown:
      - Complete graceful `down-svcmgr` shutdown (plus targeted `SIGTERM` -> `SIGKILL` on `svcmgr_pid` if timed out), terminate all explicitly tracked direct children (`rescue_pid`), and run `waitpid(-1, WNOHANG)` to reap every exited child/adopted orphan.
      - Perform a **read-only `/proc` audit** (enumerating non-kernel `pid > 1` userland processes without kernel threads): report remaining unowned/external PIDs and incomplete cleanup status explicitly (`[SHUTDOWN_CGROUP_UNAVAILABLE_PROCESSES_REMAIN]`) to `/dev/kmsg` and `/dev/console`.
      - **Never send `kill(-1)` or signal unowned external processes**, and **never claim complete process-tree termination** when cgroup containment could not prove it.
-     - Proceed deterministically under this bounded degraded-shutdown policy directly to `SyncAndUmount` and `KernelReboot` so operator-requested power transitions remain bounded.
-5. **Filesystem flush, deterministic `EBUSY` handling & unmount (`SyncAndUmount`)**:
-   - Call `sync()` to flush dirty buffers.
-   - Snapshot `/proc/mounts` into bounded memory before unmounting virtual filesystems.
-   - Walk non-root mountpoints in strict reverse mount order (e.g., `/dev/pts`, `/dev/shm`, `/tmp`, `/run`, `/sys/fs/cgroup`, `/sys`, skipping `/` and keeping `/dev` devtmpfs safe, unmounting `/proc` only after snapshot parsing completes) and call `umount2(target, 0)`.
-   - Attempt `mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL)`.
-   - **Deterministic `EBUSY` recovery (zero unrelated termination)**:
+     - Proceed under this bounded userspace degraded-shutdown policy directly to `SyncAndUmount` and `KernelReboot` without signaling unowned external processes.
+5. **Filesystem flush, bounded `EBUSY` retry handling & unmount (`SyncAndUmount`)**:
+   - **Honest kernel blocking scope**: Userspace wait/escalation timers (`SHUTDOWN_RPC_TIMEOUT_MS`, `SHUTDOWN_CGROUP_DRAIN_TIMEOUT_MS`, `SHUTDOWN_MOUNT_RETRY_COUNT` sleeps) are bounded, whereas Linux kernel VFS and block I/O calls (`sync()`, `umount2()`, and `mount(..., MS_REMOUNT | MS_RDONLY, ...)`) execute synchronously inside the kernel and can block indefinitely on stalled storage devices. `down-init` therefore bounds userspace retry budgets rather than promising wall-clock guarantees across kernel I/O stalls.
+   - Snapshot `/proc/mounts` into bounded memory while keeping `/proc` mounted throughout non-root unmount and `EBUSY` diagnostic inspection (unmounting `/proc` strictly last before `/` read-only remount, or leaving `/proc` unmounted only once `/proc/<pid>` diagnostics are no longer needed).
+   - Flush dirty filesystem caches via `sync()`.
+   - Walk non-root mountpoints in strict reverse mount order (e.g., `/dev/pts`, `/dev/shm`, `/tmp`, `/run`, `/sys/fs/cgroup`, `/sys`, skipping `/`, `/dev`, and deferring `/proc` to the final virtual unmount) and call `umount2(target, 0)`.
+   - Unmount `/proc` last (`umount2("/proc", 0)` — or keep `/proc` available during retry cycles below if needed, then unmount once retries settle), then attempt `mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL)`. Note that `mount(MS_REMOUNT | MS_RDONLY)` invokes kernel `sync_filesystem()` and returns `EBUSY` whenever open writable files or unlinked-open descriptors remain (and can block on underlying I/O).
+   - **Bounded `EBUSY` recovery (zero unrelated termination)**:
      1. Log the exact blocked mountpoint (`target` or `/`) and `EBUSY` to `/dev/console` and `/dev/kmsg`.
-     2. Collect available read-only diagnostics from `/proc/mounts` and `/proc/<pid>` (if `/proc` remains mounted) strictly for reporting — **never** infer that all userland processes are responsible for the `EBUSY` mount and **never** signal unrelated processes.
-     3. Retry within explicit bounds (`SHUTDOWN_MOUNT_RETRY_COUNT`, default `2`, spaced by `250 ms` via `TimerFd`): reap any exited zombies, execute `sync()`, and retry `umount2(target, 0)` (or `MS_REMOUNT | MS_RDONLY`).
-     4. If a **non-root** mountpoint remains `EBUSY` after bounded retries, invoke `umount2(target, MNT_DETACH)` once and log `[UMOUNT_EBUSY_DETACHED]` explicitly on `/dev/console`.
-     5. If **`/` read-only remount** remains `EBUSY` after bounded retries, execute one final blocking `sync()`, log `[ROOTFS_REMOUNT_RO_EBUSY_DEGRADED]` naming `/` and diagnostic mount/process context on `/dev/console`, and continue cleanly to `KernelReboot` without hanging shutdown or terminating unowned processes.
+     2. Collect available read-only diagnostics from `/proc/mounts` and `/proc/<pid>` (while `/proc` remains mounted) strictly for reporting — **never** infer that all userland processes are responsible for the `EBUSY` mount and **never** signal unrelated processes.
+     3. Retry within explicit userspace bounds (`SHUTDOWN_MOUNT_RETRY_COUNT`, default `2`, spaced by `250 ms` via `TimerFd`): reap any exited zombies, retry `umount2(target, 0)` (or `MS_REMOUNT | MS_RDONLY`), and then unmount `/proc` if still mounted.
+     4. If a **non-root** mountpoint remains `EBUSY` after bounded retries, invoke `umount2(target, MNT_DETACH)` once and log `[UMOUNT_EBUSY_DETACHED]` explicitly on `/dev/console`. (`MNT_DETACH` performs a **lazy** detach removing the mountpoint from namespace visibility while kernel teardown/buffer release finishes asynchronously only after open descriptors close — it does not force instant physical flush or terminate holders.)
+     5. If **`/` read-only remount** remains `EBUSY` after bounded retries, execute one final blocking `sync()`, log `[ROOTFS_REMOUNT_RO_EBUSY_DEGRADED]` naming `/` and diagnostic mount/process context on `/dev/console`, and continue cleanly to `KernelReboot` without terminating unowned processes.
 6. **System call `reboot(2)` (`KernelReboot` -> `IdleHalt`)**:
    - Map target using exact verified `<linux/reboot.h>` magics (`LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC`, `LINUX_REBOOT_CMD_RESTART = 0x01234567`, `LINUX_REBOOT_CMD_HALT = 0xCDEF0123`).
    - If `reboot(2)` ever returns (e.g., container without `CAP_SYS_BOOT`), report the error to `/dev/console` and stay inside an idle `epoll_wait(-1)` / `pause()` loop (`IdleHalt`) — **never return from PID 1**.
@@ -332,7 +334,7 @@ Exact sequence executed during shutdown:
 
 Every failure path preserves PID 1 execution (**never returns from `main()`**), separating recoverable errors (handled cleanly via `Result` and state transitions) from truly unrecoverable internal faults:
 
-| Failure / Anomaly Category | Classification | Detection Mechanism | Deterministic PID 1 State Transition & Action | Exit / Recovery Honest Boundary |
+| Failure / Anomaly Category | Classification | Detection Mechanism | PID 1 State Transition & Action | Exit / Recovery Honest Boundary |
 | :--- | :--- | :--- | :--- | :--- |
 | **Recoverable syscall errors** (`EINTR`, `EAGAIN`, `ECHILD`, expected `mount` `EBUSY`) | **Recoverable** | Returned `Err(io::Error)` / `DownError` | Retry immediately on `EINTR`; return cleanly to `epoll_wait` on `EAGAIN`; break drain loop on `ECHILD`; verify `fstatfs` target type on `mount` `EBUSY`. | Handled inline; zero state loss. |
 | **Invalid or missing `/etc/down/init.conf` / `/etc/hostname`** | **Recoverable (degraded)** | `KeyValueConfig::parse_file_nofollow` / `<= 8 KiB` / bounds / symlink failure | Log exact cause to `/dev/kmsg` & `/dev/console`; load safe compiled defaults (`hostname = "down-os"`); continue normal boot. | Safe — zero service disruption. |
@@ -344,7 +346,7 @@ Every failure path preserves PID 1 execution (**never returns from `main()`**), 
 | **Rescue-shell failure (`/bin/sh` missing/crashes or `RESCUE_SHELL=disabled`)** | **Terminal Degraded Hold** | `exec` failure, immediate exit, or `RESCUE_SHELL=disabled` | If `disabled`, enter `FaultParked` immediately. If shell fails exec or exits `< 1000 ms` consecutively (`>= 2` times), **do not tight-loop respawn**: transition cleanly to `FaultParked` (`epoll_wait(-1)` with `0%` CPU, continuing `SIGCHLD` orphan reaping and shutdown signal dispatch). Never return from `main()`. | Safe — prevents CPU storm and kernel panic. |
 | **Unexpected signal / child-process states** (`WIFSTOPPED`, unknown orphan PID, stray `SIGHUP`/`SIGQUIT`, duplicate shutdown signal) | **Recoverable** | `signalfd` dispatch & `waitpid(-1, WNOHANG)` status decode | Log warning if `svcmgr_pid` unexpectedly receives `WIFSTOPPED` without treating stop as exit; reap unknown/adopted child exits cleanly (`adopted_reaped_count += 1`); ignore duplicate shutdown signals once `DrainingSvcmgr` active; ignore stray `SIGHUP`/`SIGQUIT`. | Zero `<defunct>` zombies; zero spurious reboots. |
 | **`down-logd` down / saturated, or `down-healthd` failed** | **Recoverable (Degraded)** | `probe_connect()`, `EAGAIN`, or `DS` v1 `LIST` check | Drop/drop-oldest from PID 1 `16 KiB` pre-logd ring on overflow and keep writing `/dev/kmsg`; leave `down-logd` / `down-healthd` restarts strictly to `down-svcmgr`. | PID 1 never blocks. |
-| **`down-svcmgr` hangs on shutdown, `cgroup2` unavailable, or `umount2`/`MS_RDONLY` `EBUSY`** | **Degraded Shutdown Step** | `TimerFd` `SHUTDOWN_RPC_TIMEOUT_MS` / `DisabledFallbackPhase1` / `EBUSY` | Targeted `kill(svcmgr_pid, SIGKILL)` + tracked direct children (`rescue_pid`) + DOWN `/sys/fs/cgroup/down/*` `cgroup.kill` (`populated=0`, empty `cgroup.procs`); if `cgroup2` unavailable, read-only `/proc` audit logs remaining external PIDs without signaling them; for `EBUSY`, log mountpoint + `/proc` diagnostics without blaming/killing unrelated processes, retry `sync()` cleanly within `SHUTDOWN_MOUNT_RETRY_COUNT`, use `MNT_DETACH` only on non-root mounts, and proceed to `reboot(2)`. | Deterministic bounded poweroff; zero global `kill(-1)`. |
+| **`down-svcmgr` hangs on shutdown, `cgroup2` unavailable, or `umount2`/`MS_RDONLY` `EBUSY`** | **Degraded Shutdown Step** | `TimerFd` `SHUTDOWN_RPC_TIMEOUT_MS` / `DisabledFallbackPhase1` / `EBUSY` | Targeted `kill(svcmgr_pid, SIGKILL)` + tracked direct children (`rescue_pid`) + DOWN `/sys/fs/cgroup/down/*` `cgroup.kill` (`populated=0`, empty `cgroup.procs`); if `cgroup2` unavailable, read-only `/proc` audit logs remaining external PIDs without signaling them; for `EBUSY`, log mountpoint + `/proc` diagnostics while `/proc` is mounted without blaming/killing unrelated processes, retry `umount2`/`MS_REMOUNT` within `SHUTDOWN_MOUNT_RETRY_COUNT`, call `MNT_DETACH` only for lazy non-root detach, execute final `sync()`, and proceed to `reboot(2)`. | Bounded userspace escalation (kernel `sync()`/`umount2()`/`MS_REMOUNT` I/O may block); zero global `kill(-1)`. |
 | **Internal invariant violation / Rust `panic!()` / `SIGSEGV`/`SIGBUS`/`SIGILL`** | **UNRECOVERABLE** | Rust `panic_hook` (`-C panic=abort`) or kernel `force_sig_info_to_task` | Best-effort raw `write(2)` forensic trace to `/dev/kmsg` and `/dev/console` inside non-allocating hook, immediately followed by process abort -> kernel `Attempted to kill init!`. | **Unrecoverable limitation**: panic hook cannot cancel panic or launch rescue shell reliably after state corruption; prevented statically before compile. |
 
 ### 6.3 Rescue Shell & `FaultParked` Lifecycle
@@ -461,7 +463,7 @@ Executed inside `qemu-system-aarch64` (`Linux 6.18.7`, `cortex-a53`) on disposab
 
 ## 11. Staged Migration Plan (Preserving BusyBox PID 1)
 
-This refines the four-stage safety strategy established in [`core-services.md`](file:///D:/DOWN/PROJECT/docs/architecture/core-services.md#L107-L130):
+This refines the four-stage safety strategy established in [`core-services.md`](core-services.md#L107-L130):
 
 1. **Stage 0 — Baseline Approved (Current State)**: BusyBox `/sbin/init` (`BR2_INIT_BUSYBOX=y`), `/etc/inittab`, `/etc/init.d/rcS` (`S15down-svcmgr`, `S20down-healthd`, etc.) remain completely untouched and default.
 2. **Stage 1 — `down-init` Buildroot Package Coexistence (M3.3.4B)**:
@@ -469,7 +471,7 @@ This refines the four-stage safety strategy established in [`core-services.md`](
    - `/sbin/init` **remains** `../bin/busybox` (`BR2_INIT_BUSYBOX=y` untouched).
    - Deploy `/etc/down/services/down-healthd.service` (`DEPENDS_ON=down-logd`, `CooperativeRoot` while `/run/down/svcmgr.sock` stays `0600 root:root`) alongside the updated `S20down-healthd` ownership-verified delegation guard so both BusyBox boot and `down-init` boot run zero duplicate `down-healthd` instances on the same image.
 3. **Stage 2 — Isolated QEMU Boot Override & Dual-Boot Recovery Gate (M3.3.4B)**:
-   - Run all Tier 2 QEMU tests (`Q1`–`Q9`) using explicit QEMU kernel command-line override (`-append "... init=/usr/bin/down-init"`).
+   - Run all Tier 2 QEMU tests (`Q1`–`Q11`) using explicit QEMU kernel command-line override (`-append "... init=/usr/bin/down-init"`).
    - **Mandatory exit gate**: Immediately re-boot the **identical** rootfs image **without** `init=/usr/bin/down-init` and verify clean BusyBox PID 1 startup, root console, zero duplicate services, and clean shutdown.
 4. **Stage 3 — Dedicated Opt-In `/sbin/init` Switch (Future Post-Gate Decision)**:
    - Only after independent review approves Stage 2 evidence may an explicit Buildroot configuration/post-build toggle symlink `/sbin/init -> ../usr/bin/down-init`, while retaining BusyBox `/bin/busybox` and `/etc/inittab` rollback capability in the repo.

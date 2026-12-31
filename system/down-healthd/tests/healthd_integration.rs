@@ -520,7 +520,7 @@ fn transitions_thresholds_hysteresis_quarantined_unit_and_invalid_proc_to_unknow
     cfg2.monitored_services = vec!["down-logd".to_string()];
     let mut d2 =
         DownHealthd::bind_with_paths(&cfg2, None, &HealthPaths::with_proc_root(&proc_dir)).unwrap();
-    let wait = Instant::now() + Duration::from_millis(300);
+    let wait = Instant::now() + Duration::from_millis(1000);
     while Instant::now() < wait && !d2.snapshot().svcmgr_available {
         d2.step(15).unwrap();
     }

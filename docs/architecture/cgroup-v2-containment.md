@@ -1,12 +1,11 @@
 # DOWN OS Cgroup v2 Process Containment — Architecture and Engineering Specification
 
-- **Milestone**: 3.3.3C — Cgroup v2 Process Containment Architecture & Engineering Specification
-- **Status**: **Approved Design Specification (DEFERRED IMPLEMENTATION — Not yet implemented in Rust, Buildroot, `/etc/fstab`, or kernel config)**
-- **Approved Code Baseline**: `2acb085db7ead6993a1ea277af3e1fc28454b2e3` (`main`, Milestone 3.3.3B + post-error storage accounting fix)
+- **Milestone**: 3.3.3C / 3.3.3D — Cgroup v2 Process Containment Architecture, Specification & Stage 1 Implementation
+- **Status**: **Stage 1 Implemented in Milestone 3.3.3D; Stage 2/3 resource controller limits (`memory.max`, `cpu.max`) remain deferred**
 - **Target Platform**: Linux `6.18.7` (`aarch64` QEMU `virt`), Buildroot `2026.11`, glibc `2.44`, Rust `1.101.0` (`edition = "2024"`), BusyBox `/sbin/init` PID 1
-- **Decision Record**: [ADR-0004](file:///D:/DOWN/PROJECT/docs/decisions/0004-cgroup-v2-containment.md)
+- **Decision Record**: [ADR-0004](../decisions/0004-cgroup-v2-containment.md)
 
-> **Implementation Boundary Notice**: Everything in Sections 2 through 10 below defines the target architecture for a future implementation milestone (Milestone 3.3.3D). **Currently implemented production behavior** remains strictly Phase 1 supervision (`fork`+`execve`, `gate_pipe`, `setpgid`, direct-child `PR_SET_PDEATHSIG`, `PR_SET_CHILD_SUBREAPER`, `pidfd`, `/run/down/state/*.meta`, and fail-closed post-`execve()` quarantine in [`system/down-svcmgr/`](file:///D:/DOWN/PROJECT/system/down-svcmgr/README.md)), with `/sys/fs/cgroup` unmounted and BusyBox `/sbin/init` preserved as PID 1.
+> **Implementation Status Note**: Stage 1 process-tree containment (`cgroup.rs`, `sys.rs`, capability/privilege/`PR_SET_NO_NEW_PRIVS` + executable xattr verification, 4-class `ConfinementClass`, `/etc/fstab` `cgroup2` mount, `cgroup.kill`, `cgroup.events` `EPOLLPRI`, and Phase 1 quarantine fallback when `cgroup2` is unavailable) is now implemented in [`system/down-svcmgr/`](../../system/down-svcmgr/README.md). Stage 2/3 resource controller limits (`memory.max` / `cpu.max`) and non-root migration of `down-logd`/`down-healthd` remain future milestones.
 
 ---
 
@@ -18,8 +17,8 @@ Before specifying userspace behavior, the actual Buildroot configuration, compil
 
 - Kernel configuration source: `buildroot/source/board/qemu/aarch64-virt/linux.config` and generated `/home/down/DOWN-BUILDS/qemu-aarch64/build/linux-6.18.7/.config`
 - Kernel `6.18.7` cgroup v2 source: `/home/down/DOWN-BUILDS/qemu-aarch64/build/linux-6.18.7/kernel/cgroup/cgroup.c` and `fs/kernfs/file.c`
-- Buildroot configuration: [`buildroot/down-external/configs/down_qemu_aarch64_defconfig`](file:///D:/DOWN/PROJECT/buildroot/down-external/configs/down_qemu_aarch64_defconfig) and `/home/down/DOWN-BUILDS/qemu-aarch64/.config`
-- Rootfs boot configuration: target `/etc/fstab`, `/etc/inittab`, `/etc/init.d/rcS`, `/etc/init.d/rcK`, [`S15down-svcmgr`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr), [`S20down-healthd`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/init.d/S20down-healthd), `/etc/passwd`, `/etc/group`, and [`down-logd.service`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service)
+- Buildroot configuration: [`buildroot/down-external/configs/down_qemu_aarch64_defconfig`](../../buildroot/down-external/configs/down_qemu_aarch64_defconfig) and `/home/down/DOWN-BUILDS/qemu-aarch64/.config`
+- Rootfs boot configuration: target `/etc/fstab`, `/etc/inittab`, `/etc/init.d/rcS`, `/etc/init.d/rcK`, [`S15down-svcmgr`](../../buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/init.d/S15down-svcmgr), [`S20down-healthd`](../../buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/init.d/S20down-healthd), `/etc/passwd`, `/etc/group`, and [`down-logd.service`](../../buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service)
 
 ### 1.2 Kernel Configuration & Source Findings (`Linux 6.18.7`)
 
@@ -84,7 +83,7 @@ Before specifying userspace behavior, the actual Buildroot configuration, compil
 
 ## 3. Exact Pre-Exec Process Placement (`fork` + `execve` + `gate_pipe`)
 
-Cgroup attachment integrates directly into the existing two-phase launch protocol in [`system/down-svcmgr/src/process.rs`](file:///D:/DOWN/PROJECT/system/down-svcmgr/src/process.rs) without allowing any service executable to execute before confirmed cgroup containment and `.meta` durability, and without blocking the manager's `epoll_wait()` loop.
+Cgroup attachment integrates directly into the existing two-phase launch protocol in [`system/down-svcmgr/src/process.rs`](../../system/down-svcmgr/src/process.rs) without allowing any service executable to execute before confirmed cgroup containment and `.meta` durability, and without blocking the manager's `epoll_wait()` loop.
 
 ### 3.1 Mandatory 10-Step Launch Ordering
 
@@ -216,11 +215,11 @@ A service qualifies as **`VerifiedConfined`** (the **sole** classification enabl
 | Security Class | `.meta` Token (`CONFINEMENT_CLASS`) | `anti_escape` | Exact Verification Requirements | Post-`execve()` Socket Reclamation & Auto-Restart Eligible (Once `TreeTerminatedVerified`)? |
 | :--- | :--- | :--- | :--- | :--- |
 | **A. `VerifiedConfined`** | `verified_confined` | **`true`** | **ALL** Section 4.3 invariants verified (`CONTAINED=1`, `# CONFIG_USER_NS is not set`, `uid != 0`, `gid != 0`, no group `0`, `/sys/fs/cgroup` `root:root` `(mode & 0o022)==0`, pinned `exec_fd` regular + no `SUID`/`SGID`/`security.capability`, `PR_SET_NO_NEW_PRIVS=1`, `CapEff=Prm=Inh=Amb=Bnd=0` verified by both child and parent `/proc/<pid>/status` pre-`'G'`, clean FD sanitize, `CONFINEMENT_CLASS=verified_confined` intact in `.meta`). | **Yes** *(strictly after M3.3.3D passes all 5 `TreeTerminatedVerified` gates + QEMU acceptance)* |
-| **B. `CooperativeRoot`** | `cooperative_root` | **`false`** | `USER=root` (`uid == 0`, `gid == 0`, or root group) placed in `/down/services/<id>/` without verified full capability/mount isolation (e.g., [`down-logd.service`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service)). Catches accidental `setsid()` orphans for cooperative code, **but** retained `CAP_DAC_OVERRIDE`/`CAP_SYS_ADMIN` can escape ancestor `cgroup.procs`. | **NO** — fail closed to `Quarantined` (`[ROOT_CONTAINMENT_UNSANDBOXED]`), retaining `.meta` and any `MANAGED_SOCKET` |
+| **B. `CooperativeRoot`** | `cooperative_root` | **`false`** | `USER=root` (`uid == 0`, `gid == 0`, or root group) placed in `/down/services/<id>/` without verified full capability/mount isolation (e.g., [`down-logd.service`](../../buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service)). Catches accidental `setsid()` orphans for cooperative code, **but** retained `CAP_DAC_OVERRIDE`/`CAP_SYS_ADMIN` can escape ancestor `cgroup.procs`. | **NO** — fail closed to `Quarantined` (`[ROOT_CONTAINMENT_UNSANDBOXED]`), retaining `.meta` and any `MANAGED_SOCKET` |
 | **C. `UnverifiedNonRoot`** | `unverified_nonroot` | **`false`** | `uid != 0` service where **ANY** Section 4.3 property failed verification or is unverified: `security.capability` or `S_ISUID`/`S_ISGID` on `EXEC`, unverified/non-zero capability bit in `Eff`/`Prm`/`Inh`/`Amb`/`Bnd`, `NO_NEW_PRIVS != 1`, group `0` or writable cgroup dir, missing/corrupt persisted security metadata after restart, or non-confining manifest opt-out. Never silently upgraded from UID alone! | **NO** — identical conservative policy to `CooperativeRoot`: retain `.meta` & sockets, transition to `Quarantined` (`[UNVERIFIED_NONROOT_SECURITY]`) |
 | **D. `Uncontained`** | `uncontained` | **`false`** | Cgroup v2 unmounted (`DisabledFallbackPhase1`), pre-`'G'` placement or readback verification failed, cgroup lost mid-run (`MISSING_CGROUP`), `D`-state/timeout/`rmdir` `-EBUSY`, or corrupt `.meta`. | **NO** — strict Phase 1 `Quarantined` (`[PROCESS_TREE_UNVERIFIED_PHASE1]`) preserving `.meta` & sockets |
 
-> **Current Daemons Honest Boundary**: [`down-logd.service`](file:///D:/DOWN/PROJECT/buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service) currently runs as `USER=root` (`CooperativeRoot`) and therefore **does not** qualify for unattended `MANAGED_SOCKET` reclamation until migrated off `uid=0` (e.g. a dedicated `_down-logd` account passing all Section 4.3 checks into `VerifiedConfined`). All future unprivileged daemons (`down-netd`, `down-inputd`, `down-displayd`, `down-audiod`, `down-mediad`, `down-tv-ui`) MUST satisfy every Section 4.3 check to earn `VerifiedConfined`.
+> **Current Daemons Honest Boundary**: [`down-logd.service`](../../buildroot/down-external/board/qemu-aarch64/rootfs-overlay/etc/down/services/down-logd.service) currently runs as `USER=root` (`CooperativeRoot`) and therefore **does not** qualify for unattended `MANAGED_SOCKET` reclamation until migrated off `uid=0` (e.g. a dedicated `_down-logd` account passing all Section 4.3 checks into `VerifiedConfined`). All future unprivileged daemons (`down-netd`, `down-inputd`, `down-displayd`, `down-audiod`, `down-mediad`, `down-tv-ui`) MUST satisfy every Section 4.3 check to earn `VerifiedConfined`.
 
 ---
 

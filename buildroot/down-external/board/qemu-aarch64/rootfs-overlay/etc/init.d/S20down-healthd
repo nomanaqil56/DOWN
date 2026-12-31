@@ -46,8 +46,13 @@ start() {
 		sleep 0.1
 		i=$((i + 1))
 	done
-	echo "OK (async)"
-	return 0
+	if start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+		echo "OK (async)"
+		return 0
+	fi
+	rm -f "$PIDFILE"
+	echo "FAIL"
+	return 1
 }
 
 stop() {
@@ -59,17 +64,23 @@ stop() {
 	start-stop-daemon --stop --pidfile "$PIDFILE" --exec "$BIN"
 	status=$?
 	if [ "$status" -ne 0 ]; then
-		rm -f "$PIDFILE"
+		if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+			rm -f "$PIDFILE"
+		fi
 		echo "FAIL"
 		return "$status"
 	fi
 	i=0
-	while start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN"; do
+	while start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
 		sleep 0.1
 		i=$((i + 1))
 		if [ "$i" -ge 50 ]; then
 			start-stop-daemon --stop --signal KILL --pidfile "$PIDFILE" --exec "$BIN" >/dev/null 2>&1 || true
-			sleep 0.1
+			j=0
+			while [ "$j" -lt 10 ] && start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
+				sleep 0.1
+				j=$((j + 1))
+			done
 			break
 		fi
 	done
@@ -77,8 +88,12 @@ stop() {
 	if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
 		DEAD=1
 	fi
+	if [ "$DEAD" != "1" ]; then
+		echo "FAIL"
+		return 1
+	fi
 	rm -f "$PIDFILE"
-	if [ "$DEAD" = "1" ] && [ -S "$HEALTHD_SOCK" ]; then
+	if [ -S "$HEALTHD_SOCK" ]; then
 		rm -f "$HEALTHD_SOCK"
 	fi
 	echo "OK"

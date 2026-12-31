@@ -7,8 +7,6 @@ use down_runtime::ipc::{
     DEFAULT_MAX_MSG_BYTES, PeerCredentials, UnixSeqpacketListener, UnixSeqpacketStream,
 };
 
-use crate::sys;
-
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"DS";
 pub const PROTOCOL_VERSION: u8 = 0x01;
 pub const HEADER_BYTES: usize = 8;
@@ -129,9 +127,9 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Binds `/run/down/svcmgr.sock` safely with `0600` atomic permissions via `umask`.
+    /// Binds `/run/down/svcmgr.sock` safely with `0600` permissions without mutating `umask`.
     pub fn bind(path: &Path, require_uid: Option<u32>) -> Result<Self> {
-        let listener = sys::with_umask(0o177, || UnixSeqpacketListener::bind(path))?;
+        let listener = UnixSeqpacketListener::bind_with_mode(path, 16, 0o600)?;
         Ok(Self {
             listener,
             clients: Vec::with_capacity(MAX_IPC_CLIENTS),
@@ -275,6 +273,7 @@ impl ControlServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

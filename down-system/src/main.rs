@@ -1,7 +1,7 @@
 use down_runtime::sysinfo::{
-    MemInfo, format_memory_kb, format_os_identity, format_os_release, format_uptime,
-    parse_uptime_seconds, read_cpu_summary, read_hostname, read_kernel_version, read_machine_model,
-    read_meminfo, read_os_release,
+    format_memory_kb, format_os_identity, format_os_release, format_uptime, parse_uptime_seconds,
+    read_cpu_summary, read_hostname, read_kernel_version, read_machine_model, read_meminfo,
+    read_os_release,
 };
 
 fn main() {
@@ -11,7 +11,7 @@ fn main() {
     let cpu_model = read_cpu_summary();
     let machine_model = read_machine_model();
 
-    let meminfo = read_meminfo().unwrap_or(MemInfo::default());
+    let meminfo = read_meminfo().unwrap_or_default();
     let uptime_raw = std::fs::read_to_string("/proc/uptime").ok();
     let uptime_secs = uptime_raw.as_deref().and_then(parse_uptime_seconds);
     let os_release = read_os_release();

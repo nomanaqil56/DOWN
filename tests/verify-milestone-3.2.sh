@@ -27,7 +27,7 @@ echo "=== 1. Rust unit tests (system parsing & DOWN OS release detection) ==="
 HOST_TARGET="$(PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" rustc -vV | awk '/^host:/ {print $2}')"
 (
     cd "${DOWN_SYSTEM_DIR}"
-    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" cargo test --target "${HOST_TARGET}"
+    PATH="${CARGO_BIN_DIR}:${CLEAN_PATH}" RUSTFLAGS="-D warnings" cargo test --offline --locked --target "${HOST_TARGET}"
 )
 pass "Rust unit tests passed"
 

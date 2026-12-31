@@ -50,7 +50,7 @@ Example formatted line in `/var/log/down.log`:
 
 ## Configuration
 
-Reads optional `KEY=VALUE` configuration via `--config <PATH>`, `DOWN_LOGD_CONFIG`, or `/etc/down/logd.conf` (defaults apply automatically if `/etc/down/logd.conf` does not exist):
+- Reads optional `KEY=VALUE` configuration via `--config <PATH>`, `DOWN_LOGD_CONFIG`, or `/etc/down/logd.conf` (`O_NOFOLLOW` symlink-safe, `8 KiB` cap; defaults apply automatically if `/etc/down/logd.conf` does not exist):
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
@@ -85,12 +85,12 @@ Unknown configuration keys, invalid `log_file` names, insecure permissions (such
 ## Measured Artifacts & Resource Limits (Milestone 3.3.3B)
 
 - **Workspace dependency graph (`cargo tree --workspace --offline`)**: `down-logd v0.1.0 -> down-runtime v0.1.0` (`0` external dependencies, `0` worker threads).
-- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `307,848` bytes (`text=293395, data=9952, bss=232, dec=303579`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
+- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `311,944` bytes (`text=295969, data=9960, bss=232, dec=306161`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
 - **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup` under `down-svcmgr`)**:
   - `Threads`: `1`
-  - `VmSize`: `2,992 kB` (`VmStk`: `132 kB`)
-  - `VmRSS` / `VmHWM`: `1,736 kB`
-  - `Pss`: **`541 kB`** (`Private_Dirty`: `108 kB`, `Private_Clean`: `276 kB`, `Shared_Clean`: `1,352 kB`)
+  - `VmSize`: `3,900 kB` (`VmStk`: `132 kB`)
+  - `VmRSS`: `1,652 kB`
+  - `Pss`: **`554 kB`** (`Private_Dirty`: `104 kB`)
 - **Measured QEMU ARM64 rotation burst (`1,400` records, `262,144 B` active + `262,144 B` `.1`)**:
   - Active `/var/log/down.log`: `163,994 B` (`0640`, `0:0`), rotated `/var/log/down.log.1`: `261,703 B` (`0640`, `0:0`), combined: `425,697 B <= 524,288 B` (`512 KiB`), zero `.log.2`, preserved across `down-svcmgr` restart and subsequent append (`164,170 B`).
 

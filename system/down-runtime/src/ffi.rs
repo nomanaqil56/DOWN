@@ -15,6 +15,7 @@ pub type sa_family_t = u16;
 pub type pid_t = i32;
 pub type uid_t = u32;
 pub type gid_t = u32;
+pub type mode_t = u32;
 
 pub const AF_UNIX: c_int = 1;
 pub const SOCK_DGRAM: c_int = 2;
@@ -118,15 +119,9 @@ pub struct ITimerSpec {
 }
 
 #[repr(C, align(8))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SigSet {
     pub val: [u64; 16],
-}
-
-impl Default for SigSet {
-    fn default() -> Self {
-        Self { val: [0; 16] }
-    }
 }
 
 #[repr(C)]
@@ -206,14 +201,9 @@ pub struct CMsgHdr {
 }
 
 #[repr(C, align(8))]
+#[derive(Default)]
 pub struct CmsgUcredSpace {
     pub buf: [u8; 32],
-}
-
-impl Default for CmsgUcredSpace {
-    fn default() -> Self {
-        Self { buf: [0; 32] }
-    }
 }
 
 pub const fn cmsg_align(len: usize) -> usize {
@@ -306,6 +296,7 @@ unsafe extern "C" {
 
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> RawFd;
     pub fn bind(sockfd: RawFd, addr: *const c_void, addrlen: socklen_t) -> c_int;
+    pub fn fchmod(fd: RawFd, mode: mode_t) -> c_int;
     pub fn listen(sockfd: RawFd, backlog: c_int) -> c_int;
     pub fn accept4(
         sockfd: RawFd,

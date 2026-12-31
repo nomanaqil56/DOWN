@@ -1840,30 +1840,19 @@ impl DownSvcmgr {
         }
 
         let shutdown_ids = self.dag.shutdown_order().to_vec();
-        for id in shutdown_ids {
-            let Some(&idx) = self.unit_index.get(&id) else {
-                continue;
-            };
-            if !matches!(
-                self.units[idx].state,
-                ServiceState::Starting | ServiceState::Running | ServiceState::Ready
-            ) {
-                continue;
+        for id in &shutdown_ids {
+            if let Some(&idx) = self.unit_index.get(id) {
+                self.maybe_initiate_shutdown_unit(idx, now_ms);
             }
-            if self.has_active_dependent(&id) {
-                continue;
-            }
-            // Keep `down-logd` alive until every non-logd unit has stopped!
-            if id == "down-logd"
-                && self
-                    .units
-                    .iter()
-                    .enumerate()
-                    .any(|(j, u)| j != idx && u.state.is_active_process_state())
+        }
+        // Also stop active units preserved across reload whose manifest became invalid/removed.
+        for idx in 0..self.units.len() {
+            if !shutdown_ids
+                .iter()
+                .any(|s| s == &self.units[idx].manifest.service_id)
             {
-                continue;
+                self.maybe_initiate_shutdown_unit(idx, now_ms);
             }
-            self.initiate_unit_stop(idx, now_ms);
         }
 
         if self
@@ -1873,6 +1862,30 @@ impl DownSvcmgr {
         {
             self.shutdown_complete = true;
         }
+    }
+
+    fn maybe_initiate_shutdown_unit(&mut self, idx: usize, now_ms: u64) {
+        if !matches!(
+            self.units[idx].state,
+            ServiceState::Starting | ServiceState::Running | ServiceState::Ready
+        ) {
+            return;
+        }
+        let id = &self.units[idx].manifest.service_id;
+        if self.has_active_dependent(id) {
+            return;
+        }
+        // Keep `down-logd` alive until every non-logd unit has stopped!
+        if id == "down-logd"
+            && self
+                .units
+                .iter()
+                .enumerate()
+                .any(|(j, u)| j != idx && u.state.is_active_process_state())
+        {
+            return;
+        }
+        self.initiate_unit_stop(idx, now_ms);
     }
 
     fn has_active_dependent(&self, provider_id: &str) -> bool {
@@ -2318,10 +2331,16 @@ impl DownSvcmgr {
                 (0, format!("OK=1\nSERVICE={id}\nSTATE=Inactive\n"), false)
             }
             RpcOp::Shutdown => (0, "OK=1\nSHUTDOWN=starting\n".into(), true),
-            RpcOp::Reload => match self.reload_manifests() {
-                Ok(count) => (0, format!("OK=1\nLOADED_UNITS={count}\n"), false),
-                Err(err) => (FLAG_ERROR, format!("OK=0\nERROR={err}\n"), false),
-            },
+            RpcOp::Reload => {
+                if self.shutting_down {
+                    (FLAG_ERROR, "OK=0\nERROR=shutting_down\n".into(), false)
+                } else {
+                    match self.reload_manifests() {
+                        Ok(count) => (0, format!("OK=1\nLOADED_UNITS={count}\n"), false),
+                        Err(err) => (FLAG_ERROR, format!("OK=0\nERROR={err}\n"), false),
+                    }
+                }
+            }
         }
     }
 
@@ -2409,7 +2428,24 @@ impl DownSvcmgr {
         self.units = next_units;
         self.unit_index = next_index;
         self.dag = new_dag;
-        self.rejected_units = self.dag.rejected().to_vec();
+        // Never duplicate an already-preserved active/meta-retained unit in `rejected_units` if its
+        // updated manifest became invalid or cyclic during reload.
+        let mut filtered_rejected = Vec::new();
+        for rej in self.dag.rejected() {
+            if self.unit_index.contains_key(&rej.unit_id) {
+                self.log_fwd.log_manager(
+                    LogLevel::Warning,
+                    &format!(
+                        "[RELOAD_KEPT_ACTIVE_UNIT] '{}' failed reload validation ({:?}); retaining active in-memory unit",
+                        rej.unit_id, rej.issue
+                    ),
+                    true,
+                );
+            } else {
+                filtered_rejected.push(rej.clone());
+            }
+        }
+        self.rejected_units = filtered_rejected;
         self.recovery_active = next_recovery;
         self.recovery_cgroup = next_recovery_cg;
         self.stop_requested = next_stop_req;
@@ -2493,10 +2529,17 @@ impl DownSvcmgr {
                 ),
                 ServiceState::Stopping => {
                     if self.recovery_active[pos] {
-                        self.timers.schedule(
-                            TimerTarget::RecoveryStopTimeout(pos),
-                            now_ms + u.manifest.stop_timeout_ms,
-                        );
+                        if u.stop_sigkill_sent {
+                            self.timers.schedule(
+                                TimerTarget::RecoveryKillTimeout(pos),
+                                now_ms + STOP_KILL_REAP_GRACE_MS,
+                            );
+                        } else {
+                            self.timers.schedule(
+                                TimerTarget::RecoveryStopTimeout(pos),
+                                now_ms + u.manifest.stop_timeout_ms,
+                            );
+                        }
                     } else if u.awaiting_cgroup_drain {
                         self.timers.schedule(
                             TimerTarget::CgroupDrainTimeout(pos),
