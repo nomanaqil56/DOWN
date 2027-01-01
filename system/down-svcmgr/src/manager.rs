@@ -1,8 +1,10 @@
 //! Central single-threaded `Epoll` service orchestration loop (`down-svcmgr`).
 
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use down_runtime::config::{ConfigOptions, KeyValueConfig};
@@ -89,6 +91,31 @@ pub struct UnitStatusView {
     pub cgroup_rel_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitTimerKind {
+    PreGateTimeout,
+    ExecConfirm,
+    StartTimeout,
+    StopTermTimeout,
+    StopKillReapTimeout,
+    CgroupDrainTimeout,
+    RestartBackoff,
+    HealthWindowReset,
+    RecoveryStopTimeout,
+    RecoveryKillTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitFdKind {
+    Ack,
+    Exec,
+    Stdout,
+    Stderr,
+    UnitPidfd,
+    RecoveryPidfd,
+    CgroupEvents,
+}
+
 #[derive(Debug, Clone, Default)]
 struct RecoveryCgroupPlan {
     active: bool,
@@ -124,6 +151,8 @@ pub struct DownSvcmgr {
     restart_requested: Vec<bool>,
     registered_fds: HashSet<u64>,
     client_fds: HashMap<u64, i32>,
+    fail_epoll_tokens: HashSet<u64>,
+    test_clock_ms: Option<Arc<AtomicU64>>,
     shutting_down: bool,
     shutdown_complete: bool,
     started_monotonic_ms: u64,
@@ -131,6 +160,13 @@ pub struct DownSvcmgr {
 
 impl DownSvcmgr {
     pub fn start(config: ManagerConfig) -> Result<Self> {
+        Self::start_with_clock(config, None)
+    }
+
+    pub fn start_with_clock(
+        config: ManagerConfig,
+        test_clock_ms: Option<Arc<AtomicU64>>,
+    ) -> Result<Self> {
         if let Err(err) = sys::set_child_subreaper(true) {
             eprintln!("down-svcmgr [WARNING]: PR_SET_CHILD_SUBREAPER unavailable: {err}");
         }
@@ -250,7 +286,10 @@ impl DownSvcmgr {
         }
 
         let unit_len = units.len();
-        let started_monotonic_ms = sys::monotonic_now_ms();
+        let started_monotonic_ms = test_clock_ms
+            .as_ref()
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or_else(sys::monotonic_now_ms);
         let mut mgr = Self {
             config,
             _sig_guard: sig_guard,
@@ -274,6 +313,8 @@ impl DownSvcmgr {
             restart_requested: vec![false; unit_len],
             registered_fds: HashSet::new(),
             client_fds: HashMap::new(),
+            fail_epoll_tokens: HashSet::new(),
+            test_clock_ms,
             shutting_down: false,
             shutdown_complete: false,
             started_monotonic_ms,
@@ -327,8 +368,101 @@ impl DownSvcmgr {
         );
         mgr.advance_queues(started_monotonic_ms);
         mgr.timers
-            .sync_timerfd(&mgr.timerfd, sys::monotonic_now_ms())?;
+            .sync_timerfd(&mgr.timerfd, mgr.current_clock_ms())?;
         Ok(mgr)
+    }
+
+    pub fn set_test_clock(&mut self, clock: Option<Arc<AtomicU64>>) {
+        self.test_clock_ms = clock;
+    }
+
+    pub fn current_clock_ms(&self) -> u64 {
+        self.test_clock_ms
+            .as_ref()
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or_else(sys::monotonic_now_ms)
+    }
+
+    pub fn set_fail_epoll_token(&mut self, token: u64, fail: bool) {
+        if fail {
+            self.fail_epoll_tokens.insert(token);
+        } else {
+            self.fail_epoll_tokens.remove(&token);
+        }
+    }
+
+    pub fn clear_fail_epoll_tokens(&mut self) {
+        self.fail_epoll_tokens.clear();
+    }
+
+    pub fn expected_unit_token(&self, service_id: &str, kind: UnitFdKind) -> Option<u64> {
+        let &idx = self.unit_index.get(service_id)?;
+        let pos = idx as u64;
+        Some(match kind {
+            UnitFdKind::Ack => TOKEN_ACK_BASE + pos,
+            UnitFdKind::Exec => TOKEN_EXEC_BASE + pos,
+            UnitFdKind::Stdout => TOKEN_STDOUT_BASE + pos,
+            UnitFdKind::Stderr => TOKEN_STDERR_BASE + pos,
+            UnitFdKind::UnitPidfd => TOKEN_UNIT_PIDFD_BASE + pos,
+            UnitFdKind::RecoveryPidfd => TOKEN_RECOVERY_PIDFD_BASE + pos,
+            UnitFdKind::CgroupEvents => TOKEN_CGROUP_EVENTS_BASE + pos,
+        })
+    }
+
+    pub fn is_token_registered(&self, token: u64) -> bool {
+        self.registered_fds.contains(&token)
+    }
+
+    pub fn registered_fd_count(&self) -> usize {
+        self.registered_fds.len()
+    }
+
+    pub fn timer_deadline(&self, service_id: &str, kind: UnitTimerKind) -> Option<u64> {
+        let &idx = self.unit_index.get(service_id)?;
+        let target = match kind {
+            UnitTimerKind::PreGateTimeout => TimerTarget::PreGateTimeout(idx),
+            UnitTimerKind::ExecConfirm => TimerTarget::ExecConfirm(idx),
+            UnitTimerKind::StartTimeout => TimerTarget::StartTimeout(idx),
+            UnitTimerKind::StopTermTimeout => TimerTarget::StopTermTimeout(idx),
+            UnitTimerKind::StopKillReapTimeout => TimerTarget::StopKillReapTimeout(idx),
+            UnitTimerKind::CgroupDrainTimeout => TimerTarget::CgroupDrainTimeout(idx),
+            UnitTimerKind::RestartBackoff => TimerTarget::RestartBackoff(idx),
+            UnitTimerKind::HealthWindowReset => TimerTarget::HealthWindowReset(idx),
+            UnitTimerKind::RecoveryStopTimeout => TimerTarget::RecoveryStopTimeout(idx),
+            UnitTimerKind::RecoveryKillTimeout => TimerTarget::RecoveryKillTimeout(idx),
+        };
+        self.timers.deadline_of(target)
+    }
+
+    pub fn shutdown_wall_deadline(&self) -> Option<u64> {
+        self.timers.deadline_of(TimerTarget::ShutdownWallTimeout)
+    }
+
+    pub fn ipc_idle_deadline(&self) -> Option<u64> {
+        self.timers.deadline_of(TimerTarget::IpcIdleCheck)
+    }
+
+    pub fn reload_now(&mut self) -> Result<usize> {
+        self.reload_manifests()
+    }
+
+    pub fn process_expired_timers_now(&mut self) -> Result<usize> {
+        let now_ms = self.current_clock_ms();
+        let expired = self.timers.take_expired(now_ms);
+        let count = expired.len();
+        self.dispatch_expired_timers(expired, now_ms);
+        self.sweep_pending_retirements();
+        if self.shutting_down {
+            self.advance_shutdown_tiers(now_ms);
+        } else {
+            self.advance_queues(now_ms);
+        }
+        self.sweep_pending_retirements();
+        if !self.shutdown_complete {
+            self.timers
+                .sync_timerfd(&self.timerfd, self.current_clock_ms())?;
+        }
+        Ok(count)
     }
 
     pub fn epoll_fd(&self) -> BorrowedFd<'_> {
@@ -412,11 +546,11 @@ impl DownSvcmgr {
         }
         self.units[idx].pending_launch_options = options;
         self.units[idx].state = ServiceState::Queued;
-        self.advance_queues(sys::monotonic_now_ms());
+        self.advance_queues(self.current_clock_ms());
         self.sweep_pending_retirements();
         let _ = self
             .timers
-            .sync_timerfd(&self.timerfd, sys::monotonic_now_ms());
+            .sync_timerfd(&self.timerfd, self.current_clock_ms());
         true
     }
 
@@ -430,7 +564,7 @@ impl DownSvcmgr {
                 }
                 Err(err) => return Err(err),
             };
-            let now_ms = sys::monotonic_now_ms();
+            let now_ms = self.current_clock_ms();
             self.dispatch_events(&events[..n], now_ms)?;
         }
         self.cleanup_on_exit();
@@ -450,7 +584,7 @@ impl DownSvcmgr {
             }
             Err(err) => return Err(err),
         };
-        let now_ms = sys::monotonic_now_ms();
+        let now_ms = self.current_clock_ms();
         self.dispatch_events(&events[..n], now_ms)?;
         Ok(n)
     }
@@ -523,7 +657,7 @@ impl DownSvcmgr {
 
         if !self.shutdown_complete {
             self.timers
-                .sync_timerfd(&self.timerfd, sys::monotonic_now_ms())?;
+                .sync_timerfd(&self.timerfd, self.current_clock_ms())?;
         }
         Ok(())
     }
@@ -579,9 +713,21 @@ impl DownSvcmgr {
 
                 if let Some(ref pfd) = self.units[idx].pidfd {
                     let tok = TOKEN_RECOVERY_PIDFD_BASE + idx as u64;
-                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
-                        self.registered_fds.insert(tok);
+                    let fd = pfd.as_fd();
+                    EpollSync {
+                        epoll: &self.epoll,
+                        registered_fds: &mut self.registered_fds,
+                        fail_tokens: &self.fail_epoll_tokens,
+                        log_fwd: &self.log_fwd,
                     }
+                    .register(
+                        fd,
+                        tok,
+                        EventMask::IN,
+                        false,
+                        false,
+                        "recovery pidfd",
+                    );
                     self.recovery_active[idx] = true;
                     self.timers.schedule(
                         TimerTarget::RecoveryStopTimeout(idx),
@@ -639,13 +785,21 @@ impl DownSvcmgr {
                     self.finish_cgroup_recovery(idx);
                 } else {
                     let tok = TOKEN_CGROUP_EVENTS_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(cgroup.events_fd(), tok, EventMask::PRI | EventMask::ERR)
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
+                    let fd = cgroup.events_fd();
+                    EpollSync {
+                        epoll: &self.epoll,
+                        registered_fds: &mut self.registered_fds,
+                        fail_tokens: &self.fail_epoll_tokens,
+                        log_fwd: &self.log_fwd,
                     }
+                    .register(
+                        fd,
+                        tok,
+                        EventMask::PRI | EventMask::ERR,
+                        false,
+                        true,
+                        "recovery cgroup.events",
+                    );
                     self.units[idx].cgroup = Some(cgroup);
                     self.units[idx].awaiting_cgroup_drain = true;
                     self.units[idx].state = ServiceState::Stopping;
@@ -957,6 +1111,7 @@ impl DownSvcmgr {
             }
         }
 
+        let prev_reg_fds = self.collect_registered_unit_raw_fds();
         let old_units = std::mem::take(&mut self.units);
         let mut old_to_new: Vec<Option<usize>> = vec![None; old_units.len()];
         let mut new_units = Vec::with_capacity(old_units.len());
@@ -1000,78 +1155,44 @@ impl DownSvcmgr {
         self.restart_requested = new_restart_req;
         self.timers
             .remap_unit_indices(&|old_i| old_to_new.get(old_i).copied().flatten());
-        self.resync_unit_epoll_tokens_after_reindex();
+        self.resync_unit_epoll_tokens(&prev_reg_fds);
     }
 
-    fn resync_unit_epoll_tokens_after_reindex(&mut self) {
-        self.registered_fds
-            .retain(|t| *t < TOKEN_EXEC_BASE || *t >= TOKEN_IPC_CLIENT_BASE);
+    fn collect_registered_unit_raw_fds(&self) -> HashSet<RawFd> {
+        let mut fds = HashSet::new();
         for (pos, u) in self.units.iter().enumerate() {
-            if let Some(ref fd) = u.ack_rd {
-                let tok = TOKEN_ACK_BASE + pos as u64;
-                if self
-                    .epoll
-                    .modify(
-                        fd.as_fd(),
-                        tok,
-                        EventMask::IN | EventMask::HUP | EventMask::ERR,
-                    )
-                    .is_ok()
-                {
-                    self.registered_fds.insert(tok);
-                }
+            if let Some(ref fd) = u.ack_rd
+                && self.registered_fds.contains(&(TOKEN_ACK_BASE + pos as u64))
+            {
+                fds.insert(fd.as_raw_fd());
             }
-            if let Some(ref cg) = u.cgroup {
-                let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
-                if self
-                    .epoll
-                    .modify(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR)
-                    .is_ok()
-                {
-                    self.registered_fds.insert(tok);
-                }
+            if let Some(ref cg) = u.cgroup
+                && self
+                    .registered_fds
+                    .contains(&(TOKEN_CGROUP_EVENTS_BASE + pos as u64))
+            {
+                fds.insert(cg.events_fd().as_raw_fd());
             }
-            if let Some(ref fd) = u.exec_rd {
-                let tok = TOKEN_EXEC_BASE + pos as u64;
-                if self
-                    .epoll
-                    .modify(
-                        fd.as_fd(),
-                        tok,
-                        EventMask::IN | EventMask::HUP | EventMask::ERR,
-                    )
-                    .is_ok()
-                {
-                    self.registered_fds.insert(tok);
-                }
+            if let Some(ref fd) = u.exec_rd
+                && self
+                    .registered_fds
+                    .contains(&(TOKEN_EXEC_BASE + pos as u64))
+            {
+                fds.insert(fd.as_raw_fd());
             }
-            if let Some(ref fd) = u.stdout_rd {
-                let tok = TOKEN_STDOUT_BASE + pos as u64;
-                if self
-                    .epoll
-                    .modify(
-                        fd.as_fd(),
-                        tok,
-                        EventMask::IN | EventMask::HUP | EventMask::ERR,
-                    )
-                    .is_ok()
-                {
-                    self.registered_fds.insert(tok);
-                }
+            if let Some(ref fd) = u.stdout_rd
+                && self
+                    .registered_fds
+                    .contains(&(TOKEN_STDOUT_BASE + pos as u64))
+            {
+                fds.insert(fd.as_raw_fd());
             }
-            if let Some(ref fd) = u.stderr_rd {
-                let tok = TOKEN_STDERR_BASE + pos as u64;
-                if self
-                    .epoll
-                    .modify(
-                        fd.as_fd(),
-                        tok,
-                        EventMask::IN | EventMask::HUP | EventMask::ERR,
-                    )
-                    .is_ok()
-                {
-                    self.registered_fds.insert(tok);
-                }
+            if let Some(ref fd) = u.stderr_rd
+                && self
+                    .registered_fds
+                    .contains(&(TOKEN_STDERR_BASE + pos as u64))
+            {
+                fds.insert(fd.as_raw_fd());
             }
             if let Some(ref pfd) = u.pidfd {
                 let tok = if self.recovery_active[pos] {
@@ -1079,9 +1200,94 @@ impl DownSvcmgr {
                 } else {
                     TOKEN_UNIT_PIDFD_BASE + pos as u64
                 };
-                if self.epoll.modify(pfd.as_fd(), tok, EventMask::IN).is_ok() {
-                    self.registered_fds.insert(tok);
+                if self.registered_fds.contains(&tok) {
+                    fds.insert(pfd.as_raw_fd());
                 }
+            }
+        }
+        fds
+    }
+
+    fn resync_unit_epoll_tokens(&mut self, previously_registered_fds: &HashSet<RawFd>) {
+        self.registered_fds
+            .retain(|t| *t < TOKEN_EXEC_BASE || *t >= TOKEN_IPC_CLIENT_BASE);
+        let mut sync = EpollSync {
+            epoll: &self.epoll,
+            registered_fds: &mut self.registered_fds,
+            fail_tokens: &self.fail_epoll_tokens,
+            log_fwd: &self.log_fwd,
+        };
+        for (pos, u) in self.units.iter().enumerate() {
+            let service_id = u.manifest.service_id.as_str();
+            if let Some(ref fd) = u.ack_rd {
+                let tok = TOKEN_ACK_BASE + pos as u64;
+                let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
+                sync.register(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    was_reg,
+                    false,
+                    service_id,
+                );
+            }
+            if let Some(ref cg) = u.cgroup {
+                let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
+                let fd = cg.events_fd();
+                let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
+                sync.register(
+                    fd,
+                    tok,
+                    EventMask::PRI | EventMask::ERR,
+                    was_reg,
+                    true,
+                    service_id,
+                );
+            }
+            if let Some(ref fd) = u.exec_rd {
+                let tok = TOKEN_EXEC_BASE + pos as u64;
+                let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
+                sync.register(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    was_reg,
+                    false,
+                    service_id,
+                );
+            }
+            if let Some(ref fd) = u.stdout_rd {
+                let tok = TOKEN_STDOUT_BASE + pos as u64;
+                let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
+                sync.register(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    was_reg,
+                    false,
+                    service_id,
+                );
+            }
+            if let Some(ref fd) = u.stderr_rd {
+                let tok = TOKEN_STDERR_BASE + pos as u64;
+                let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
+                sync.register(
+                    fd.as_fd(),
+                    tok,
+                    EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    was_reg,
+                    false,
+                    service_id,
+                );
+            }
+            if let Some(ref pfd) = u.pidfd {
+                let tok = if self.recovery_active[pos] {
+                    TOKEN_RECOVERY_PIDFD_BASE + pos as u64
+                } else {
+                    TOKEN_UNIT_PIDFD_BASE + pos as u64
+                };
+                let was_reg = previously_registered_fds.contains(&pfd.as_raw_fd());
+                sync.register(pfd.as_fd(), tok, EventMask::IN, was_reg, false, service_id);
             }
         }
     }
@@ -1125,77 +1331,72 @@ impl DownSvcmgr {
     fn handle_launch_transition(&mut self, idx: usize, res: LaunchResult, now_ms: u64) {
         match res {
             LaunchResult::PendingPreGateAck => {
+                let service_id = self.units[idx].manifest.service_id.clone();
+                let mut sync = EpollSync {
+                    epoll: &self.epoll,
+                    registered_fds: &mut self.registered_fds,
+                    fail_tokens: &self.fail_epoll_tokens,
+                    log_fwd: &self.log_fwd,
+                };
                 if let Some(ref fd) = self.units[idx].ack_rd {
-                    let tok = TOKEN_ACK_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(
-                            fd.as_fd(),
-                            tok,
-                            EventMask::IN | EventMask::HUP | EventMask::ERR,
-                        )
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        fd.as_fd(),
+                        TOKEN_ACK_BASE + idx as u64,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        false,
+                        false,
+                        &service_id,
+                    );
                 }
                 if let Some(ref fd) = self.units[idx].exec_rd {
-                    let tok = TOKEN_EXEC_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(
-                            fd.as_fd(),
-                            tok,
-                            EventMask::IN | EventMask::HUP | EventMask::ERR,
-                        )
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        fd.as_fd(),
+                        TOKEN_EXEC_BASE + idx as u64,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        false,
+                        false,
+                        &service_id,
+                    );
                 }
                 if let Some(ref fd) = self.units[idx].stdout_rd {
-                    let tok = TOKEN_STDOUT_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(
-                            fd.as_fd(),
-                            tok,
-                            EventMask::IN | EventMask::HUP | EventMask::ERR,
-                        )
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        fd.as_fd(),
+                        TOKEN_STDOUT_BASE + idx as u64,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        false,
+                        false,
+                        &service_id,
+                    );
                 }
                 if let Some(ref fd) = self.units[idx].stderr_rd {
-                    let tok = TOKEN_STDERR_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(
-                            fd.as_fd(),
-                            tok,
-                            EventMask::IN | EventMask::HUP | EventMask::ERR,
-                        )
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        fd.as_fd(),
+                        TOKEN_STDERR_BASE + idx as u64,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                        false,
+                        false,
+                        &service_id,
+                    );
                 }
                 if let Some(ref pfd) = self.units[idx].pidfd {
-                    let tok = TOKEN_UNIT_PIDFD_BASE + idx as u64;
-                    if self.epoll.add(pfd.as_fd(), tok, EventMask::IN).is_ok() {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        pfd.as_fd(),
+                        TOKEN_UNIT_PIDFD_BASE + idx as u64,
+                        EventMask::IN,
+                        false,
+                        false,
+                        &service_id,
+                    );
                 }
                 if let Some(ref cg) = self.units[idx].cgroup {
-                    let tok = TOKEN_CGROUP_EVENTS_BASE + idx as u64;
-                    if self
-                        .epoll
-                        .add(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR)
-                        .is_ok()
-                    {
-                        self.registered_fds.insert(tok);
-                    }
+                    sync.register(
+                        cg.events_fd(),
+                        TOKEN_CGROUP_EVENTS_BASE + idx as u64,
+                        EventMask::PRI | EventMask::ERR,
+                        false,
+                        true,
+                        &service_id,
+                    );
                 }
                 self.timers.schedule(
                     TimerTarget::PreGateTimeout(idx),
@@ -1851,6 +2052,11 @@ impl DownSvcmgr {
     fn handle_timer(&mut self, now_ms: u64) -> Result<()> {
         let _ = self.timerfd.read_expirations()?;
         let expired = self.timers.take_expired(now_ms);
+        self.dispatch_expired_timers(expired, now_ms);
+        Ok(())
+    }
+
+    fn dispatch_expired_timers(&mut self, expired: Vec<TimerTarget>, now_ms: u64) {
         for target in expired {
             match target {
                 TimerTarget::PreGateTimeout(idx) => {
@@ -2073,7 +2279,6 @@ impl DownSvcmgr {
                 }
             }
         }
-        Ok(())
     }
 
     fn initiate_unit_stop(&mut self, idx: usize, now_ms: u64) {
@@ -2297,20 +2502,27 @@ impl DownSvcmgr {
         let added = self.ipc_srv.accept_pending(now_ms);
         for id in added {
             let tok = TOKEN_IPC_CLIENT_BASE + id;
-            let add_res = if let Some(fd) = self.ipc_srv.client_fd(id) {
+            let raw_fd = if let Some(fd) = self.ipc_srv.client_fd(id) {
                 let raw = fd.as_raw_fd();
-                self.epoll.add(fd, tok, EventMask::IN).map(|_| raw)
+                if (EpollSync {
+                    epoll: &self.epoll,
+                    registered_fds: &mut self.registered_fds,
+                    fail_tokens: &self.fail_epoll_tokens,
+                    log_fwd: &self.log_fwd,
+                }
+                .register(fd, tok, EventMask::IN, false, false, "ipc-client"))
+                {
+                    Some(raw)
+                } else {
+                    None
+                }
             } else {
                 continue;
             };
-            match add_res {
-                Ok(raw_fd) => {
-                    self.registered_fds.insert(tok);
-                    self.client_fds.insert(id, raw_fd);
-                }
-                Err(_) => {
-                    self.ipc_srv.remove_client(id);
-                }
+            if let Some(raw) = raw_fd {
+                self.client_fds.insert(id, raw);
+            } else {
+                self.ipc_srv.remove_client(id);
             }
         }
     }
@@ -2837,6 +3049,16 @@ impl DownSvcmgr {
             .map(|i| self.is_slot_clean_for_manifest_swap(i))
             .collect();
 
+        // Capture previously registered unit raw FDs and unit IDs BEFORE re-indexing so we preserve
+        // exact epoll registrations (never faking registered_fds on failure) and exact absolute
+        // monotonic timer deadlines across reloads.
+        let prev_reg_fds = self.collect_registered_unit_raw_fds();
+        let old_id_by_idx: Vec<String> = self
+            .units
+            .iter()
+            .map(|u| u.manifest.service_id.clone())
+            .collect();
+
         // Preserve active/retained units and their recovery flags cleanly across re-indexing.
         let mut old_by_id: HashMap<String, (UnitSlot, bool, RecoveryCgroupPlan, bool, bool, bool)> =
             self.units
@@ -2864,17 +3086,6 @@ impl DownSvcmgr {
         let mut next_restart_req = Vec::new();
         let mut next_index = HashMap::new();
         let mut extra_rejected: Vec<RejectedUnit> = Vec::new();
-
-        // Rebuild tokens cleanly for any active process pipes after reordering slots.
-        let mut tokens_to_clear: Vec<u64> = self
-            .registered_fds
-            .iter()
-            .copied()
-            .filter(|t| *t >= TOKEN_EXEC_BASE && *t < TOKEN_IPC_CLIENT_BASE)
-            .collect();
-        for tok in tokens_to_clear.drain(..) {
-            self.registered_fds.remove(&tok);
-        }
 
         let socket_conflict_for = |unit_id: &str, m: &ServiceManifest| -> Option<NodeIssue> {
             for s in m.managed_socket_filenames() {
@@ -3009,123 +3220,209 @@ impl DownSvcmgr {
         self.stop_requested = next_stop_req;
         self.restart_requested = next_restart_req;
 
-        // Re-sync epoll tokens & unit timers to new slot indices cleanly while preserving active timeouts.
-        let now_ms = sys::monotonic_now_ms();
-        self.timers = TimerScheduler::new();
-        self.timers
-            .schedule(TimerTarget::IpcIdleCheck, now_ms + IPC_IDLE_SWEEP_MS);
-        for (pos, u) in self.units.iter().enumerate() {
-            if let Some(ref fd) = u.ack_rd {
-                let tok = TOKEN_ACK_BASE + pos as u64;
-                let _ = self.epoll.modify(
-                    fd.as_fd(),
-                    tok,
-                    EventMask::IN | EventMask::HUP | EventMask::ERR,
-                );
-                self.registered_fds.insert(tok);
+        // Re-sync epoll tokens safely (never faking registered_fds on failure) and preserve ALL
+        // active absolute monotonic deadlines across slot index shifts without extending timers!
+        self.resync_unit_epoll_tokens(&prev_reg_fds);
+        let now_ms = self.current_clock_ms();
+        let mut preserved_timers = std::mem::take(&mut self.timers);
+        preserved_timers.remap_unit_indices(&|old_i| {
+            old_id_by_idx
+                .get(old_i)
+                .and_then(|id| self.unit_index.get(id))
+                .copied()
+        });
+        if preserved_timers
+            .deadline_of(TimerTarget::IpcIdleCheck)
+            .is_none()
+            && !self.shutting_down
+        {
+            preserved_timers.schedule(TimerTarget::IpcIdleCheck, now_ms + IPC_IDLE_SWEEP_MS);
+        }
+        self.timers = preserved_timers;
+        self.timers.sync_timerfd(&self.timerfd, now_ms)?;
+        Ok(self.units.len())
+    }
+}
+
+struct EpollSync<'a> {
+    epoll: &'a Epoll,
+    registered_fds: &'a mut HashSet<u64>,
+    fail_tokens: &'a HashSet<u64>,
+    log_fwd: &'a LogForwarder,
+}
+
+impl EpollSync<'_> {
+    fn register(
+        &mut self,
+        fd: BorrowedFd<'_>,
+        tok: u64,
+        mask: EventMask,
+        previously_registered: bool,
+        is_optional_cgroup_events: bool,
+        context: &str,
+    ) -> bool {
+        if self.fail_tokens.contains(&tok) {
+            if previously_registered {
+                let _ = self.epoll.delete(fd);
             }
-            if let Some(ref cg) = u.cgroup {
-                let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
-                let _ = self
-                    .epoll
-                    .modify(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR);
-                self.registered_fds.insert(tok);
-            }
-            if let Some(ref fd) = u.exec_rd {
-                let tok = TOKEN_EXEC_BASE + pos as u64;
-                let _ = self.epoll.modify(
-                    fd.as_fd(),
-                    tok,
-                    EventMask::IN | EventMask::HUP | EventMask::ERR,
-                );
-                self.registered_fds.insert(tok);
-            }
-            if let Some(ref fd) = u.stdout_rd {
-                let tok = TOKEN_STDOUT_BASE + pos as u64;
-                let _ = self.epoll.modify(
-                    fd.as_fd(),
-                    tok,
-                    EventMask::IN | EventMask::HUP | EventMask::ERR,
-                );
-                self.registered_fds.insert(tok);
-            }
-            if let Some(ref fd) = u.stderr_rd {
-                let tok = TOKEN_STDERR_BASE + pos as u64;
-                let _ = self.epoll.modify(
-                    fd.as_fd(),
-                    tok,
-                    EventMask::IN | EventMask::HUP | EventMask::ERR,
-                );
-                self.registered_fds.insert(tok);
-            }
-            if let Some(ref pfd) = u.pidfd {
-                let tok = if self.recovery_active[pos] {
-                    TOKEN_RECOVERY_PIDFD_BASE + pos as u64
-                } else {
-                    TOKEN_UNIT_PIDFD_BASE + pos as u64
-                };
-                let _ = self.epoll.modify(pfd.as_fd(), tok, EventMask::IN);
-                self.registered_fds.insert(tok);
-            }
-            match u.state {
-                ServiceState::Starting => {
-                    if u.ack_rd.is_some() {
-                        self.timers.schedule(
-                            TimerTarget::PreGateTimeout(pos),
-                            now_ms + PRE_GATE_TIMEOUT_MS,
-                        );
-                    } else {
-                        self.timers.schedule(
-                            TimerTarget::ExecConfirm(pos),
-                            now_ms + EXEC_CONFIRM_TIMEOUT_MS,
-                        );
-                    }
+            self.registered_fds.remove(&tok);
+            self.log_fwd.log_manager(
+                LogLevel::Error,
+                &format!("[EPOLL_REGISTER_FAILED] {context} tok={tok:#x}: injected epoll failure"),
+                true,
+            );
+            return false;
+        }
+
+        if previously_registered {
+            match self.epoll.modify(fd, tok, mask) {
+                Ok(()) => {
+                    self.registered_fds.insert(tok);
+                    return true;
                 }
-                ServiceState::Running => self.timers.schedule(
-                    TimerTarget::StartTimeout(pos),
-                    now_ms + u.manifest.start_timeout_ms,
-                ),
-                ServiceState::Stopping => {
-                    if self.recovery_active[pos] {
-                        if u.stop_sigkill_sent {
-                            self.timers.schedule(
-                                TimerTarget::RecoveryKillTimeout(pos),
-                                now_ms + STOP_KILL_REAP_GRACE_MS,
-                            );
-                        } else {
-                            self.timers.schedule(
-                                TimerTarget::RecoveryStopTimeout(pos),
-                                now_ms + u.manifest.stop_timeout_ms,
-                            );
-                        }
-                    } else if u.awaiting_cgroup_drain {
-                        self.timers.schedule(
-                            TimerTarget::CgroupDrainTimeout(pos),
-                            now_ms + CGROUP_DRAIN_TIMEOUT_MS,
-                        );
-                    } else if u.stop_sigkill_sent || u.pre_gate_abort_pending {
-                        self.timers.schedule(
-                            TimerTarget::StopKillReapTimeout(pos),
-                            now_ms + STOP_KILL_REAP_GRACE_MS,
-                        );
-                    } else {
-                        self.timers.schedule(
-                            TimerTarget::StopTermTimeout(pos),
-                            now_ms + u.manifest.stop_timeout_ms,
-                        );
-                    }
+                Err(DownError::Io(ref err)) if err.raw_os_error() == Some(sys::ENOENT) => {}
+                Err(err) => {
+                    let _ = self.epoll.delete(fd);
+                    self.registered_fds.remove(&tok);
+                    self.log_fwd.log_manager(
+                        LogLevel::Error,
+                        &format!("[EPOLL_REGISTER_FAILED] {context} modify tok={tok:#x}: {err}"),
+                        true,
+                    );
+                    return false;
                 }
-                ServiceState::Restarting => self.timers.schedule(
-                    TimerTarget::RestartBackoff(pos),
-                    now_ms + u.next_backoff_ms(),
-                ),
-                ServiceState::Ready if u.health_reset_armed => self.timers.schedule(
-                    TimerTarget::HealthWindowReset(pos),
-                    now_ms + u.manifest.restart_window_secs.saturating_mul(1000),
-                ),
-                _ => {}
             }
         }
-        Ok(self.units.len())
+
+        match self.epoll.add(fd, tok, mask) {
+            Ok(()) => {
+                self.registered_fds.insert(tok);
+                true
+            }
+            Err(err) => {
+                self.registered_fds.remove(&tok);
+                let expected_mock_eperm = is_optional_cgroup_events
+                    && matches!(err, DownError::Io(ref e) if e.raw_os_error() == Some(sys::EPERM));
+                if !expected_mock_eperm {
+                    self.log_fwd.log_manager(
+                        LogLevel::Error,
+                        &format!("[EPOLL_REGISTER_FAILED] {context} add tok={tok:#x}: {err}"),
+                        true,
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reload_preserves_all_ten_unit_timer_deadlines_and_shutdown_ipc_global_deadlines() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("down-svcmgr-timers-{}-{nanos}", std::process::id()));
+        let services_dir = root.join("services");
+        let run_dir = root.join("run");
+        fs::create_dir_all(&services_dir).unwrap();
+        let passwd = root.join("passwd");
+        let group = root.join("group");
+        let uid = sys::current_uid();
+        let gid = sys::current_egid();
+        fs::write(&passwd, format!("tester:x:{uid}:{gid}:test:/:/bin/sh\n")).unwrap();
+        fs::write(&group, format!("tester:x:{gid}:tester\n")).unwrap();
+
+        let bin = root.join("svc-bin");
+        fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
+
+        let make_unit = |id: &str| {
+            let p = services_dir.join(format!("{id}.service"));
+            fs::write(
+                &p,
+                format!(
+                    "SERVICE_ID={id}\nEXEC={}\nUSER=tester\nGROUP=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+                    bin.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&p, Permissions::from_mode(0o644)).unwrap();
+        };
+        make_unit("z-active");
+
+        let clk = Arc::new(AtomicU64::new(100_000));
+        let cfg = ManagerConfig {
+            services_dir: services_dir.clone(),
+            runtime_paths: RuntimePaths::in_dir(&run_dir),
+            manifest_policy: ManifestPolicy::for_tests(&passwd, &group),
+            cgroup_config: CgroupConfig::production(),
+            require_ipc_uid: Some(sys::current_euid()),
+            auto_start_units: false,
+            shutdown_wall_timeout_ms: 15_000,
+        };
+        let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk.clone())).unwrap();
+        mgr.units[0].state = ServiceState::Running;
+        mgr.units[0].pid = Some(999_999);
+
+        let initial_deadlines = [
+            (TimerTarget::PreGateTimeout(0), 100_500),
+            (TimerTarget::ExecConfirm(0), 101_000),
+            (TimerTarget::StartTimeout(0), 105_000),
+            (TimerTarget::StopTermTimeout(0), 102_000),
+            (TimerTarget::StopKillReapTimeout(0), 107_000),
+            (TimerTarget::CgroupDrainTimeout(0), 103_000),
+            (TimerTarget::RestartBackoff(0), 104_000),
+            (TimerTarget::HealthWindowReset(0), 130_000),
+            (TimerTarget::RecoveryStopTimeout(0), 106_000),
+            (TimerTarget::RecoveryKillTimeout(0), 108_000),
+            (TimerTarget::ShutdownWallTimeout, 115_000),
+        ];
+        for &(t, dl) in &initial_deadlines {
+            mgr.timers.schedule(t, dl);
+        }
+        let orig_ipc_idle = mgr.ipc_idle_deadline().unwrap();
+
+        // Prepend two alphabetically earlier services so `z-active` shifts from idx 0 -> idx 2!
+        make_unit("a-first");
+        make_unit("b-second");
+        for step in 1..=5 {
+            clk.store(100_000 + step * 80, Ordering::Release);
+            let _ = mgr.reload_now().unwrap();
+            let z_idx = mgr.unit_index["z-active"];
+            assert_eq!(z_idx, 2, "z-active must shift to idx=2 cleanly");
+            for (i, &(orig_target, dl)) in initial_deadlines.iter().enumerate() {
+                let kind_deadline = match i {
+                    0 => mgr.timer_deadline("z-active", UnitTimerKind::PreGateTimeout),
+                    1 => mgr.timer_deadline("z-active", UnitTimerKind::ExecConfirm),
+                    2 => mgr.timer_deadline("z-active", UnitTimerKind::StartTimeout),
+                    3 => mgr.timer_deadline("z-active", UnitTimerKind::StopTermTimeout),
+                    4 => mgr.timer_deadline("z-active", UnitTimerKind::StopKillReapTimeout),
+                    5 => mgr.timer_deadline("z-active", UnitTimerKind::CgroupDrainTimeout),
+                    6 => mgr.timer_deadline("z-active", UnitTimerKind::RestartBackoff),
+                    7 => mgr.timer_deadline("z-active", UnitTimerKind::HealthWindowReset),
+                    8 => mgr.timer_deadline("z-active", UnitTimerKind::RecoveryStopTimeout),
+                    9 => mgr.timer_deadline("z-active", UnitTimerKind::RecoveryKillTimeout),
+                    _ => mgr.shutdown_wall_deadline(),
+                };
+                assert_eq!(
+                    kind_deadline,
+                    Some(dl),
+                    "reload #{step} mutated deadline for {orig_target:?}"
+                );
+            }
+            assert_eq!(mgr.ipc_idle_deadline(), Some(orig_ipc_idle));
+        }
+
+        mgr.cleanup_on_exit();
+        let _ = fs::remove_dir_all(&root);
     }
 }

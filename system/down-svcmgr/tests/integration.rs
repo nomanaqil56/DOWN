@@ -6,12 +6,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use down_runtime::ipc::{DEFAULT_MAX_MSG_BYTES, UnixDgramSocket, UnixSeqpacketStream};
 use down_svcmgr::ipc::{FLAG_ERROR, RpcOp, decode_frame, encode_frame};
-use down_svcmgr::manager::{DownSvcmgr, ManagerConfig};
+use down_svcmgr::manager::{DownSvcmgr, ManagerConfig, UnitFdKind, UnitTimerKind};
 use down_svcmgr::manifest::ManifestPolicy;
 use down_svcmgr::process::{LaunchOptions, open_dev_null};
 use down_svcmgr::state::{
@@ -1470,7 +1471,7 @@ fn reload_preserves_launch_manifest_across_starting_stopping_restarting_and_quar
     fx.write_unit(
         "s-start",
         &format!(
-            "SERVICE_ID=s-start\nEXEC={}\nARGUMENTS=no-ready\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\n",
+            "SERVICE_ID=s-start\nEXEC={}\nARGUMENTS=no-ready\nUSER=tester\nREADINESS_MODE=notify\nSTART_TIMEOUT=20000\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\n",
             fx.helper.display()
         ),
     );
@@ -1719,6 +1720,390 @@ fn reload_preserves_launch_manifest_across_starting_stopping_restarting_and_quar
         m.unit_status("s-restart")
             .is_some_and(|u| u.state == ServiceState::Stopped)
     }));
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn reload_preserves_exact_deadlines_across_startup_shutdown_sigkill_drain_backoff_and_recovery() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("deadlines-exact");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    let uid = sys::current_uid();
+    let gid = sys::current_egid();
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [uid; 4],
+        gids: [gid; 4],
+        groups: vec![gid],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+
+    // 1) Startup deadline (StartTimeout=1000), SIGKILL escalation (StopTimeout=600), drain, backoff (2500).
+    fx.write_unit(
+        "s-startup",
+        &format!(
+            "SERVICE_ID=s-startup\nEXEC={}\nARGUMENTS=no-ready\nUSER=tester\nREADINESS_MODE=notify\nSTART_TIMEOUT=1000\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "s-ign",
+        &format!(
+            "SERVICE_ID=s-ign\nEXEC={}\nARGUMENTS=ignore-term\nUSER=tester\nREADINESS_MODE=notify\nSTART_TIMEOUT=2000\nSTOP_TIMEOUT=600\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "s-backoff",
+        &format!(
+            "SERVICE_ID=s-backoff\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nSTOP_TIMEOUT=300\nRESTART_POLICY=always\nRESTART_DELAY=2500\nRESTART_LIMIT=5\n",
+            fx.helper.display()
+        ),
+    );
+
+    let clk = Arc::new(AtomicU64::new(100_000));
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk.clone())).unwrap();
+
+    // Launch s-startup (`no-ready` stays in Running with StartTimeout = 100_000 + 1_000 = 101_000).
+    assert!(mgr.queue_with_launch_options(
+        "s-startup",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("s-startup")
+            .is_some_and(|u| u.state == ServiceState::Running)
+    }));
+    let start_dl = mgr
+        .timer_deadline("s-startup", UnitTimerKind::StartTimeout)
+        .expect("StartTimeout must be armed");
+    assert_eq!(start_dl, 101_000);
+
+    // Reload immediately before startup deadline + repeat 5x while shifting slot index via `00-pad`!
+    fx.write_unit(
+        "00-pad",
+        &format!(
+            "SERVICE_ID=00-pad\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\n",
+            fx.helper.display()
+        ),
+    );
+    for tick in [100_500, 100_800, 100_900, 100_950, 100_990] {
+        clk.store(tick, Ordering::Release);
+        let (fr, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+        assert_eq!(fr, 0);
+        assert_eq!(
+            mgr.timer_deadline("s-startup", UnitTimerKind::StartTimeout),
+            Some(start_dl),
+            "startup deadline must NEVER extend on reload at clock={tick}"
+        );
+    }
+    // Fire at exact original deadline (101_000) deterministically!
+    clk.store(101_000, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+    assert_eq!(
+        mgr.unit_status("s-startup").unwrap().state,
+        ServiceState::Stopping
+    );
+    write_mock_cgroup_state(&cg_dir, "s-startup", false, &[]);
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_status("s-startup")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
+
+    // 2) Graceful stop (StopTermTimeout) -> reload -> SIGKILL escalation (StopKillReapTimeout) -> reload!
+    clk.store(200_000, Ordering::Release);
+    assert!(mgr.queue_with_launch_options(
+        "s-ign",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("s-ign")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    let (fs_code, _) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=s-ign\n",
+    );
+    assert_eq!(fs_code, 0);
+    let stop_term_dl = mgr
+        .timer_deadline("s-ign", UnitTimerKind::StopTermTimeout)
+        .expect("StopTermTimeout must be armed");
+    assert_eq!(stop_term_dl, 200_600);
+
+    clk.store(200_550, Ordering::Release);
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.timer_deadline("s-ign", UnitTimerKind::StopTermTimeout),
+        Some(stop_term_dl),
+        "StopTermTimeout must not reset during reload"
+    );
+
+    // Trigger SIGTERM -> SIGKILL escalation at exact deadline (200_600), arming StopKillReapTimeout.
+    clk.store(200_600, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+    let kill_reap_dl = mgr
+        .timer_deadline("s-ign", UnitTimerKind::StopKillReapTimeout)
+        .expect("StopKillReapTimeout must be armed after SIGKILL escalation");
+    assert_eq!(
+        kill_reap_dl,
+        200_600 + down_svcmgr::process::STOP_KILL_REAP_GRACE_MS
+    );
+
+    clk.store(202_500, Ordering::Release);
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.timer_deadline("s-ign", UnitTimerKind::StopKillReapTimeout),
+        Some(kill_reap_dl),
+        "StopKillReapTimeout must preserve exact deadline across reload after SIGKILL"
+    );
+
+    // Let SIGKILL reap complete -> transitions into cgroup drain (`CgroupDrainTimeout`), test reload during drain!
+    clk.store(210_000, Ordering::Release);
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.timer_deadline("s-ign", UnitTimerKind::CgroupDrainTimeout)
+            .is_some()
+    }));
+    let drain_dl = mgr
+        .timer_deadline("s-ign", UnitTimerKind::CgroupDrainTimeout)
+        .unwrap();
+    clk.store(211_500, Ordering::Release);
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.timer_deadline("s-ign", UnitTimerKind::CgroupDrainTimeout),
+        Some(drain_dl),
+        "CgroupDrainTimeout must preserve exact deadline across reload"
+    );
+    write_mock_cgroup_state(&cg_dir, "s-ign", false, &[]);
+    clk.store(drain_dl, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+    assert_eq!(
+        mgr.unit_status("s-ign").unwrap().state,
+        ServiceState::Stopped
+    );
+
+    // 3) RestartBackoff deadline preserved across reload!
+    clk.store(300_000, Ordering::Release);
+    assert!(mgr.queue_with_launch_options(
+        "s-backoff",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.timer_deadline("s-backoff", UnitTimerKind::CgroupDrainTimeout)
+            .is_some()
+    }));
+    write_mock_cgroup_state(&cg_dir, "s-backoff", false, &[]);
+    let bk_drain_dl = mgr
+        .timer_deadline("s-backoff", UnitTimerKind::CgroupDrainTimeout)
+        .unwrap();
+    clk.store(bk_drain_dl, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+    assert_eq!(
+        mgr.unit_status("s-backoff").unwrap().state,
+        ServiceState::Restarting
+    );
+    let backoff_dl = mgr
+        .timer_deadline("s-backoff", UnitTimerKind::RestartBackoff)
+        .unwrap();
+    assert_eq!(backoff_dl, bk_drain_dl + 2500);
+
+    clk.store(backoff_dl - 50, Ordering::Release);
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.timer_deadline("s-backoff", UnitTimerKind::RestartBackoff),
+        Some(backoff_dl),
+        "RestartBackoff must NOT be pushed forward on reload"
+    );
+    // Still Restarting before deadline, Queued/launched right AT exact deadline!
+    assert_eq!(
+        mgr.unit_status("s-backoff").unwrap().state,
+        ServiceState::Restarting
+    );
+    clk.store(backoff_dl, Ordering::Release);
+    let _ = mgr.process_expired_timers_now().unwrap();
+    assert_ne!(
+        mgr.unit_status("s-backoff").unwrap().state,
+        ServiceState::Restarting
+    );
+
+    mgr.begin_shutdown(clk.load(Ordering::Acquire));
+    write_mock_cgroup_state(&cg_dir, "s-backoff", false, &[]);
+    let _ = step_until(&mut mgr, 4000, |m| m.is_shutdown_complete());
+    mgr.cleanup_on_exit();
+
+    // 4) Reload during crash recovery (`RecoveryStopTimeout` & `RecoveryKillTimeout` preserved!).
+    let fx_rec = EnvFx::new("deadlines-recovery");
+    fx_rec.write_unit(
+        "rec-svc",
+        &format!(
+            "SERVICE_ID=rec-svc\nEXEC={}\nARGUMENTS=ignore-term\nUSER=tester\nREADINESS_MODE=none\nSTOP_TIMEOUT=1200\nRESTART_POLICY=never\n",
+            fx_rec.helper.display()
+        ),
+    );
+    let mut survivor = Command::new(&fx_rec.helper)
+        .arg("ignore-term")
+        .spawn()
+        .unwrap();
+    let surv_pid = survivor.id() as i32;
+    let surv_st = down_runtime::sysinfo::read_proc_starttime(surv_pid).unwrap();
+    fs::create_dir_all(&fx_rec.paths.state_dir).unwrap();
+    fs::set_permissions(&fx_rec.paths.run_dir, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fx_rec.paths.state_dir, Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fx_rec.paths.state_dir.join("rec-svc.meta"),
+        format!(
+            "SERVICE_ID=rec-svc\nPHASE=running\nGENERATION=1\nPARENT_MGR_PID=999992\nPARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nSTARTED_MONOTONIC_NS=1\nPID={surv_pid}\nPGID={surv_pid}\nSTARTTIME={surv_st}\nCONTAINED=0\n",
+            fx_rec.helper.display()
+        ),
+    )
+    .unwrap();
+
+    let rclk = Arc::new(AtomicU64::new(500_000));
+    let mut rcfg = fx_rec.manager_config();
+    rcfg.auto_start_units = false;
+    let mut rmgr = DownSvcmgr::start_with_clock(rcfg, Some(rclk.clone())).unwrap();
+    let rec_stop_dl = rmgr
+        .timer_deadline("rec-svc", UnitTimerKind::RecoveryStopTimeout)
+        .expect("RecoveryStopTimeout must be armed");
+    assert_eq!(rec_stop_dl, 501_200);
+
+    // Prepend new unit + reload right before RecoveryStopTimeout -> shifts slot 0 -> 1, exact deadline 501_200!
+    fx_rec.write_unit(
+        "00-rec-early",
+        &format!(
+            "SERVICE_ID=00-rec-early\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\n",
+            fx_rec.helper.display()
+        ),
+    );
+    rclk.store(501_100, Ordering::Release);
+    let _ = rpc_with_mgr(&mut rmgr, &fx_rec.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        rmgr.timer_deadline("rec-svc", UnitTimerKind::RecoveryStopTimeout),
+        Some(rec_stop_dl),
+        "RecoveryStopTimeout must retain exact deadline across reload"
+    );
+
+    // Advance to 501_200 -> escalates to SIGKILL (`RecoveryKillTimeout`), reload mid-grace -> preserves exact deadline!
+    rclk.store(501_200, Ordering::Release);
+    assert!(rmgr.process_expired_timers_now().unwrap() >= 1);
+    let rec_kill_dl = rmgr
+        .timer_deadline("rec-svc", UnitTimerKind::RecoveryKillTimeout)
+        .expect("RecoveryKillTimeout must be armed");
+    assert_eq!(
+        rec_kill_dl,
+        501_200 + down_svcmgr::process::STOP_KILL_REAP_GRACE_MS
+    );
+    rclk.store(501_900, Ordering::Release);
+    let _ = rpc_with_mgr(&mut rmgr, &fx_rec.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        rmgr.timer_deadline("rec-svc", UnitTimerKind::RecoveryKillTimeout),
+        Some(rec_kill_dl),
+        "RecoveryKillTimeout must retain exact deadline across reload"
+    );
+
+    let _ = survivor.wait();
+    rmgr.begin_shutdown(rclk.load(Ordering::Acquire));
+    assert!(step_until(&mut rmgr, 2000, |m| m.is_shutdown_complete()));
+    rmgr.cleanup_on_exit();
+}
+
+#[test]
+fn forced_epoll_registration_failure_does_not_record_false_registered_token() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("epoll-reg-fail");
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    fx.write_unit(
+        "alpha",
+        &format!(
+            "SERVICE_ID=alpha\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "beta",
+        &format!(
+            "SERVICE_ID=beta\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\n",
+            fx.helper.display()
+        ),
+    );
+    let mut mgr = DownSvcmgr::start(fx.manager_config()).unwrap();
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("alpha")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+            && m.unit_status("beta")
+                .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+
+    let alpha_stdout_tok = mgr
+        .expected_unit_token("alpha", UnitFdKind::Stdout)
+        .unwrap();
+    let beta_stdout_tok = mgr.expected_unit_token("beta", UnitFdKind::Stdout).unwrap();
+    assert!(mgr.is_token_registered(alpha_stdout_tok));
+    assert!(mgr.is_token_registered(beta_stdout_tok));
+
+    // Prepend `00-shift.service` so on RELOAD `alpha` moves from idx=0 -> idx=1 and `beta` moves idx=1 -> idx=2!
+    // Force epoll registration failure ONLY for `alpha`'s new Stdout token (`TOKEN_STDOUT_BASE + 1`).
+    fx.write_unit(
+        "00-shift",
+        &format!(
+            "SERVICE_ID=00-shift\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\n",
+            fx.helper.display()
+        ),
+    );
+    let expected_alpha_new_tok = alpha_stdout_tok + 1;
+    let expected_beta_new_tok = beta_stdout_tok + 1;
+    mgr.set_fail_epoll_token(expected_alpha_new_tok, true);
+
+    let (fr, rbody) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0, "reload={rbody}");
+
+    assert_eq!(
+        mgr.expected_unit_token("alpha", UnitFdKind::Stdout),
+        Some(expected_alpha_new_tok)
+    );
+    assert!(
+        !mgr.is_token_registered(expected_alpha_new_tok),
+        "failed epoll registration MUST NOT insert token into registered_fds"
+    );
+    assert!(
+        mgr.is_token_registered(expected_beta_new_tok),
+        "healthy sibling unit `beta` token must remain registered cleanly"
+    );
+
+    // Control plane and healthy units stay responsive despite forced epoll failure on one FD.
+    let (fp, pong) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Ping, "");
+    assert_eq!(fp, 0);
+    assert!(pong.contains("OK=1"));
 
     mgr.begin_shutdown(sys::monotonic_now_ms());
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
