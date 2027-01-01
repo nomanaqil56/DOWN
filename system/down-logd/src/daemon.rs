@@ -219,7 +219,8 @@ impl DownLogd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_temp_dir(label: &str) -> std::path::PathBuf {
@@ -232,6 +233,7 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
         dir
     }
 

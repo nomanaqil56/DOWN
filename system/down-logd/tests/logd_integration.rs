@@ -34,6 +34,11 @@ fn test_workspace(label: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    }
     dir
 }
 

@@ -50,6 +50,74 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Active,
+    Backup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerPolicy {
+    effective_uid: uid_t,
+    #[cfg(test)]
+    dir_uid_override: Option<uid_t>,
+    #[cfg(test)]
+    active_uid_override: Option<uid_t>,
+    #[cfg(test)]
+    backup_uid_override: Option<uid_t>,
+    #[cfg(test)]
+    fail_tighten_kind: Option<ErrorKind>,
+}
+
+impl OwnerPolicy {
+    fn from_process() -> Self {
+        Self {
+            effective_uid: unsafe { geteuid() },
+            #[cfg(test)]
+            dir_uid_override: None,
+            #[cfg(test)]
+            active_uid_override: None,
+            #[cfg(test)]
+            backup_uid_override: None,
+            #[cfg(test)]
+            fail_tighten_kind: None,
+        }
+    }
+
+    fn trusts_uid(self, uid: uid_t) -> bool {
+        if self.effective_uid == 0 {
+            uid == 0
+        } else {
+            uid == 0 || uid == self.effective_uid
+        }
+    }
+
+    fn dir_uid(self, meta: &fs::Metadata) -> uid_t {
+        #[cfg(test)]
+        if let Some(uid) = self.dir_uid_override {
+            return uid;
+        }
+        meta.uid()
+    }
+
+    fn entry_uid(self, meta: &fs::Metadata, _slot: EntryKind) -> uid_t {
+        #[cfg(test)]
+        match _slot {
+            EntryKind::Active => {
+                if let Some(uid) = self.active_uid_override {
+                    return uid;
+                }
+            }
+            EntryKind::Backup => {
+                if let Some(uid) = self.backup_uid_override {
+                    return uid;
+                }
+            }
+        }
+        meta.uid()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EntryInfo {
     len: usize,
     dev: u64,
@@ -102,6 +170,7 @@ pub struct LogWriter {
     mode: u32,
     rotations: u64,
     accounting_verified: bool,
+    owner_policy: OwnerPolicy,
     #[cfg(test)]
     fault: Option<RotationFault>,
 }
@@ -119,6 +188,22 @@ impl LogWriter {
         max_file_bytes: usize,
         backup_count: usize,
     ) -> Result<Self> {
+        Self::open_internal(
+            path,
+            mode,
+            max_file_bytes,
+            backup_count,
+            OwnerPolicy::from_process(),
+        )
+    }
+
+    fn open_internal(
+        path: &Path,
+        mode: u32,
+        max_file_bytes: usize,
+        backup_count: usize,
+        owner_policy: OwnerPolicy,
+    ) -> Result<Self> {
         if backup_count != SUPPORTED_BACKUP_COUNT {
             return Err(DownError::InvalidInput(
                 "only backup_count=1 is supported by LogWriter",
@@ -135,11 +220,14 @@ impl LogWriter {
             ));
         }
 
-        let (dir_file, active_name, backup_name, backup_path) = open_trusted_parent_dir(path)?;
+        let (dir_file, active_name, backup_name, backup_path) =
+            open_trusted_parent_dir(path, &owner_policy)?;
 
         let active_info = inspect_regular_entry(
             dir_file.as_raw_fd(),
             &active_name,
+            EntryKind::Active,
+            &owner_policy,
             mode,
             max_file_bytes,
             "active log file",
@@ -147,6 +235,8 @@ impl LogWriter {
         let backup_info = inspect_regular_entry(
             dir_file.as_raw_fd(),
             &backup_name,
+            EntryKind::Backup,
+            &owner_policy,
             mode,
             max_file_bytes,
             "backup log file",
@@ -163,11 +253,12 @@ impl LogWriter {
 
         let (file, bytes_written) = match state {
             RecoveryState::Fresh | RecoveryState::BackupOnly => {
-                let created = create_fresh_active(&dir_file, &active_name, mode)?;
+                let created = create_fresh_active(&dir_file, &active_name, mode, &owner_policy)?;
                 (created, 0)
             }
             RecoveryState::ActiveOnly(info) | RecoveryState::ActiveAndBackup(info) => {
-                let existing = open_existing_active(&dir_file, &active_name, mode, info)?;
+                let existing =
+                    open_existing_active(&dir_file, &active_name, mode, info, &owner_policy)?;
                 (existing, info.len)
             }
         };
@@ -185,6 +276,7 @@ impl LogWriter {
             mode,
             rotations: 0,
             accounting_verified: true,
+            owner_policy,
             #[cfg(test)]
             fault: None,
         })
@@ -342,14 +434,29 @@ impl LogWriter {
     }
 
     pub fn total_bytes_retained(&self) -> Result<u64> {
-        let active_len = entry_len_if_present(self.dir_file.as_raw_fd(), &self.active_name)?;
-        let backup_len = entry_len_if_present(self.dir_file.as_raw_fd(), &self.backup_name)?;
+        let active_len = entry_len_if_present(
+            self.dir_file.as_raw_fd(),
+            &self.active_name,
+            EntryKind::Active,
+            &self.owner_policy,
+        )?;
+        let backup_len = entry_len_if_present(
+            self.dir_file.as_raw_fd(),
+            &self.backup_name,
+            EntryKind::Backup,
+            &self.owner_policy,
+        )?;
         Ok(active_len.saturating_add(backup_len))
     }
 
     #[cfg(test)]
     pub(crate) fn set_fault(&mut self, fault: Option<RotationFault>) {
         self.fault = fault;
+    }
+
+    #[cfg(test)]
+    fn set_owner_policy(&mut self, owner_policy: OwnerPolicy) {
+        self.owner_policy = owner_policy;
     }
 
     #[cfg(test)]
@@ -361,6 +468,8 @@ impl LogWriter {
         inspect_regular_entry(
             self.dir_file.as_raw_fd(),
             &self.backup_name,
+            EntryKind::Backup,
+            &self.owner_policy,
             self.mode,
             self.max_file_bytes,
             "backup log file",
@@ -368,18 +477,30 @@ impl LogWriter {
         match inspect_regular_entry(
             self.dir_file.as_raw_fd(),
             &self.active_name,
+            EntryKind::Active,
+            &self.owner_policy,
             self.mode,
             self.max_file_bytes,
             "active log file",
         )? {
             Some(info) => {
-                let opened =
-                    open_existing_active(&self.dir_file, &self.active_name, self.mode, info)?;
+                let opened = open_existing_active(
+                    &self.dir_file,
+                    &self.active_name,
+                    self.mode,
+                    info,
+                    &self.owner_policy,
+                )?;
                 self.file = Some(opened);
                 self.bytes_written = info.len;
             }
             None => {
-                let created = create_fresh_active(&self.dir_file, &self.active_name, self.mode)?;
+                let created = create_fresh_active(
+                    &self.dir_file,
+                    &self.active_name,
+                    self.mode,
+                    &self.owner_policy,
+                )?;
                 self.file = Some(created);
                 self.bytes_written = 0;
             }
@@ -389,10 +510,12 @@ impl LogWriter {
 
     fn rotate(&mut self) -> Result<()> {
         // Re-validate backup and active entries right before rotating so external symlinks,
-        // directories, or tampered paths fail closed before modifying either log file.
+        // unexpected file owners, directories, or tampered paths fail closed before modifying either log file.
         inspect_regular_entry(
             self.dir_file.as_raw_fd(),
             &self.backup_name,
+            EntryKind::Backup,
+            &self.owner_policy,
             self.mode,
             self.max_file_bytes,
             "backup log file",
@@ -400,6 +523,8 @@ impl LogWriter {
         let active_info = inspect_regular_entry(
             self.dir_file.as_raw_fd(),
             &self.active_name,
+            EntryKind::Active,
+            &self.owner_policy,
             self.mode,
             self.max_file_bytes,
             "active log file",
@@ -454,7 +579,12 @@ impl LogWriter {
             )));
         }
 
-        match create_fresh_active(&self.dir_file, &self.active_name, self.mode) {
+        match create_fresh_active(
+            &self.dir_file,
+            &self.active_name,
+            self.mode,
+            &self.owner_policy,
+        ) {
             Ok(new_active) => {
                 self.file = Some(new_active);
                 self.bytes_written = 0;
@@ -469,14 +599,23 @@ impl LogWriter {
     }
 
     fn reopen_active_after_failed_rename(&mut self, expected: EntryInfo) -> Result<()> {
-        let opened = open_existing_active(&self.dir_file, &self.active_name, self.mode, expected)?;
+        let opened = open_existing_active(
+            &self.dir_file,
+            &self.active_name,
+            self.mode,
+            expected,
+            &self.owner_policy,
+        )?;
         self.file = Some(opened);
         self.bytes_written = expected.len;
         Ok(())
     }
 }
 
-fn open_trusted_parent_dir(log_path: &Path) -> Result<(File, CString, CString, PathBuf)> {
+fn open_trusted_parent_dir(
+    log_path: &Path,
+    policy: &OwnerPolicy,
+) -> Result<(File, CString, CString, PathBuf)> {
     let raw_bytes = log_path.as_os_str().as_bytes();
     if raw_bytes.is_empty() || raw_bytes.ends_with(b"/") {
         return Err(DownError::InvalidInput("log_file must name a regular file"));
@@ -528,9 +667,8 @@ fn open_trusted_parent_dir(log_path: &Path) -> Result<(File, CString, CString, P
         return Err(DownError::InvalidInput("log parent is not a directory"));
     }
 
-    let euid = unsafe { geteuid() };
-    let dir_uid = dir_meta.uid();
-    if dir_uid != 0 && dir_uid != euid {
+    let dir_uid = policy.dir_uid(&dir_meta);
+    if !policy.trusts_uid(dir_uid) {
         return Err(DownError::InvalidInput(
             "log parent directory is owned by an untrusted user",
         ));
@@ -541,13 +679,31 @@ fn open_trusted_parent_dir(log_path: &Path) -> Result<(File, CString, CString, P
             "refusing world-writable non-sticky log parent directory",
         ));
     }
+    if (dir_mode & 0o020) != 0 && (dir_mode & 0o1000) == 0 {
+        return Err(DownError::InvalidInput(
+            "refusing group-writable non-sticky log parent directory",
+        ));
+    }
 
     Ok((dir_file, active_name, backup_name, backup_path))
+}
+
+fn verify_entry_owner(meta: &fs::Metadata, slot: EntryKind, policy: &OwnerPolicy) -> Result<()> {
+    let owner_uid = policy.entry_uid(meta, slot);
+    if !policy.trusts_uid(owner_uid) {
+        return Err(DownError::InvalidInput(match slot {
+            EntryKind::Active => "active log file is owned by an untrusted user",
+            EntryKind::Backup => "backup log file is owned by an untrusted user",
+        }));
+    }
+    Ok(())
 }
 
 fn inspect_regular_entry(
     dir_fd: RawFd,
     name: &CStr,
+    slot: EntryKind,
+    policy: &OwnerPolicy,
     configured_mode: u32,
     max_bytes: usize,
     what: &'static str,
@@ -571,6 +727,10 @@ fn inspect_regular_entry(
         return Err(DownError::InvalidInput("log output is not a regular file"));
     }
 
+    // Validate ownership before size accounting or tightening permissions so untrusted
+    // attacker-owned files are never mutated in place.
+    verify_entry_owner(&meta, slot, policy)?;
+
     let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     if len > max_bytes {
         return Err(DownError::LimitExceeded {
@@ -580,7 +740,7 @@ fn inspect_regular_entry(
         });
     }
 
-    tighten_permissions(&file, &meta, configured_mode)?;
+    tighten_permissions(&file, &meta, configured_mode, policy)?;
 
     Ok(Some(EntryInfo {
         len,
@@ -589,7 +749,12 @@ fn inspect_regular_entry(
     }))
 }
 
-fn create_fresh_active(dir_file: &File, active_name: &CStr, mode: u32) -> Result<File> {
+fn create_fresh_active(
+    dir_file: &File,
+    active_name: &CStr,
+    mode: u32,
+    policy: &OwnerPolicy,
+) -> Result<File> {
     let file = match openat_file(
         dir_file.as_raw_fd(),
         active_name,
@@ -611,7 +776,8 @@ fn create_fresh_active(dir_file: &File, active_name: &CStr, mode: u32) -> Result
             "newly created active log file failed invariant check",
         ));
     }
-    tighten_permissions(&file, &meta, mode)?;
+    verify_entry_owner(&meta, EntryKind::Active, policy)?;
+    tighten_permissions(&file, &meta, mode, policy)?;
     sync_dir_best_effort(dir_file)?;
     Ok(file)
 }
@@ -621,6 +787,7 @@ fn open_existing_active(
     active_name: &CStr,
     mode: u32,
     expected: EntryInfo,
+    policy: &OwnerPolicy,
 ) -> Result<File> {
     let file = match openat_file(
         dir_file.as_raw_fd(),
@@ -646,20 +813,38 @@ fn open_existing_active(
             "active log path changed during startup open",
         ));
     }
-    tighten_permissions(&file, &meta, mode)?;
+    verify_entry_owner(&meta, EntryKind::Active, policy)?;
+    tighten_permissions(&file, &meta, mode, policy)?;
     Ok(file)
 }
 
-fn tighten_permissions(file: &File, meta: &fs::Metadata, configured_mode: u32) -> Result<()> {
+fn tighten_permissions(
+    file: &File,
+    meta: &fs::Metadata,
+    configured_mode: u32,
+    _policy: &OwnerPolicy,
+) -> Result<()> {
     let current_mode = meta.mode() & 0o777;
     let tightened = current_mode & configured_mode;
     if current_mode != tightened {
+        #[cfg(test)]
+        if let Some(kind) = _policy.fail_tighten_kind {
+            return Err(DownError::Io(io::Error::new(
+                kind,
+                "injected permission tightening failure",
+            )));
+        }
         file.set_permissions(Permissions::from_mode(tightened))?;
     }
     Ok(())
 }
 
-fn entry_len_if_present(dir_fd: RawFd, name: &CStr) -> Result<u64> {
+fn entry_len_if_present(
+    dir_fd: RawFd,
+    name: &CStr,
+    slot: EntryKind,
+    policy: &OwnerPolicy,
+) -> Result<u64> {
     match openat_file(
         dir_fd,
         name,
@@ -671,6 +856,7 @@ fn entry_len_if_present(dir_fd: RawFd, name: &CStr) -> Result<u64> {
             if !meta.file_type().is_file() {
                 return Err(DownError::InvalidInput("log entry is not a regular file"));
             }
+            verify_entry_owner(&meta, slot, policy)?;
             Ok(meta.len())
         }
         Err(DownError::Io(ref err)) if err.kind() == ErrorKind::NotFound => Ok(0),
@@ -825,7 +1011,9 @@ mod tests {
         let backup_path = backup_path_for(&ro_path);
         fs::write(&ro_path, b"seed\n").unwrap();
         let ro_file = File::open(&ro_path).unwrap();
-        let (dir_file, active_name, backup_name, _) = open_trusted_parent_dir(&ro_path).unwrap();
+        let owner_policy = OwnerPolicy::from_process();
+        let (dir_file, active_name, backup_name, _) =
+            open_trusted_parent_dir(&ro_path, &owner_policy).unwrap();
         let mut failing_writer = LogWriter {
             path: ro_path.clone(),
             backup_path,
@@ -839,6 +1027,7 @@ mod tests {
             mode: 0o640,
             rotations: 0,
             accounting_verified: true,
+            owner_policy,
             fault: None,
         };
         let err = failing_writer.write_record(b"fail\n").unwrap_err();
@@ -1275,6 +1464,233 @@ mod tests {
             Err(DownError::InvalidInput(_))
         ));
         assert_eq!(fs::metadata(&log_path).unwrap().len(), 229);
+    }
+
+    #[test]
+    fn accepts_root_owned_active_and_backup_logs() {
+        // 1) Under root daemon policy (euid == 0), root-owned active & backup logs succeed and tighten permissions.
+        let dir = TempDir::new("root-owned");
+        let log_path = dir.log();
+        let bak_path = backup_path_for(&log_path);
+        fs::write(&log_path, b"root-active\n").unwrap();
+        fs::write(&bak_path, b"root-backup\n").unwrap();
+        fs::set_permissions(&log_path, Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&bak_path, Permissions::from_mode(0o644)).unwrap();
+
+        let root_policy = OwnerPolicy {
+            effective_uid: 0,
+            dir_uid_override: Some(0),
+            active_uid_override: Some(0),
+            backup_uid_override: Some(0),
+            fail_tighten_kind: None,
+        };
+        let mut writer = LogWriter::open_internal(&log_path, 0o640, 256, 1, root_policy).unwrap();
+        assert_eq!(file_mode_bits(&log_path).unwrap(), 0o640);
+        assert_eq!(file_mode_bits(&bak_path).unwrap(), 0o640);
+        assert_eq!(writer.bytes_written(), 12);
+
+        let large = format!("{}\n", "R".repeat(250));
+        writer.write_record(large.as_bytes()).unwrap();
+        assert_eq!(writer.rotations(), 1);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "root-active\n");
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), large);
+
+        // 2) Under explicitly supported non-root dev policy, compliant (0o640) root-owned active & backup logs are trusted.
+        let dev_dir = TempDir::new("dev-sees-root");
+        let dev_log = dev_dir.log();
+        let dev_bak = backup_path_for(&dev_log);
+        fs::write(&dev_log, b"dev-root-active\n").unwrap();
+        fs::write(&dev_bak, b"dev-root-backup\n").unwrap();
+        fs::set_permissions(&dev_log, Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&dev_bak, Permissions::from_mode(0o640)).unwrap();
+
+        let dev_policy = OwnerPolicy {
+            effective_uid: unsafe { geteuid().max(1000) },
+            dir_uid_override: None,
+            active_uid_override: Some(0),
+            backup_uid_override: Some(0),
+            fail_tighten_kind: None,
+        };
+        let mut dev_writer = LogWriter::open_internal(&dev_log, 0o640, 256, 1, dev_policy).unwrap();
+        dev_writer.write_record(b"appended\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&dev_log).unwrap(),
+            "dev-root-active\nappended\n"
+        );
+    }
+
+    #[test]
+    fn rejects_unexpected_owner_active_and_backup_without_chmod_or_write() {
+        // 1) Root daemon (euid == 0) rejects a real non-root file on disk using actual meta.uid() (or non-root override if running as uid 0).
+        let dir = TempDir::new("untrusted-active");
+        let log_path = dir.log();
+        let bak_path = backup_path_for(&log_path);
+        fs::write(&log_path, b"attacker-active\n").unwrap();
+        fs::set_permissions(&log_path, Permissions::from_mode(0o666)).unwrap();
+
+        let real_uid = unsafe { geteuid() };
+        let attacker_uid_for_root_test = if real_uid != 0 { None } else { Some(65534) };
+        let root_policy = OwnerPolicy {
+            effective_uid: 0,
+            dir_uid_override: Some(0),
+            active_uid_override: attacker_uid_for_root_test,
+            backup_uid_override: Some(0),
+            fail_tighten_kind: None,
+        };
+        let err = LogWriter::open_internal(&log_path, 0o640, 256, 1, root_policy)
+            .err()
+            .expect("untrusted active owner must be rejected");
+        assert!(matches!(err, DownError::InvalidInput(msg) if msg.contains("untrusted user")));
+        // Attacker file must not be chmodded, truncated, or modified.
+        assert_eq!(file_mode_bits(&log_path).unwrap(), 0o666);
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "attacker-active\n");
+
+        // 2) Unexpected owner on backup file on startup must be rejected before chmod/active creation.
+        fs::remove_file(&log_path).unwrap();
+        fs::write(&bak_path, b"attacker-backup\n").unwrap();
+        fs::set_permissions(&bak_path, Permissions::from_mode(0o666)).unwrap();
+        let bad_bak_policy = OwnerPolicy {
+            effective_uid: unsafe { geteuid().max(1000) },
+            dir_uid_override: None,
+            active_uid_override: None,
+            backup_uid_override: Some(65534),
+            fail_tighten_kind: None,
+        };
+        let bak_err = LogWriter::open_internal(&log_path, 0o640, 256, 1, bad_bak_policy)
+            .err()
+            .expect("untrusted backup owner must be rejected");
+        assert!(matches!(bak_err, DownError::InvalidInput(msg) if msg.contains("untrusted user")));
+        assert_eq!(file_mode_bits(&bak_path).unwrap(), 0o666);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "attacker-backup\n");
+        assert!(!log_path.exists());
+
+        // 3) Unexpected backup file dropped before rotation fails closed without chmod or overwriting backup.
+        fs::remove_file(&bak_path).unwrap();
+        let mut live = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let fill = format!("{}\n", "L".repeat(200));
+        live.write_record(fill.as_bytes()).unwrap();
+        fs::write(&bak_path, b"victim-bak\n").unwrap();
+        fs::set_permissions(&bak_path, Permissions::from_mode(0o666)).unwrap();
+        live.set_owner_policy(bad_bak_policy);
+        let rot_err = live.write_record(fill.as_bytes()).unwrap_err();
+        assert!(matches!(rot_err, DownError::InvalidInput(_)));
+        assert_eq!(live.rotations(), 0);
+        assert_eq!(file_mode_bits(&bak_path).unwrap(), 0o666);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "victim-bak\n");
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), fill);
+    }
+
+    #[test]
+    fn enforces_parent_directory_group_world_sticky_and_owner_trust() {
+        // 1) World-writable non-sticky directory (0o777) must fail closed without creating files.
+        let dir_ww = TempDir::new("parent-ww");
+        fs::set_permissions(&dir_ww.path, Permissions::from_mode(0o777)).unwrap();
+        let ww_log = dir_ww.log();
+        assert!(matches!(
+            LogWriter::open(&ww_log, 0o640, 256),
+            Err(DownError::InvalidInput(msg)) if msg.contains("world-writable")
+        ));
+        assert!(!ww_log.exists());
+
+        // 2) World-writable sticky directory (0o1777, matching `/var/log -> ../tmp`) is allowed and rotates cleanly.
+        let dir_sticky = TempDir::new("parent-sticky");
+        fs::set_permissions(&dir_sticky.path, Permissions::from_mode(0o1777)).unwrap();
+        let sticky_log = dir_sticky.log();
+        let sticky_bak = backup_path_for(&sticky_log);
+        let mut w_sticky = LogWriter::open(&sticky_log, 0o640, 256).unwrap();
+        let rec = format!("{}\n", "S".repeat(200));
+        w_sticky.write_record(rec.as_bytes()).unwrap();
+        w_sticky.write_record(rec.as_bytes()).unwrap();
+        assert_eq!(w_sticky.rotations(), 1);
+        assert_eq!(fs::read_to_string(&sticky_bak).unwrap(), rec);
+
+        // 3) Group-writable non-sticky directories (0o770 and 0o775) must be rejected without touching files.
+        for bad_mode in [0o770, 0o775] {
+            let dir_gw = TempDir::new("parent-gw");
+            fs::set_permissions(&dir_gw.path, Permissions::from_mode(bad_mode)).unwrap();
+            let gw_log = dir_gw.log();
+            assert!(matches!(
+                LogWriter::open(&gw_log, 0o640, 256),
+                Err(DownError::InvalidInput(msg)) if msg.contains("group-writable")
+            ));
+            assert!(!gw_log.exists());
+        }
+
+        // 4) Parent owned by an unexpected user is rejected without creating files.
+        let dir_owner = TempDir::new("parent-bad-owner");
+        let owner_log = dir_owner.log();
+        let bad_dir_policy = OwnerPolicy {
+            effective_uid: unsafe { geteuid().max(1000) },
+            dir_uid_override: Some(65534),
+            active_uid_override: None,
+            backup_uid_override: None,
+            fail_tighten_kind: None,
+        };
+        assert!(matches!(
+            LogWriter::open_internal(&owner_log, 0o640, 256, 1, bad_dir_policy),
+            Err(DownError::InvalidInput(msg)) if msg.contains("untrusted user")
+        ));
+        assert!(!owner_log.exists());
+    }
+
+    #[test]
+    fn refuses_symlink_backup_and_permission_tightening_failure_safely() {
+        // 1) Symlink at backup path `.1` is refused on startup AND prior to rotation without modifying target.
+        let dir_bak = TempDir::new("sym-bak");
+        let log_path = dir_bak.log();
+        let bak_path = backup_path_for(&log_path);
+        let bak_target = dir_bak.path.join("victim-target.txt");
+        fs::write(&bak_target, b"keep-victim\n").unwrap();
+        symlink(&bak_target, &bak_path).unwrap();
+
+        assert!(matches!(
+            LogWriter::open(&log_path, 0o640, 256),
+            Err(DownError::InvalidInput(msg)) if msg.contains("symlink")
+        ));
+        assert!(!log_path.exists());
+        assert_eq!(fs::read_to_string(&bak_target).unwrap(), "keep-victim\n");
+        fs::remove_file(&bak_path).unwrap();
+
+        // Symlink introduced before rotation must also abort rotation without harming target.
+        let mut live = LogWriter::open(&log_path, 0o640, 256).unwrap();
+        let fill = format!("{}\n", "T".repeat(200));
+        live.write_record(fill.as_bytes()).unwrap();
+        symlink(&bak_target, &bak_path).unwrap();
+        assert!(matches!(
+            live.write_record(fill.as_bytes()),
+            Err(DownError::InvalidInput(msg)) if msg.contains("symlink")
+        ));
+        assert_eq!(live.rotations(), 0);
+        assert_eq!(fs::read_to_string(&bak_target).unwrap(), "keep-victim\n");
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), fill);
+
+        // 2) Permission-tightening failure on startup active (0o644) or backup (0o644) fails closed cleanly.
+        let dir_chmod = TempDir::new("tighten-fail");
+        let chmod_log = dir_chmod.log();
+        let chmod_bak = backup_path_for(&chmod_log);
+        fs::write(&chmod_log, b"existing-active\n").unwrap();
+        fs::write(&chmod_bak, b"existing-backup\n").unwrap();
+        fs::set_permissions(&chmod_log, Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&chmod_bak, Permissions::from_mode(0o644)).unwrap();
+
+        let fail_tighten_policy = OwnerPolicy {
+            effective_uid: unsafe { geteuid() },
+            dir_uid_override: None,
+            active_uid_override: None,
+            backup_uid_override: None,
+            fail_tighten_kind: Some(ErrorKind::PermissionDenied),
+        };
+        let chmod_err = LogWriter::open_internal(&chmod_log, 0o640, 256, 1, fail_tighten_policy)
+            .err()
+            .expect("chmod failure must fail closed");
+        assert!(matches!(
+            chmod_err,
+            DownError::Io(ref err) if err.kind() == ErrorKind::PermissionDenied
+        ));
+        assert_eq!(file_mode_bits(&chmod_log).unwrap(), 0o644);
+        assert_eq!(file_mode_bits(&chmod_bak).unwrap(), 0o644);
+        assert_eq!(fs::read_to_string(&chmod_log).unwrap(), "existing-active\n");
+        assert_eq!(fs::read_to_string(&chmod_bak).unwrap(), "existing-backup\n");
     }
 
     #[test]
