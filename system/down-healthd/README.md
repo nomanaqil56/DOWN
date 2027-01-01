@@ -26,4 +26,4 @@ See [`docs/architecture/health-monitoring.md`](../../docs/architecture/health-mo
 ## Measured ARM64 QEMU Footprint
 
 - **Stripped ARM64 PIE ELF (`aarch64-linux-size`)**: `397,976` bytes total (`text=380674`, `data=11656`, `bss=256`, `dec=392586`), dynamically linking `libgcc_s.so.1` and `libc.so.6`.
-- **Live QEMU `cortex-a53` (`Linux 6.18.7`)**: `Threads: 1`, `Pss: 673 kB`, `VmRSS: 1,820 kB`, `Private_Dirty: 164 kB`, `VmSize: 3,200 kB`, `VmStk: 132 kB` (sampled after init restart recovery under BusyBox PID 1).
+- **Live QEMU `cortex-a53` (`Linux 6.18.7`, `-m 256M`)**: `Threads: 1`, `Pss: 655 kB`, `VmRSS: 1,756 kB`, `Private_Dirty: 168 kB`, `VmSize: 3,180 kB`, `VmStk: 132 kB` (with `S20down-healthd` restart and stale-PID start recovery verified under BusyBox PID 1).

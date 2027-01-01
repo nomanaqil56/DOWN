@@ -78,21 +78,21 @@ Unknown configuration keys, invalid `log_file` names, insecure permissions (such
   - `(absent, absent)` / `(active <= limit, absent)` / `(active <= limit, backup <= limit)`: preserves valid existing active and backup files without truncating, tightens overly permissive modes via `fchmod`, and appends from existing size.
   - `(absent, backup <= limit)` *(interrupted rotation after `renameat` before creating new active file, or active creation failure)*: preserves `.1` intact, creates a fresh restrictive active file, syncs the directory, and resumes logging safely.
   - Any symlink (active or `.1`), non-regular file (directory, FIFO, socket), or pre-existing oversized `active` / `.1` (`> max_file_bytes`) fails closed on startup and before rotation without silently truncating or deleting logs.
-- **Parent-directory trust boundary**:
-  - In Buildroot target rootfs, `/var/log -> ../tmp` resolves to `tmpfs` (`1777`, sticky `root:root`). `down-logd` resolves the parent directory once (`O_RDONLY | O_DIRECTORY`), validates it is owned by `root` (`uid=0`) or effective UID without world-writable non-sticky bits, and anchors every active/backup inspection, rename, and `O_NOFOLLOW` open directly to that directory descriptor so unprivileged processes cannot unlink/replace `root`-owned log entries or trick path lookups through symlinks.
+- **Parent-directory & file-ownership trust boundary**:
+  - In Buildroot target rootfs, `/var/log -> ../tmp` resolves to `tmpfs` (`1777`, sticky `root:root`). `down-logd` resolves the parent directory once (`O_RDONLY | O_DIRECTORY`), validates it is owned by `root` (`uid=0`) or effective UID without world-writable non-sticky bits, validates file ownership of active and `.1` backup entries (`uid == 0` as root, or `uid == 0 || uid == effective_uid` otherwise) **before** `fchmod` permission tightening or writes, and anchors every active/backup inspection, rename, and `O_NOFOLLOW` open directly to that directory descriptor so unprivileged processes cannot unlink/replace `root`-owned log entries or trick path lookups through symlinks.
 - **Event loop & graceful shutdown**: Single-threaded `Epoll` + `SignalFd` (`SIGTERM`, `SIGINT`), no worker threads or async runtimes, and no recursive logging through `down-logd` itself. Emits `READY=1` via `NOTIFY_SOCKET` after socket and log storage initialize; on `SIGTERM`/`SIGINT`, halts further datagram ingestion immediately, flushes/syncs active data + directory metadata, and emits `STOPPING=1`. Note that on minimal Linux `6.18.7`, kernel `net.unix.max_dgram_qlen` defaults to `10`.
 
-## Measured Artifacts & Resource Limits (Milestone 3.3.3B)
+## Measured Artifacts & Resource Limits (Post-Remediation Baseline)
 
 - **Workspace dependency graph (`cargo tree --workspace --offline`)**: `down-logd v0.1.0 -> down-runtime v0.1.0` (`0` external dependencies, `0` worker threads).
-- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `311,944` bytes (`text=295969, data=9960, bss=232, dec=306161`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
-- **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup` under `down-svcmgr`)**:
+- **Buildroot ARM64 stripped ELF (`/usr/bin/down-logd`)**: `311,944` bytes (`text=296533, data=9960, bss=232, dec=306725`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
+- **Measured QEMU ARM64 idle runtime footprint (`/proc/<pid>/status` & `smaps_rollup` under `down-svcmgr`, `-m 256M`)**:
   - `Threads`: `1`
-  - `VmSize`: `3,900 kB` (`VmStk`: `132 kB`)
-  - `VmRSS`: `1,652 kB`
-  - `Pss`: **`554 kB`** (`Private_Dirty`: `104 kB`)
-- **Measured QEMU ARM64 rotation burst (`1,400` records, `262,144 B` active + `262,144 B` `.1`)**:
-  - Active `/var/log/down.log`: `163,994 B` (`0640`, `0:0`), rotated `/var/log/down.log.1`: `261,703 B` (`0640`, `0:0`), combined: `425,697 B <= 524,288 B` (`512 KiB`), zero `.log.2`, preserved across `down-svcmgr` restart and subsequent append (`164,170 B`).
+  - `VmSize`: `3,236 kB` (`VmStk`: `132 kB`)
+  - `VmRSS`: `1,764 kB`
+  - `Pss`: **`571 kB`** (`Private_Dirty`: `104 kB`)
+- **Historical QEMU ARM64 rotation burst (Milestone 3.3.3B, `1,400` records, `262,144 B` active + `262,144 B` `.1`)**:
+  - Active `/var/log/down.log`: `163,994 B` (`0640`, `0:0`), rotated `/var/log/down.log.1`: `261,703 B` (`0640`, `0:0`), combined: `425,697 B <= 524,288 B` (`512 KiB`), zero `.log.2`, preserved across `down-svcmgr` restart and subsequent append (`164,170 B`). Post-remediation disposable QEMU test (`max_file_bytes=512`, `backup_count=1`) also verified `428 B` active + `428 B` `.1` (`0640` `0:0`) and non-root owner refusal without `chmod`/write.
 
 ## Build & Testing Commands
 

@@ -103,11 +103,11 @@ cargo tree --workspace --offline
 /mnt/d/DOWN/PROJECT/down-system/scripts/build-down.sh
 ```
 
-Cross-compilation uses workspace [`.cargo/config.toml`](../../.cargo/config.toml) (and inside Buildroot, explicit `$(TARGET_CC)` + `--sysroot=$(STAGING_DIR)` env vars set by `down-system.mk`) so `aarch64-linux-gcc` links binaries against Buildroot's ARM64 glibc `2.44` sysroot.
+Cross-compilation uses workspace [`.cargo/config.toml`](../../.cargo/config.toml) (invoking [`scripts/down-aarch64-cc.sh`](../../scripts/down-aarch64-cc.sh), parameterizable via `DOWN_BUILDROOT_OUT` / `BUILDROOT_OUT`) and, inside Buildroot, explicit `$(TARGET_CC)` + `--sysroot=$(STAGING_DIR)` env vars set by `DOWN_BUILD_RUST_PACKAGE` in [`external.mk`](../../buildroot/down-external/external.mk).
 
-## Measured Artifacts (Milestone 3.3.1A)
+## Measured Artifacts (Historical M3.3.1A Baseline & Current Size)
 
 - `cargo tree --workspace --offline`: `down-info v0.1.0 -> down-runtime v0.1.0` (0 external dependencies).
-- Workspace ARM64 release library (`target/aarch64-unknown-linux-gnu/release/libdown_runtime.rlib`): `528,524` bytes.
-- Buildroot target executable (`/usr/bin/down-info`, stripped ARM64 PIE ELF linking `down-runtime`): `320,136` bytes (`text=305265, data=10328, bss=200`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
-- QEMU ARM64 (`Linux 6.18.7`, glibc `2.44`) runtime test execution: `24/24` `down-runtime` tests passed (`--test-threads=1`, `0.11s`), plus `down-info` live execution passed.
+- Workspace ARM64 release library (`target/aarch64-unknown-linux-gnu/release/libdown_runtime.rlib`): `579,548` bytes (`528,524` bytes in M3.3.1A).
+- Buildroot target executable (`/usr/bin/down-info`, stripped ARM64 PIE ELF linking `down-runtime`): `320,136` bytes (`text=305297, data=10328, bss=200`), dynamic `NEEDED`: `libgcc_s.so.1`, `libc.so.6`.
+- Current `down-runtime` host test suite: `30/30` passed (M3.3.1A historical QEMU test execution: `24/24` `down-runtime` tests + `down-info` live execution).

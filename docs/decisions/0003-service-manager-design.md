@@ -1,6 +1,6 @@
 # ADR-0003: DOWN Service Manager (`down-svcmgr`) Design Decisions
 
-- **Status**: Accepted (Implemented in Milestones 3.3.2B & 3.3.3D)
+- **Status**: Accepted (Phase 1 Implemented in Milestone 3.3.2B; Stage 1 Cgroup v2 Process Containment Implemented in Milestone 3.3.3D; Stage 2/3 Resource Controller Limits Deferred)
 - **Date**: 2026-12-30
 - **Milestone**: 3.3.2A — Service Manager Architecture and Engineering Specification
 

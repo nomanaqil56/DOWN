@@ -24,5 +24,5 @@ Centralized, single-threaded, `epoll`-driven service manager and process supervi
 
 ## Measured ARM64 QEMU Footprint
 
-- Stripped ARM64 PIE ELF (`aarch64-linux-size`): `582,296` bytes total (`text=556664`, `data=20344`, `bss=256`).
-- Live QEMU `cortex-a53` (`Linux 6.18.7`, unified `cgroup2` active under `/sys/fs/cgroup/down/manager`): `Threads: 1`, `Pss: 868 kB`, `VmRSS: 2,092 kB`, `Private_Dirty: 220 kB`, `VmSize: 4,016 kB`, `VmStk: 132 kB`.
+- Stripped ARM64 PIE ELF (`aarch64-linux-size`): `610,968` bytes (`text=583936`, `data=21496`, `bss=256`, `dec=605688`).
+- Live QEMU `cortex-a53` (`Linux 6.18.7`, `-m 256M`, unified `cgroup2` active under `/sys/fs/cgroup/down/manager`): `Threads: 1`, `Pss: 893 kB`, `VmRSS: 2,148 kB`, `Private_Dirty: 164 kB`, `VmSize: 4,908 kB`, `VmStk: 132 kB`.

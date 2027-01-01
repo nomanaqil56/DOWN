@@ -1,7 +1,7 @@
 # DOWN Init Architecture (`down-init`)
 
 - **Milestone**: M3.3.4A — `down-init` (Future PID 1) Architecture and Engineering Design
-- **Status**: **Specification ONLY (NOT yet implemented)**; BusyBox `/sbin/init` remains the active PID 1 across `BR2_INIT_BUSYBOX=y` until Milestone M3.3.4B implementation and Stage 2 acceptance + recovery gates pass
+- **Status**: **Design Drafted — Awaiting Independent Approval (`M3.3.4B` NOT Started; `H1–H9` & `Q1–Q11` Designed Only — NOT Executed)**; BusyBox `/sbin/init` remains the active PID 1 across `BR2_INIT_BUSYBOX=y` until Milestone M3.3.4B implementation and Stage 2 acceptance + recovery gates pass
 - **Primary Component**: Future `system/down-init/` (`/usr/bin/down-init`)
 - **Decision Record**: [ADR-0005](../decisions/0005-down-init-architecture.md)
 - **Baseline Platform**: Linux `6.18.7` (`aarch64`, QEMU `virt` `cortex-a53`), glibc `2.44`, Rust `1.101.0` (edition `2024`), Buildroot `2026.11` (`buildroot/down-external/`)

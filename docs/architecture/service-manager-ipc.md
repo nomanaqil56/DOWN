@@ -1,7 +1,7 @@
 # DOWN Service Manager IPC, Resource Ownership, Security & Boot Coexistence
 
-- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Implemented in [`system/down-svcmgr/src/ipc.rs`](../../system/down-svcmgr/src/ipc.rs), [`notify.rs`](../../system/down-svcmgr/src/notify.rs), & [`main.rs`](../../system/down-svcmgr/src/main.rs))
-- **Status**: Implemented & QEMU Verified (`/run/down/svcmgr.sock`, `/run/down/notify.sock`, `down-svcmgr ctl`, and `/etc/init.d/S15down-svcmgr`). Cgroup v2 containment extensions remain **specified in [`cgroup-v2-containment.md`](cgroup-v2-containment.md) and deferred to Milestone 3.3.3D**.
+- **Milestone**: 3.3.2A (Specification) / 3.3.2B & 3.3.3D (Implemented in [`system/down-svcmgr/src/ipc.rs`](../../system/down-svcmgr/src/ipc.rs), [`notify.rs`](../../system/down-svcmgr/src/notify.rs), [`cgroup.rs`](../../system/down-svcmgr/src/cgroup.rs), [`state.rs`](../../system/down-svcmgr/src/state.rs), & [`main.rs`](../../system/down-svcmgr/src/main.rs))
+- **Status**: Implemented & QEMU Verified (`/run/down/svcmgr.sock`, `/run/down/notify.sock`, `down-svcmgr ctl`, Stage 1 cgroup v2 process containment, and `/etc/init.d/S15down-svcmgr`). Stage 2/3 cgroup v2 resource controller limits (`memory.max`, `cpu.max`) and non-root `down-logd` migration remain **deferred**.
 - **Compatibility**: Uses [`down_runtime::ipc`](../../system/down-runtime/src/ipc.rs), [`down_runtime::notify`](../../system/down-runtime/src/notify.rs), and [`down_runtime::config`](../../system/down-runtime/src/config.rs)
 
 ---
@@ -86,7 +86,7 @@ Therefore, **`down-svcmgr` owns explicit runtime directory lifecycle cleanly**:
 
 ### Deferred Security Extensions (Future Kernel / Rootfs Work)
 - **Dedicated Buildroot Service Accounts**: Moving `down-logd` / `down-netd` / `down-tv-ui` off `root`/`nobody` onto dedicated unprivileged `_down-*` accounts via Buildroot `USERS` tables (plus matching directory permissions on `/var/log/` or `tmpfs` subdirs).
-- **Cgroup v2 Containment & Isolation (`memory.high`/`memory.max`)**: Architecture specified in [`cgroup-v2-containment.md`](cgroup-v2-containment.md) (Milestone 3.3.3C); Stage 1 containment implementation and Stage 2/3 controller activation remain **deferred to Milestone 3.3.3D+** until `/sys/fs/cgroup` is mounted and tested in QEMU. (`USER=root` services such as current `down-logd.service` remain privileged until migrated off `uid=0` / cap-dropped.)
+- **Cgroup v2 Containment & Isolation (`memory.high`/`memory.max`)**: Architecture specified in [`cgroup-v2-containment.md`](cgroup-v2-containment.md) (Milestone 3.3.3C); Stage 1 process containment, `VerifiedConfined` capability/`NO_NEW_PRIVS`/xattr checks, and UID-checked `.meta`-recorded socket reclamation were implemented in Milestone 3.3.3D, while Stage 2/3 controller activation (`memory.max`/`cpu.max`) remains **deferred**. (`USER=root` services such as current `down-logd.service` remain `CooperativeRoot` until migrated off `uid=0` / cap-dropped.)
 - **Seccomp-BPF / Namespaces**: `CONFIG_SECCOMP_FILTER=y`, `CONFIG_PID_NS=y`, `CONFIG_NET_NS=y` are enabled in kernel `6.18.7` (`CONFIG_USER_NS` is currently disabled) and reserved for future untrusted media/application isolation (`down-mediad`, `down-appd`).
 
 ---

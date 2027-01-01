@@ -1,7 +1,7 @@
 # ADR-0005: `down-init` Minimal PID 1 Architecture & Coexistence Strategy
 
 - **Date**: 2026-12-31
-- **Status**: Proposed (Milestone M3.3.4A — awaiting implementation approval for M3.3.4B; BusyBox `/sbin/init` remains unchanged and active)
+- **Status**: Design Drafted — Awaiting Independent Approval (Milestone M3.3.4A; implementation M3.3.4B **NOT** started, `H1–H9`/`Q1–Q11` **designed only — not executed**, and BusyBox `/sbin/init` remains unchanged and active)
 - **Milestone**: M3.3.4A
 - **Related Specification**: [`docs/architecture/down-init.md`](../architecture/down-init.md)
 - **Supersedes / Extends**: Extends Section 4.5 of [`core-services.md`](../architecture/core-services.md) and preserves [ADR-0002](0002-core-services-architecture.md), [ADR-0003](0003-service-manager-design.md), and [ADR-0004](0004-cgroup-v2-containment.md)
