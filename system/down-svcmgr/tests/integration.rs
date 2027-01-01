@@ -1874,8 +1874,17 @@ fn reload_preserves_exact_deadlines_across_startup_shutdown_sigkill_drain_backof
         200_600 + down_svcmgr::process::STOP_KILL_REAP_GRACE_MS
     );
 
+    // Use synchronous `reload_now()` while StopKillReapTimeout is armed: real `SIGKILL` terminates `s-ign`
+    // asynchronously in microseconds, which would race with a multi-step socket `rpc_with_mgr` loop.
+    fx.write_unit(
+        "000-kill-shift",
+        &format!(
+            "SERVICE_ID=000-kill-shift\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\n",
+            fx.helper.display()
+        ),
+    );
     clk.store(202_500, Ordering::Release);
-    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    let _ = mgr.reload_now().unwrap();
     assert_eq!(
         mgr.timer_deadline("s-ign", UnitTimerKind::StopKillReapTimeout),
         Some(kill_reap_dl),
@@ -2021,8 +2030,17 @@ fn reload_preserves_exact_deadlines_across_startup_shutdown_sigkill_drain_backof
         rec_kill_dl,
         501_200 + down_svcmgr::process::STOP_KILL_REAP_GRACE_MS
     );
+    // Use synchronous `reload_now()` with a slot-shifting manifest while RecoveryKillTimeout is armed:
+    // kernel `SIGKILL` extinguishes `survivor` immediately and would race a multi-step socket loop.
+    fx_rec.write_unit(
+        "000-rec-kill-shift",
+        &format!(
+            "SERVICE_ID=000-rec-kill-shift\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\n",
+            fx_rec.helper.display()
+        ),
+    );
     rclk.store(501_900, Ordering::Release);
-    let _ = rpc_with_mgr(&mut rmgr, &fx_rec.paths.svcmgr_sock, RpcOp::Reload, "");
+    let _ = rmgr.reload_now().unwrap();
     assert_eq!(
         rmgr.timer_deadline("rec-svc", UnitTimerKind::RecoveryKillTimeout),
         Some(rec_kill_dl),
