@@ -27,7 +27,7 @@ use crate::process::{
 };
 use crate::state::{
     ConfinementClass, MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths,
-    RuntimeStore, ServiceState, UnitSlot,
+    RuntimeStore, ServiceState, StagedManifest, UnitSlot,
 };
 use crate::sys::{self};
 use crate::timer::{IPC_IDLE_SWEEP_MS, TimerScheduler, TimerTarget};
@@ -89,7 +89,7 @@ pub struct UnitStatusView {
     pub cgroup_rel_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct RecoveryCgroupPlan {
     active: bool,
     retain_meta: bool,
@@ -97,6 +97,8 @@ struct RecoveryCgroupPlan {
     can_advance_to_clean_ready: bool,
     confinement_class: ConfinementClass,
     reason: QuarantineReason,
+    recorded_managed_sockets: Vec<String>,
+    recorded_effective_uid: Option<u32>,
 }
 
 pub struct DownSvcmgr {
@@ -213,6 +215,9 @@ impl DownSvcmgr {
                         "[BLOCKED_BY_INVALID] {} blocked by invalid/cyclic '{d}'",
                         rej.unit_id
                     )
+                }
+                NodeIssue::DuplicateManagedSocket(s) => {
+                    format!("[DUPLICATE_MANAGED_SOCKET] {}: {s}", rej.unit_id)
                 }
             };
             log_fwd.log_manager(LogLevel::Error, &msg, true);
@@ -337,6 +342,9 @@ impl DownSvcmgr {
     pub fn unit_status(&self, service_id: &str) -> Option<UnitStatusView> {
         let &idx = self.unit_index.get(service_id)?;
         let u = &self.units[idx];
+        if u.pending_retirement {
+            return None;
+        }
         Some(UnitStatusView {
             service_id: u.manifest.service_id.clone(),
             state: u.state,
@@ -362,21 +370,50 @@ impl DownSvcmgr {
         &mut self.cgroup_root
     }
 
+    pub fn unit_launch_manifest(&self, service_id: &str) -> Option<&ServiceManifest> {
+        let &idx = self.unit_index.get(service_id)?;
+        let u = &self.units[idx];
+        if u.pending_retirement {
+            None
+        } else {
+            Some(&u.manifest)
+        }
+    }
+
+    pub fn unit_staged_manifest(&self, service_id: &str) -> Option<&StagedManifest> {
+        let &idx = self.unit_index.get(service_id)?;
+        let u = &self.units[idx];
+        if u.pending_retirement {
+            None
+        } else {
+            u.staged_manifest.as_ref()
+        }
+    }
+
     /// Queues an `Inactive` or pre-exec `Stopped` unit with explicit `LaunchOptions`
     /// and immediately evaluates dependency queues cleanly inside the event loop.
     pub fn queue_with_launch_options(&mut self, service_id: &str, options: LaunchOptions) -> bool {
         let Some(&idx) = self.unit_index.get(service_id) else {
             return false;
         };
+        if self.units[idx].pending_retirement {
+            return false;
+        }
         if !matches!(
             self.units[idx].state,
             ServiceState::Inactive | ServiceState::Stopped
         ) {
             return false;
         }
+        self.apply_staged_manifest_if_eligible(idx);
+        if self.units[idx].pending_retirement {
+            self.sweep_pending_retirements();
+            return false;
+        }
         self.units[idx].pending_launch_options = options;
         self.units[idx].state = ServiceState::Queued;
         self.advance_queues(sys::monotonic_now_ms());
+        self.sweep_pending_retirements();
         let _ = self
             .timers
             .sync_timerfd(&self.timerfd, sys::monotonic_now_ms());
@@ -476,11 +513,13 @@ impl DownSvcmgr {
             }
         }
 
+        self.sweep_pending_retirements();
         if self.shutting_down {
             self.advance_shutdown_tiers(now_ms);
         } else {
             self.advance_queues(now_ms);
         }
+        self.sweep_pending_retirements();
 
         if !self.shutdown_complete {
             self.timers
@@ -563,6 +602,8 @@ impl DownSvcmgr {
                 confinement_class,
                 reason,
                 detail,
+                recorded_managed_sockets,
+                recorded_effective_uid,
                 ..
             } => {
                 self.log_fwd.log_manager(
@@ -587,6 +628,8 @@ impl DownSvcmgr {
                     can_advance_to_clean_ready,
                     confinement_class,
                     reason,
+                    recorded_managed_sockets,
+                    recorded_effective_uid,
                 };
                 if self
                     .cgroup_root
@@ -624,10 +667,10 @@ impl DownSvcmgr {
 
         if plan.can_advance_to_clean_ready {
             if plan.verified_confined_meta {
-                if let Err(err) = self
-                    .store
-                    .reclaim_managed_sockets(&self.units[idx].manifest)
-                {
+                if let Err(err) = self.store.reclaim_managed_sockets_checked(
+                    &plan.recorded_managed_sockets,
+                    plan.recorded_effective_uid,
+                ) {
                     self.units[idx].quarantine_reason =
                         QuarantineReason::StaleSocketOwnershipUncertain;
                     self.units[idx].state = ServiceState::Quarantined;
@@ -648,13 +691,18 @@ impl DownSvcmgr {
                 } else {
                     ServiceState::Inactive
                 };
+                self.apply_staged_manifest_if_eligible(idx);
                 return;
             }
-            // Pre-'G' PHASE=launching recovery cleanly verified no socket exists:
+            // Pre-'G' PHASE=launching recovery cleanly verified no recorded or declared socket exists:
             if self
                 .store
-                .check_managed_sockets_absent(&self.units[idx].manifest)
+                .check_socket_paths_absent(&plan.recorded_managed_sockets)
                 .is_none()
+                && self
+                    .store
+                    .check_managed_sockets_absent(&self.units[idx].manifest)
+                    .is_none()
             {
                 let _ = self
                     .store
@@ -666,6 +714,7 @@ impl DownSvcmgr {
                 } else {
                     ServiceState::Inactive
                 };
+                self.apply_staged_manifest_if_eligible(idx);
                 return;
             }
             self.units[idx].quarantine_reason = QuarantineReason::UnownedManagedSocket;
@@ -710,7 +759,7 @@ impl DownSvcmgr {
 
     fn advance_queues(&mut self, now_ms: u64) {
         for idx in 0..self.units.len() {
-            if self.units[idx].state != ServiceState::Queued {
+            if self.units[idx].pending_retirement || self.units[idx].state != ServiceState::Queued {
                 continue;
             }
             let (deps_ready, hard_blocked_by, wants_settled) = self.check_dependencies_for(idx);
@@ -738,6 +787,9 @@ impl DownSvcmgr {
             let Some(&dep_idx) = self.unit_index.get(dep_id.as_str()) else {
                 return (false, Some((dep_id.clone(), "missing")), false);
             };
+            if self.units[dep_idx].pending_retirement {
+                return (false, Some((dep_id.clone(), "removed")), false);
+            }
             let st = self.units[dep_idx].state;
             if st != ServiceState::Ready {
                 all_ready = false;
@@ -754,8 +806,9 @@ impl DownSvcmgr {
             }
         }
         let mut wants_settled = true;
-        for want_id in self.dag.active_wants(&self.units[idx].manifest.service_id) {
+        for want_id in &self.units[idx].manifest.wants {
             if let Some(&w_idx) = self.unit_index.get(want_id.as_str())
+                && !self.units[w_idx].pending_retirement
                 && !self.units[w_idx].state.is_settled_for_wants()
             {
                 wants_settled = false;
@@ -765,7 +818,296 @@ impl DownSvcmgr {
         (all_ready, None, wants_settled)
     }
 
+    fn is_slot_clean_for_manifest_swap(&self, idx: usize) -> bool {
+        idx < self.units.len()
+            && self.units[idx].is_clean_for_manifest_swap()
+            && !self.recovery_active[idx]
+            && !self.recovery_cgroup[idx].active
+    }
+
+    fn conflicting_active_socket_owner(
+        &self,
+        candidate_idx: Option<usize>,
+        candidate_id: &str,
+        declared_sockets: &[String],
+    ) -> Option<(String, String)> {
+        let cand_names: Vec<&str> = declared_sockets
+            .iter()
+            .filter_map(|s| s.strip_prefix("/run/down/"))
+            .collect();
+        if cand_names.is_empty() {
+            return None;
+        }
+        for (j, other) in self.units.iter().enumerate() {
+            if Some(j) == candidate_idx
+                || other.pending_retirement
+                || other.manifest.service_id == candidate_id
+            {
+                continue;
+            }
+            if self.is_slot_clean_for_manifest_swap(j) {
+                continue;
+            }
+            for owned in other.manifest.managed_socket_filenames() {
+                if cand_names.contains(&owned) {
+                    return Some((
+                        other.manifest.service_id.clone(),
+                        format!("/run/down/{owned}"),
+                    ));
+                }
+            }
+            for owned_raw in &self.recovery_cgroup[j].recorded_managed_sockets {
+                if let Some(owned) = owned_raw.strip_prefix("/run/down/")
+                    && cand_names.contains(&owned)
+                {
+                    return Some((
+                        other.manifest.service_id.clone(),
+                        format!("/run/down/{owned}"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_staged_manifest_if_eligible(&mut self, idx: usize) {
+        if idx >= self.units.len() || self.units[idx].staged_manifest.is_none() {
+            return;
+        }
+        let queued_or_clean = self.is_slot_clean_for_manifest_swap(idx)
+            || (self.units[idx].state == ServiceState::Queued
+                && self.units[idx].pid.is_none()
+                && !self.units[idx].execution_may_have_occurred
+                && !self.units[idx].meta_retained
+                && self.units[idx].cgroup.is_none()
+                && !self.units[idx].awaiting_cgroup_drain
+                && !self.recovery_active[idx]
+                && !self.recovery_cgroup[idx].active);
+        if !queued_or_clean {
+            return;
+        }
+
+        let Some(staged) = self.units[idx].staged_manifest.take() else {
+            return;
+        };
+        let service_id = self.units[idx].manifest.service_id.clone();
+        match staged {
+            StagedManifest::Update(new_manifest) => {
+                if let Some((owner_id, sock)) = self.conflicting_active_socket_owner(
+                    Some(idx),
+                    &service_id,
+                    &new_manifest.managed_sockets,
+                ) {
+                    let issue = NodeIssue::DuplicateManagedSocket(format!(
+                        "{sock} (owned by active unit '{owner_id}')"
+                    ));
+                    self.log_fwd.log_manager(
+                        LogLevel::Error,
+                        &format!(
+                            "[DUPLICATE_MANAGED_SOCKET] deferred update for '{service_id}' rejected cleanly: {sock} owned by '{owner_id}'"
+                        ),
+                        true,
+                    );
+                    self.units[idx].state = ServiceState::Stopped;
+                    self.units[idx].pending_retirement = true;
+                    self.rejected_units.retain(|r| r.unit_id != service_id);
+                    self.rejected_units.push(RejectedUnit {
+                        unit_id: service_id,
+                        issue,
+                    });
+                } else {
+                    self.units[idx].manifest = *new_manifest;
+                    self.log_fwd.log_manager(
+                        LogLevel::Notice,
+                        &format!(
+                            "[STAGED_MANIFEST_APPLIED] updated '{service_id}' from staged manifest after clean teardown"
+                        ),
+                        false,
+                    );
+                }
+            }
+            StagedManifest::RemovedOrRejected(issue_opt) => {
+                self.units[idx].state = ServiceState::Stopped;
+                self.units[idx].pending_retirement = true;
+                self.rejected_units.retain(|r| r.unit_id != service_id);
+                if let Some(issue) = issue_opt {
+                    self.rejected_units.push(RejectedUnit {
+                        unit_id: service_id,
+                        issue,
+                    });
+                }
+            }
+        }
+    }
+
+    fn sweep_pending_retirements(&mut self) {
+        if !self.units.iter().any(|u| u.pending_retirement) {
+            return;
+        }
+        for old_idx in 0..self.units.len() {
+            if self.units[old_idx].pending_retirement {
+                self.timers.cancel_all_for_unit(old_idx);
+                self.unregister_token_only(TOKEN_ACK_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_EXEC_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_STDOUT_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_STDERR_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_UNIT_PIDFD_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_RECOVERY_PIDFD_BASE + old_idx as u64);
+                self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + old_idx as u64);
+            }
+        }
+
+        let old_units = std::mem::take(&mut self.units);
+        let mut old_to_new: Vec<Option<usize>> = vec![None; old_units.len()];
+        let mut new_units = Vec::with_capacity(old_units.len());
+        let mut new_recovery = Vec::with_capacity(old_units.len());
+        let mut new_recovery_cg = Vec::with_capacity(old_units.len());
+        let mut new_stop_req = Vec::with_capacity(old_units.len());
+        let mut new_restart_req = Vec::with_capacity(old_units.len());
+        let mut new_index = HashMap::new();
+
+        for (old_idx, u) in old_units.into_iter().enumerate() {
+            let rec = self.recovery_active.get(old_idx).copied().unwrap_or(false);
+            let rec_cg = self
+                .recovery_cgroup
+                .get(old_idx)
+                .cloned()
+                .unwrap_or_default();
+            let stop_req = self.stop_requested.get(old_idx).copied().unwrap_or(false);
+            let restart_req = self
+                .restart_requested
+                .get(old_idx)
+                .copied()
+                .unwrap_or(false);
+            if u.pending_retirement {
+                continue;
+            }
+            let new_idx = new_units.len();
+            old_to_new[old_idx] = Some(new_idx);
+            new_index.insert(u.manifest.service_id.clone(), new_idx);
+            new_units.push(u);
+            new_recovery.push(rec);
+            new_recovery_cg.push(rec_cg);
+            new_stop_req.push(stop_req);
+            new_restart_req.push(restart_req);
+        }
+
+        self.units = new_units;
+        self.unit_index = new_index;
+        self.recovery_active = new_recovery;
+        self.recovery_cgroup = new_recovery_cg;
+        self.stop_requested = new_stop_req;
+        self.restart_requested = new_restart_req;
+        self.timers
+            .remap_unit_indices(&|old_i| old_to_new.get(old_i).copied().flatten());
+        self.resync_unit_epoll_tokens_after_reindex();
+    }
+
+    fn resync_unit_epoll_tokens_after_reindex(&mut self) {
+        self.registered_fds
+            .retain(|t| *t < TOKEN_EXEC_BASE || *t >= TOKEN_IPC_CLIENT_BASE);
+        for (pos, u) in self.units.iter().enumerate() {
+            if let Some(ref fd) = u.ack_rd {
+                let tok = TOKEN_ACK_BASE + pos as u64;
+                if self
+                    .epoll
+                    .modify(
+                        fd.as_fd(),
+                        tok,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    )
+                    .is_ok()
+                {
+                    self.registered_fds.insert(tok);
+                }
+            }
+            if let Some(ref cg) = u.cgroup {
+                let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
+                if self
+                    .epoll
+                    .modify(cg.events_fd(), tok, EventMask::PRI | EventMask::ERR)
+                    .is_ok()
+                {
+                    self.registered_fds.insert(tok);
+                }
+            }
+            if let Some(ref fd) = u.exec_rd {
+                let tok = TOKEN_EXEC_BASE + pos as u64;
+                if self
+                    .epoll
+                    .modify(
+                        fd.as_fd(),
+                        tok,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    )
+                    .is_ok()
+                {
+                    self.registered_fds.insert(tok);
+                }
+            }
+            if let Some(ref fd) = u.stdout_rd {
+                let tok = TOKEN_STDOUT_BASE + pos as u64;
+                if self
+                    .epoll
+                    .modify(
+                        fd.as_fd(),
+                        tok,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    )
+                    .is_ok()
+                {
+                    self.registered_fds.insert(tok);
+                }
+            }
+            if let Some(ref fd) = u.stderr_rd {
+                let tok = TOKEN_STDERR_BASE + pos as u64;
+                if self
+                    .epoll
+                    .modify(
+                        fd.as_fd(),
+                        tok,
+                        EventMask::IN | EventMask::HUP | EventMask::ERR,
+                    )
+                    .is_ok()
+                {
+                    self.registered_fds.insert(tok);
+                }
+            }
+            if let Some(ref pfd) = u.pidfd {
+                let tok = if self.recovery_active[pos] {
+                    TOKEN_RECOVERY_PIDFD_BASE + pos as u64
+                } else {
+                    TOKEN_UNIT_PIDFD_BASE + pos as u64
+                };
+                if self.epoll.modify(pfd.as_fd(), tok, EventMask::IN).is_ok() {
+                    self.registered_fds.insert(tok);
+                }
+            }
+        }
+    }
+
     fn launch_index(&mut self, idx: usize, now_ms: u64) {
+        self.apply_staged_manifest_if_eligible(idx);
+        if self.units[idx].pending_retirement {
+            return;
+        }
+        if let Some((owner_id, sock)) = self.conflicting_active_socket_owner(
+            Some(idx),
+            &self.units[idx].manifest.service_id,
+            &self.units[idx].manifest.managed_sockets,
+        ) {
+            self.units[idx].state = ServiceState::Quarantined;
+            self.units[idx].quarantine_reason = QuarantineReason::UnownedManagedSocket;
+            self.log_fwd.log_manager(
+                LogLevel::Error,
+                &format!(
+                    "[UNOWNED_MANAGED_SOCKET] refused launching '{}': '{sock}' still owned by active/retained '{owner_id}'",
+                    self.units[idx].manifest.service_id
+                ),
+                true,
+            );
+            return;
+        }
         self.stop_requested[idx] = false;
         self.restart_requested[idx] = false;
         let opts = std::mem::take(&mut self.units[idx].pending_launch_options);
@@ -1085,9 +1427,16 @@ impl DownSvcmgr {
                     self.units[idx].exec_errno_len = 4;
                 }
             }
-            ExecConfirmOutcome::AmbiguousQuarantine { reason, detail } => {
+            ExecConfirmOutcome::AmbiguousQuarantine {
+                reason,
+                detail,
+                reaped_exit,
+            } => {
                 self.log_fwd.log_manager(LogLevel::Error, &detail, true);
-                if let Some(pid) = self.units[idx].pid {
+                if let Some(disp) = reaped_exit {
+                    self.finish_reaped_unit(idx, disp, None, now_ms);
+                    self.units[idx].quarantine_reason = reason;
+                } else if let Some(pid) = self.units[idx].pid {
                     if let Ok(Some((_, disp))) = sys::waitpid_nohang(pid) {
                         self.finish_reaped_unit(idx, disp, None, now_ms);
                         self.units[idx].quarantine_reason = reason;
@@ -1331,6 +1680,12 @@ impl DownSvcmgr {
             }
             ServiceState::Quarantined | ServiceState::Stopped if !self.shutting_down => {
                 self.handle_permanent_unit_loss(idx, now_ms);
+                if new_state == ServiceState::Stopped {
+                    self.apply_staged_manifest_if_eligible(idx);
+                }
+            }
+            ServiceState::Stopped if self.shutting_down => {
+                self.apply_staged_manifest_if_eligible(idx);
             }
             _ => {}
         }
@@ -1644,10 +1999,15 @@ impl DownSvcmgr {
                 }
                 TimerTarget::RestartBackoff(idx) => {
                     if idx < self.units.len()
+                        && !self.units[idx].pending_retirement
                         && self.units[idx].state == ServiceState::Restarting
                         && !self.shutting_down
                     {
-                        self.units[idx].state = ServiceState::Queued;
+                        self.units[idx].state = ServiceState::Inactive;
+                        self.apply_staged_manifest_if_eligible(idx);
+                        if !self.units[idx].pending_retirement {
+                            self.units[idx].state = ServiceState::Queued;
+                        }
                     }
                 }
                 TimerTarget::HealthWindowReset(idx) => {
@@ -1730,6 +2090,7 @@ impl DownSvcmgr {
                     self.units[idx].state = ServiceState::Quarantined;
                 } else {
                     self.units[idx].state = ServiceState::Stopped;
+                    self.apply_staged_manifest_if_eligible(idx);
                 }
             }
             ServiceState::Starting | ServiceState::Running | ServiceState::Ready => {
@@ -1776,6 +2137,20 @@ impl DownSvcmgr {
         }
     }
 
+    fn hard_dependents_from_launch_manifests(&self, provider_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .units
+            .iter()
+            .filter(|u| {
+                !u.pending_retirement && u.manifest.depends_on.iter().any(|d| d == provider_id)
+            })
+            .map(|u| u.manifest.service_id.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn handle_permanent_unit_loss(&mut self, root_idx: usize, now_ms: u64) {
         let root_id = self.units[root_idx].manifest.service_id.clone();
         if self.units[root_idx].manifest.required {
@@ -1790,27 +2165,45 @@ impl DownSvcmgr {
             );
         }
 
-        // BFS/reverse-topo cascade to hard dependents cleanly (consumers before providers).
+        // Compute transitive hard dependents strictly from active/queued slots' launch-time manifests.
         let mut affected: HashSet<String> = HashSet::new();
-        let mut stack = self.dag.hard_dependents(&root_id).to_vec();
+        let mut stack = self.hard_dependents_from_launch_manifests(&root_id);
         while let Some(dep_id) = stack.pop() {
             if affected.insert(dep_id.clone()) {
-                stack.extend(self.dag.hard_dependents(&dep_id).iter().cloned());
+                stack.extend(self.hard_dependents_from_launch_manifests(&dep_id));
             }
         }
 
-        let shutdown_seq = self.dag.shutdown_order().to_vec();
-        for id in shutdown_seq {
-            if !affected.contains(&id) {
-                continue;
+        // Stop consumers before their providers using launch-time dependencies.
+        let mut remaining: Vec<String> = affected.into_iter().collect();
+        remaining.sort();
+        while !remaining.is_empty() {
+            let mut leaf_positions = Vec::new();
+            for (pos, id) in remaining.iter().enumerate() {
+                let has_affected_child = self
+                    .hard_dependents_from_launch_manifests(id)
+                    .iter()
+                    .any(|child| remaining.iter().any(|r| r == child));
+                if !has_affected_child {
+                    leaf_positions.push(pos);
+                }
             }
-            if let Some(&d_idx) = self.unit_index.get(&id) {
-                if self.units[d_idx].state == ServiceState::Queued {
-                    self.units[d_idx].state = ServiceState::Inactive;
-                } else if self.units[d_idx].state.is_active_process_state()
-                    || self.units[d_idx].state == ServiceState::Restarting
+            if leaf_positions.is_empty() {
+                // Break any hypothetical anomaly deterministically.
+                leaf_positions.push(0);
+            }
+            for &pos in leaf_positions.iter().rev() {
+                let id = remaining.remove(pos);
+                if let Some(&d_idx) = self.unit_index.get(&id)
+                    && !self.units[d_idx].pending_retirement
                 {
-                    self.initiate_unit_stop(d_idx, now_ms);
+                    if self.units[d_idx].state == ServiceState::Queued {
+                        self.units[d_idx].state = ServiceState::Inactive;
+                    } else if self.units[d_idx].state.is_active_process_state()
+                        || self.units[d_idx].state == ServiceState::Restarting
+                    {
+                        self.initiate_unit_stop(d_idx, now_ms);
+                    }
                 }
             }
         }
@@ -1889,15 +2282,15 @@ impl DownSvcmgr {
     }
 
     fn has_active_dependent(&self, provider_id: &str) -> bool {
-        self.dag
-            .hard_dependents(provider_id)
-            .iter()
-            .chain(self.dag.soft_dependents(provider_id).iter())
-            .any(|dep_id| {
-                self.unit_index
-                    .get(dep_id)
-                    .is_some_and(|&d_idx| self.units[d_idx].state.is_active_process_state())
-            })
+        self.units.iter().any(|u| {
+            !u.pending_retirement
+                && matches!(
+                    u.state,
+                    ServiceState::Starting | ServiceState::Running | ServiceState::Ready
+                )
+                && (u.manifest.depends_on.iter().any(|d| d == provider_id)
+                    || u.manifest.wants.iter().any(|w| w == provider_id))
+        })
     }
 
     fn handle_ipc_accept(&mut self, now_ms: u64) {
@@ -2015,7 +2408,7 @@ impl DownSvcmgr {
             RpcOp::List => {
                 let mut out = String::from("OK=1\n");
                 let mut flags = 0u16;
-                for u in &self.units {
+                for u in self.units.iter().filter(|u| !u.pending_retirement) {
                     let line = format!(
                         "UNIT={} STATE={} PID={} RESTARTS={}\n",
                         u.manifest.service_id,
@@ -2046,7 +2439,9 @@ impl DownSvcmgr {
                 let Some(id) = kv.get("SERVICE") else {
                     return (FLAG_ERROR, "OK=0\nERROR=missing_service\n".into(), false);
                 };
-                if let Some(&idx) = self.unit_index.get(id) {
+                if let Some(&idx) = self.unit_index.get(id)
+                    && !self.units[idx].pending_retirement
+                {
                     let u = &self.units[idx];
                     let exit_s = u
                         .last_exit
@@ -2095,31 +2490,65 @@ impl DownSvcmgr {
                 let Some(&idx) = self.unit_index.get(id) else {
                     return (FLAG_ERROR, "OK=0\nERROR=unknown_service\n".into(), false);
                 };
-                let u = &mut self.units[idx];
-                match u.state {
+                if self.units[idx].pending_retirement {
+                    return (
+                        FLAG_ERROR,
+                        if self.rejected_units.iter().any(|r| r.unit_id == id) {
+                            "OK=0\nERROR=rejected_manifest_or_dag\n"
+                        } else {
+                            "OK=0\nERROR=unknown_service\n"
+                        }
+                        .into(),
+                        false,
+                    );
+                }
+                match self.units[idx].state {
                     ServiceState::Inactive | ServiceState::Stopped => {
-                        if u.execution_may_have_occurred || u.meta_retained {
+                        if self.units[idx].execution_may_have_occurred
+                            || self.units[idx].meta_retained
+                        {
                             return (
                                 FLAG_ERROR,
                                 "OK=0\nERROR=retained_meta_requires_reset\n".into(),
                                 false,
                             );
                         }
+                        self.apply_staged_manifest_if_eligible(idx);
+                        if self.units[idx].pending_retirement {
+                            return (
+                                FLAG_ERROR,
+                                if self.rejected_units.iter().any(|r| r.unit_id == id) {
+                                    "OK=0\nERROR=rejected_manifest_or_dag\n"
+                                } else {
+                                    "OK=0\nERROR=unknown_service\n"
+                                }
+                                .into(),
+                                false,
+                            );
+                        }
                         if self
-                            .store
-                            .check_managed_sockets_absent(&u.manifest)
+                            .conflicting_active_socket_owner(
+                                Some(idx),
+                                id,
+                                &self.units[idx].manifest.managed_sockets,
+                            )
                             .is_some()
+                            || self
+                                .store
+                                .check_managed_sockets_absent(&self.units[idx].manifest)
+                                .is_some()
                             || self.store.meta_status(id) != MetaStatus::Absent
                         {
-                            u.state = ServiceState::Quarantined;
-                            u.quarantine_reason = QuarantineReason::UnownedManagedSocket;
+                            self.units[idx].state = ServiceState::Quarantined;
+                            self.units[idx].quarantine_reason =
+                                QuarantineReason::UnownedManagedSocket;
                             return (
                                 FLAG_ERROR,
                                 "OK=0\nERROR=unowned_socket_or_meta_quarantined\n".into(),
                                 false,
                             );
                         }
-                        u.state = ServiceState::Queued;
+                        self.units[idx].state = ServiceState::Queued;
                         self.advance_queues(now_ms);
                         (
                             0,
@@ -2163,10 +2592,30 @@ impl DownSvcmgr {
                     && !self.units[idx].execution_may_have_occurred
                     && !self.units[idx].meta_retained
                 {
+                    self.apply_staged_manifest_if_eligible(idx);
+                    if self.units[idx].pending_retirement {
+                        return (
+                            FLAG_ERROR,
+                            if self.rejected_units.iter().any(|r| r.unit_id == id) {
+                                "OK=0\nERROR=rejected_manifest_or_dag\n"
+                            } else {
+                                "OK=0\nERROR=unknown_service\n"
+                            }
+                            .into(),
+                            false,
+                        );
+                    }
                     if self
-                        .store
-                        .check_managed_sockets_absent(&self.units[idx].manifest)
+                        .conflicting_active_socket_owner(
+                            Some(idx),
+                            id,
+                            &self.units[idx].manifest.managed_sockets,
+                        )
                         .is_some()
+                        || self
+                            .store
+                            .check_managed_sockets_absent(&self.units[idx].manifest)
+                            .is_some()
                     {
                         self.units[idx].state = ServiceState::Quarantined;
                         self.units[idx].quarantine_reason = QuarantineReason::UnownedManagedSocket;
@@ -2188,10 +2637,10 @@ impl DownSvcmgr {
                     );
                 }
 
-                // Stop hard dependents first, then this service cleanly.
+                // Stop hard dependents first (using active launch-time manifests), then this service cleanly.
                 self.stop_requested[idx] = op == RpcOp::Stop;
                 self.restart_requested[idx] = op == RpcOp::Restart;
-                let deps = self.dag.hard_dependents(id).to_vec();
+                let deps = self.hard_dependents_from_launch_manifests(id);
                 if !deps.is_empty() {
                     self.handle_permanent_unit_loss(idx, now_ms);
                 }
@@ -2328,6 +2777,7 @@ impl DownSvcmgr {
                 u.consecutive_failures = 0;
                 u.failure_ring_ms.clear();
                 u.state = ServiceState::Inactive;
+                self.apply_staged_manifest_if_eligible(idx);
                 (0, format!("OK=1\nSERVICE={id}\nSTATE=Inactive\n"), false)
             }
             RpcOp::Shutdown => (0, "OK=1\nSHUTDOWN=starting\n".into(), true),
@@ -2348,30 +2798,64 @@ impl DownSvcmgr {
         let report = discover_services(&self.config.services_dir, &self.config.manifest_policy)?;
         let new_dag = DependencyGraph::build(&report.valid, &report.invalid)?;
 
-        // Never drop active units mid-reload cleanly; unregister/re-index only inactive/stopped/new slots.
-        // If an active unit vanished from disk, keep running in-memory slot safely until stopped.
+        // Never drop or mutate active/restarting/quarantined/meta-retained units' launch manifests.
+        // Instead, preserve immutable launch manifests and defer changes via `staged_manifest`.
         let manifest_by_id: HashMap<String, ServiceManifest> = report
             .valid
             .into_iter()
             .map(|m| (m.service_id.clone(), m))
             .collect();
 
-        // Preserve active units and their recovery flags cleanly across re-indexing.
-        let mut old_by_id: HashMap<String, (UnitSlot, bool, RecoveryCgroupPlan, bool, bool)> = self
-            .units
-            .drain(..)
-            .enumerate()
-            .map(|(i, u)| {
-                let rec = self.recovery_active.get(i).copied().unwrap_or(false);
-                let rec_cg = self.recovery_cgroup.get(i).copied().unwrap_or_default();
-                let stop_req = self.stop_requested.get(i).copied().unwrap_or(false);
-                let restart_req = self.restart_requested.get(i).copied().unwrap_or(false);
-                (
-                    u.manifest.service_id.clone(),
-                    (u, rec, rec_cg, stop_req, restart_req),
-                )
-            })
+        let rejected_by_id: HashMap<String, NodeIssue> = new_dag
+            .rejected()
+            .iter()
+            .map(|r| (r.unit_id.clone(), r.issue.clone()))
             .collect();
+
+        // Capture sockets currently owned by non-clean units (active processes, recovering units,
+        // restarting backoff slots, or quarantined/retained metadata) BEFORE re-indexing.
+        let mut active_socket_owners: HashMap<String, String> = HashMap::new();
+        for (i, u) in self.units.iter().enumerate() {
+            if u.pending_retirement || self.is_slot_clean_for_manifest_swap(i) {
+                continue;
+            }
+            for s in u.manifest.managed_socket_filenames() {
+                active_socket_owners
+                    .entry(s.to_string())
+                    .or_insert_with(|| u.manifest.service_id.clone());
+            }
+            for raw in &self.recovery_cgroup[i].recorded_managed_sockets {
+                if let Some(s) = raw.strip_prefix("/run/down/") {
+                    active_socket_owners
+                        .entry(s.to_string())
+                        .or_insert_with(|| u.manifest.service_id.clone());
+                }
+            }
+        }
+
+        let slot_clean: Vec<bool> = (0..self.units.len())
+            .map(|i| self.is_slot_clean_for_manifest_swap(i))
+            .collect();
+
+        // Preserve active/retained units and their recovery flags cleanly across re-indexing.
+        let mut old_by_id: HashMap<String, (UnitSlot, bool, RecoveryCgroupPlan, bool, bool, bool)> =
+            self.units
+                .drain(..)
+                .enumerate()
+                .filter_map(|(i, u)| {
+                    if u.pending_retirement {
+                        return None;
+                    }
+                    let rec = self.recovery_active.get(i).copied().unwrap_or(false);
+                    let rec_cg = self.recovery_cgroup.get(i).cloned().unwrap_or_default();
+                    let stop_req = self.stop_requested.get(i).copied().unwrap_or(false);
+                    let restart_req = self.restart_requested.get(i).copied().unwrap_or(false);
+                    Some((
+                        u.manifest.service_id.clone(),
+                        (u, rec, rec_cg, stop_req, restart_req, slot_clean[i]),
+                    ))
+                })
+                .collect();
 
         let mut next_units = Vec::new();
         let mut next_recovery = Vec::new();
@@ -2379,6 +2863,8 @@ impl DownSvcmgr {
         let mut next_stop_req = Vec::new();
         let mut next_restart_req = Vec::new();
         let mut next_index = HashMap::new();
+        let mut extra_rejected: Vec<RejectedUnit> = Vec::new();
+
         // Rebuild tokens cleanly for any active process pipes after reordering slots.
         let mut tokens_to_clear: Vec<u64> = self
             .registered_fds
@@ -2390,10 +2876,50 @@ impl DownSvcmgr {
             self.registered_fds.remove(&tok);
         }
 
+        let socket_conflict_for = |unit_id: &str, m: &ServiceManifest| -> Option<NodeIssue> {
+            for s in m.managed_socket_filenames() {
+                if let Some(owner_id) = active_socket_owners.get(s)
+                    && owner_id != unit_id
+                {
+                    return Some(NodeIssue::DuplicateManagedSocket(format!(
+                        "/run/down/{s} (owned by active unit '{owner_id}')"
+                    )));
+                }
+            }
+            None
+        };
+
         for id in new_dag.launch_order() {
-            if let Some((mut existing, rec, rec_cg, stop_req, restart_req)) = old_by_id.remove(id) {
+            if let Some((mut existing, rec, rec_cg, stop_req, restart_req, is_clean)) =
+                old_by_id.remove(id)
+            {
                 if let Some(new_m) = manifest_by_id.get(id) {
-                    existing.manifest = new_m.clone();
+                    if let Some(conflict_issue) = socket_conflict_for(id, new_m) {
+                        if is_clean {
+                            extra_rejected.push(RejectedUnit {
+                                unit_id: id.clone(),
+                                issue: conflict_issue,
+                            });
+                            continue;
+                        }
+                        existing.staged_manifest = Some(StagedManifest::RemovedOrRejected(Some(
+                            conflict_issue.clone(),
+                        )));
+                        extra_rejected.push(RejectedUnit {
+                            unit_id: id.clone(),
+                            issue: conflict_issue,
+                        });
+                    } else if is_clean {
+                        // Unit is fully idle & clean (no active process/cgroup/retained meta):
+                        // safe to update manifest immediately.
+                        existing.manifest = new_m.clone();
+                        existing.staged_manifest = None;
+                    } else if *new_m == existing.manifest {
+                        existing.staged_manifest = None;
+                    } else {
+                        existing.staged_manifest =
+                            Some(StagedManifest::Update(Box::new(new_m.clone())));
+                    }
                 }
                 let pos = next_units.len();
                 next_index.insert(id.clone(), pos);
@@ -2403,6 +2929,13 @@ impl DownSvcmgr {
                 next_stop_req.push(stop_req);
                 next_restart_req.push(restart_req);
             } else if let Some(new_m) = manifest_by_id.get(id) {
+                if let Some(conflict_issue) = socket_conflict_for(id, new_m) {
+                    extra_rejected.push(RejectedUnit {
+                        unit_id: id.clone(),
+                        issue: conflict_issue,
+                    });
+                    continue;
+                }
                 let pos = next_units.len();
                 next_index.insert(id.clone(), pos);
                 next_units.push(UnitSlot::new(new_m.clone()));
@@ -2412,9 +2945,12 @@ impl DownSvcmgr {
                 next_restart_req.push(false);
             }
         }
-        // Preserve any running/stopping units whose manifest file was temporarily removed cleanly.
-        for (id, (slot, rec, rec_cg, stop_req, restart_req)) in old_by_id {
-            if slot.state.is_active_process_state() || slot.meta_retained {
+        // Preserve any active, restarting, quarantined, or meta-retained units whose manifest was
+        // removed OR became invalid/cyclic/conflicting on reload.
+        for (id, (mut slot, rec, rec_cg, stop_req, restart_req, is_clean)) in old_by_id {
+            if !is_clean {
+                let issue_opt = rejected_by_id.get(&id).cloned();
+                slot.staged_manifest = Some(StagedManifest::RemovedOrRejected(issue_opt));
                 let pos = next_units.len();
                 next_index.insert(id, pos);
                 next_units.push(slot);
@@ -2428,21 +2964,43 @@ impl DownSvcmgr {
         self.units = next_units;
         self.unit_index = next_index;
         self.dag = new_dag;
-        // Never duplicate an already-preserved active/meta-retained unit in `rejected_units` if its
-        // updated manifest became invalid or cyclic during reload.
+        // Never duplicate an already-preserved active/meta-retained unit in `rejected_units` while
+        // still keeping launchable-conflict diagnostics intact.
         let mut filtered_rejected = Vec::new();
         for rej in self.dag.rejected() {
             if self.unit_index.contains_key(&rej.unit_id) {
                 self.log_fwd.log_manager(
                     LogLevel::Warning,
                     &format!(
-                        "[RELOAD_KEPT_ACTIVE_UNIT] '{}' failed reload validation ({:?}); retaining active in-memory unit",
+                        "[RELOAD_KEPT_ACTIVE_UNIT] '{}' failed reload validation ({:?}); retaining active in-memory launch manifest",
                         rej.unit_id, rej.issue
                     ),
                     true,
                 );
             } else {
                 filtered_rejected.push(rej.clone());
+            }
+        }
+        for rej in extra_rejected {
+            if !self.unit_index.contains_key(&rej.unit_id) {
+                self.log_fwd.log_manager(
+                    LogLevel::Error,
+                    &format!(
+                        "[DUPLICATE_MANAGED_SOCKET] '{}' rejected on reload ({:?})",
+                        rej.unit_id, rej.issue
+                    ),
+                    true,
+                );
+                filtered_rejected.push(rej);
+            } else {
+                self.log_fwd.log_manager(
+                    LogLevel::Warning,
+                    &format!(
+                        "[DUPLICATE_MANAGED_SOCKET] '{}' staged update conflicts with active socket owner ({:?}); retaining launch manifest",
+                        rej.unit_id, rej.issue
+                    ),
+                    true,
+                );
             }
         }
         self.rejected_units = filtered_rejected;

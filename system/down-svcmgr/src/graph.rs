@@ -14,6 +14,7 @@ pub enum NodeIssue {
     MissingDependency(String),
     CycleMember,
     BlockedByInvalidDependency(String),
+    DuplicateManagedSocket(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +154,33 @@ impl DependencyGraph {
             }
         }
 
+        // Step 3b: Reject conflicting duplicate MANAGED_SOCKET declarations among otherwise valid units.
+        let mut claimed_sockets: HashMap<&str, usize> = HashMap::new();
+        for (u, m) in sorted_valid.iter().enumerate() {
+            if issues[u].is_some() {
+                continue;
+            }
+            let mut conflict: Option<String> = None;
+            for sock_name in m.managed_socket_filenames() {
+                if let Some(&owner_u) = claimed_sockets.get(sock_name)
+                    && owner_u != u
+                {
+                    conflict = Some(format!(
+                        "/run/down/{sock_name} (already claimed by '{}')",
+                        sorted_valid[owner_u].service_id
+                    ));
+                    break;
+                }
+            }
+            if let Some(detail) = conflict {
+                issues[u] = Some(NodeIssue::DuplicateManagedSocket(detail));
+            } else {
+                for sock_name in m.managed_socket_filenames() {
+                    claimed_sockets.insert(sock_name, u);
+                }
+            }
+        }
+
         // Step 4: Transitively propagate hard-dependency blockers across DEPENDS_ON edges.
         let mut changed = true;
         while changed {
@@ -220,10 +248,14 @@ impl DependencyGraph {
                         }
                     }
                     Some(w_idx) => {
+                        let reason = issues[w_idx]
+                            .as_ref()
+                            .map(|issue| format!("{issue:?}"))
+                            .unwrap_or_else(|| "rejected target unit".to_string());
                         skipped_wants.push(SkippedWant {
                             unit_id: m.service_id.clone(),
                             target_id: want.clone(),
-                            reason: format!("{:?}", issues[w_idx].as_ref().unwrap()),
+                            reason,
                         });
                     }
                     None => {
@@ -483,5 +515,27 @@ mod tests {
                 "expected {id} to be CycleMember"
             );
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_managed_socket_claims_and_propagates_hard_blockers() {
+        let mut alpha = mk_manifest("alpha", &[], &[]);
+        alpha.managed_sockets = vec!["/run/down/shared.sock".to_string()];
+
+        let mut beta = mk_manifest("beta", &[], &[]);
+        beta.managed_sockets = vec!["/run/down/shared.sock".to_string()];
+
+        let dependent = mk_manifest("beta-child", &["beta"], &[]);
+        let unrelated = mk_manifest("gamma", &[], &[]);
+
+        let dag = DependencyGraph::build(&[beta, dependent, alpha, unrelated], &[]).unwrap();
+        assert_eq!(dag.launch_order(), &["alpha", "gamma"]);
+        assert!(dag.rejected().iter().any(|r| {
+            r.unit_id == "beta" && matches!(r.issue, NodeIssue::DuplicateManagedSocket(_))
+        }));
+        assert!(dag.rejected().iter().any(|r| {
+            r.unit_id == "beta-child"
+                && r.issue == NodeIssue::BlockedByInvalidDependency("beta".to_string())
+        }));
     }
 }

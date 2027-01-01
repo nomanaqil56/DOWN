@@ -115,6 +115,57 @@ impl TimerScheduler {
     pub fn pending_len(&self) -> usize {
         self.entries.len()
     }
+
+    pub fn deadline_of(&self, target: TimerTarget) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.target == target)
+            .map(|e| e.deadline_ms)
+    }
+
+    pub fn entries_snapshot(&self) -> Vec<(TimerTarget, u64)> {
+        self.entries
+            .iter()
+            .map(|e| (e.target, e.deadline_ms))
+            .collect()
+    }
+
+    pub fn remap_unit_indices(&mut self, map_idx: &impl Fn(usize) -> Option<usize>) {
+        let map_target = |t: TimerTarget| -> Option<TimerTarget> {
+            match t {
+                TimerTarget::PreGateTimeout(u) => map_idx(u).map(TimerTarget::PreGateTimeout),
+                TimerTarget::ExecConfirm(u) => map_idx(u).map(TimerTarget::ExecConfirm),
+                TimerTarget::StartTimeout(u) => map_idx(u).map(TimerTarget::StartTimeout),
+                TimerTarget::StopTermTimeout(u) => map_idx(u).map(TimerTarget::StopTermTimeout),
+                TimerTarget::StopKillReapTimeout(u) => {
+                    map_idx(u).map(TimerTarget::StopKillReapTimeout)
+                }
+                TimerTarget::CgroupDrainTimeout(u) => {
+                    map_idx(u).map(TimerTarget::CgroupDrainTimeout)
+                }
+                TimerTarget::RestartBackoff(u) => map_idx(u).map(TimerTarget::RestartBackoff),
+                TimerTarget::HealthWindowReset(u) => map_idx(u).map(TimerTarget::HealthWindowReset),
+                TimerTarget::RecoveryStopTimeout(u) => {
+                    map_idx(u).map(TimerTarget::RecoveryStopTimeout)
+                }
+                TimerTarget::RecoveryKillTimeout(u) => {
+                    map_idx(u).map(TimerTarget::RecoveryKillTimeout)
+                }
+                TimerTarget::ShutdownWallTimeout | TimerTarget::IpcIdleCheck => Some(t),
+            }
+        };
+        let mut next = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if let Some(target) = map_target(entry.target) {
+                next.push(TimerEntry {
+                    target,
+                    deadline_ms: entry.deadline_ms,
+                });
+            }
+        }
+        self.entries = next;
+        self.armed_deadline_ms = None;
+    }
 }
 
 #[cfg(test)]

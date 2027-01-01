@@ -14,7 +14,9 @@ use down_svcmgr::ipc::{FLAG_ERROR, RpcOp, decode_frame, encode_frame};
 use down_svcmgr::manager::{DownSvcmgr, ManagerConfig};
 use down_svcmgr::manifest::ManifestPolicy;
 use down_svcmgr::process::{LaunchOptions, open_dev_null};
-use down_svcmgr::state::{MetaPhase, MetaStatus, QuarantineReason, RuntimePaths, ServiceState};
+use down_svcmgr::state::{
+    MetaPhase, MetaStatus, QuarantineReason, RuntimePaths, ServiceState, StagedManifest,
+};
 use down_svcmgr::sys::{self, FdSanitizeMode};
 
 /// Serializes in-process `DownSvcmgr` event-loop integration tests so concurrent
@@ -1142,6 +1144,581 @@ fn reload_broken_manifest_over_active_unit_avoids_duplicate_list_entries() {
     );
     assert!(list_body.contains("UNIT=steady STATE=Ready"));
     assert!(list_body.contains("UNIT=broken-new STATE=Rejected"));
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn reload_preserves_launch_manifest_exec_uid_gid_sockets_and_applies_on_next_launch() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("reload-launch-immut");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    // Add second executable & second user (`alt`) in passwd/group so reload exercises EXEC, UID, GID changes.
+    let helper2 = fx.root.join("helper2");
+    fs::copy(helper_binary(), &helper2).unwrap();
+    fs::set_permissions(&helper2, Permissions::from_mode(0o755)).unwrap();
+    let uid = sys::current_uid();
+    let gid = sys::current_egid();
+    let alt_uid = uid.saturating_add(77);
+    let alt_gid = gid.saturating_add(77);
+    let mut pw = fs::read_to_string(&fx.passwd).unwrap();
+    pw.push_str(&format!("alt:x:{alt_uid}:{alt_gid}:alt:/:/bin/sh\n"));
+    fs::write(&fx.passwd, pw).unwrap();
+    let mut grp = fs::read_to_string(&fx.group).unwrap();
+    grp.push_str(&format!("alt:x:{alt_gid}:alt\n"));
+    fs::write(&fx.group, grp).unwrap();
+
+    // Pre-create another service's socket that must NEVER be touched by `svc`'s teardown!
+    let other_sock = fx.paths.run_dir.join("other.sock");
+    drop(UnixDatagram::bind(&other_sock).unwrap());
+
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc.sock\nUSER=tester\nGROUP=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc.sock\n",
+            fx.helper.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+    // Active service `active-other` holds `/run/down/active-other.sock` and must block any unit trying to hijack it.
+    fx.write_unit(
+        "active-other",
+        &format!(
+            "SERVICE_ID=active-other\nEXEC={}\nARGUMENTS=ready-sleep {}/active-other.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/active-other.sock\n",
+            fx.helper.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [uid; 4],
+        gids: [gid; 4],
+        groups: vec![gid],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+    assert!(mgr.queue_with_launch_options(
+        "svc",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(mgr.queue_with_launch_options(
+        "active-other",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+            && m.unit_status("active-other")
+                .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    let old_pid = mgr.unit_status("svc").unwrap().pid.unwrap();
+    assert!(fx.paths.run_dir.join("svc.sock").exists());
+
+    // 1) Reload with new EXEC, USER/GROUP (UID/GID), and MANAGED_SOCKET=/run/down/other.sock + a thief claiming active-other.sock!
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=alt\nGROUP=alt\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/other.sock\n",
+            helper2.display()
+        ),
+    );
+    fx.write_unit(
+        "thief",
+        &format!(
+            "SERVICE_ID=thief\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/active-other.sock\n",
+            fx.helper.display()
+        ),
+    );
+    let (fr, rbody) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0, "reload={rbody}");
+
+    // Thief claiming active unit's socket must be rejected & refused launch.
+    let (ft, tbody) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Status,
+        "SERVICE=thief\n",
+    );
+    assert_eq!(ft, 0);
+    assert!(tbody.contains("STATE=Rejected"), "thief={tbody}");
+
+    // Active `svc` must preserve launch-time EXEC, UID, GID, and MANAGED_SOCKET while staged holds new manifest!
+    let launch_m = mgr.unit_launch_manifest("svc").unwrap();
+    assert_eq!(launch_m.exec, fx.helper.to_string_lossy());
+    assert_eq!(launch_m.uid, uid);
+    assert_eq!(launch_m.gid, gid);
+    assert_eq!(launch_m.managed_sockets, vec!["/run/down/svc.sock"]);
+    assert!(matches!(
+        mgr.unit_staged_manifest("svc"),
+        Some(StagedManifest::Update(staged)) if staged.exec == helper2.to_string_lossy() && staged.uid == alt_uid && staged.gid == alt_gid
+    ));
+    assert_eq!(mgr.unit_status("svc").unwrap().pid, Some(old_pid));
+
+    // 2) Terminate `svc` cleanly: teardown uses launch-time `/run/down/svc.sock` and `uid`, NEVER touching `other.sock`!
+    let (fs_code, fs_body) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=svc\n",
+    );
+    assert_eq!(fs_code, 0, "stop={fs_body}");
+    write_mock_cgroup_state(&cg_dir, "svc", false, &[]);
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
+    assert!(!fx.paths.run_dir.join("svc.sock").exists());
+    assert!(
+        other_sock.exists(),
+        "teardown of old process must NEVER unlink other.sock"
+    );
+
+    // 3) After full teardown, staged manifest IS now applied on `svc` (`EXEC=helper2`, `UID=alt_uid`, `other.sock`)!
+    let swapped = mgr.unit_launch_manifest("svc").unwrap();
+    assert_eq!(swapped.exec, helper2.to_string_lossy());
+    assert_eq!(swapped.uid, alt_uid);
+    assert_eq!(swapped.gid, alt_gid);
+    assert_eq!(swapped.managed_sockets, vec!["/run/down/other.sock"]);
+    assert!(mgr.unit_staged_manifest("svc").is_none());
+
+    // Prepare runnable manifest using helper2 + tester + fresh socket for actual next launch check.
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc2.sock\nUSER=tester\nGROUP=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc2.sock\n",
+            helper2.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+    let (fr2, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr2, 0);
+    assert!(mgr.queue_with_launch_options(
+        "svc",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    assert_eq!(
+        mgr.unit_launch_manifest("svc").unwrap().exec,
+        helper2.to_string_lossy()
+    );
+    assert!(fx.paths.run_dir.join("svc2.sock").exists());
+
+    let _ = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=svc\n",
+    );
+    let _ = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=active-other\n",
+    );
+    write_mock_cgroup_state(&cg_dir, "svc", false, &[]);
+    write_mock_cgroup_state(&cg_dir, "active-other", false, &[]);
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+            && m.unit_status("active-other")
+                .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn reload_preserves_launch_dependencies_across_shutdown_and_permanent_loss() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("reload-deps");
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    fx.write_unit(
+        "prov",
+        &format!(
+            "SERVICE_ID=prov\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=1500\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "cons",
+        &format!(
+            "SERVICE_ID=cons\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nDEPENDS_ON=prov\nSTOP_TIMEOUT=1500\n",
+            fx.helper.display()
+        ),
+    );
+    let mut mgr = DownSvcmgr::start(fx.manager_config()).unwrap();
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("prov")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+            && m.unit_status("cons")
+                .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+
+    // Remove DEPENDS_ON=prov (and introduce cycle) on disk + RELOAD while both are Ready.
+    fx.write_unit(
+        "cons",
+        &format!(
+            "SERVICE_ID=cons\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nDEPENDS_ON=cycle-x\nSTOP_TIMEOUT=1500\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "cycle-x",
+        &format!(
+            "SERVICE_ID=cycle-x\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nDEPENDS_ON=cons\n",
+            fx.helper.display()
+        ),
+    );
+    let (fr, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0);
+    assert_eq!(
+        mgr.unit_launch_manifest("cons").unwrap().depends_on,
+        vec!["prov"]
+    );
+
+    // Stopping `prov` must STILL cascade stop to active `cons` via launch-time dependency even though new DAG is cyclic/unrelated!
+    let (fs_code, _) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=prov\n",
+    );
+    assert_eq!(fs_code, 0);
+    assert!(step_until(&mut mgr, 2000, |m| {
+        matches!(
+            m.unit_status("cons").map(|u| u.state),
+            Some(ServiceState::Stopping | ServiceState::Quarantined)
+        )
+    }));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("prov")
+            .is_some_and(|u| u.state == ServiceState::Quarantined)
+            && m.unit_status("cons")
+                .is_some_and(|u| u.state == ServiceState::Quarantined)
+    }));
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn reload_preserves_launch_manifest_across_starting_stopping_restarting_and_quarantined() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("reload-all-states");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    let helper2 = fx.root.join("helper2");
+    fs::copy(helper_binary(), &helper2).unwrap();
+    fs::set_permissions(&helper2, Permissions::from_mode(0o755)).unwrap();
+
+    let uid = sys::current_uid();
+    let gid = sys::current_egid();
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [uid; 4],
+        gids: [gid; 4],
+        groups: vec![gid],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+
+    // Units exercising Starting/Running, Stopping (cg drain), Restarting (backoff), and Quarantined!
+    fx.write_unit(
+        "s-start",
+        &format!(
+            "SERVICE_ID=s-start\nEXEC={}\nARGUMENTS=no-ready\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "s-stop",
+        &format!(
+            "SERVICE_ID=s-stop\nEXEC={}\nARGUMENTS=ready-sleep {}/s-stop.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/s-stop.sock\n",
+            fx.helper.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+    fx.write_unit(
+        "s-restart",
+        &format!(
+            "SERVICE_ID=s-restart\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=always\nRESTART_DELAY=1500\nRESTART_LIMIT=5\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "s-quar",
+        &format!(
+            "SERVICE_ID=s-quar\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+
+    // 1) Launch s-start and capture Starting BEFORE releasing / completing exec -> RELOAD mid-Starting!
+    assert!(mgr.queue_with_launch_options(
+        "s-start",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert_eq!(
+        mgr.unit_status("s-start").unwrap().state,
+        ServiceState::Starting
+    );
+    fx.write_unit(
+        "s-start",
+        &format!(
+            "SERVICE_ID=s-start\nEXEC={}\nARGUMENTS=no-ready\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=900\nRESTART_POLICY=never\n",
+            helper2.display()
+        ),
+    );
+    let (fr_s, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr_s, 0);
+    assert_eq!(
+        mgr.unit_launch_manifest("s-start").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+    assert!(matches!(
+        mgr.unit_staged_manifest("s-start"),
+        Some(StagedManifest::Update(m)) if m.exec == helper2.to_string_lossy()
+    ));
+
+    // Also test Running reload while s-start reaches Running (no-ready never sends READY=1).
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("s-start")
+            .is_some_and(|u| u.state == ServiceState::Running)
+    }));
+    assert_eq!(
+        mgr.unit_launch_manifest("s-start").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+
+    // 2) Launch s-stop -> Ready -> Stop (keep mock cgroup populated -> stays Stopping) -> RELOAD while Stopping!
+    assert!(mgr.queue_with_launch_options(
+        "s-stop",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("s-stop")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    let (fst, _) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=s-stop\n",
+    );
+    assert_eq!(fst, 0);
+    assert!(step_until(&mut mgr, 2000, |m| {
+        m.unit_status("s-stop")
+            .is_some_and(|u| u.state == ServiceState::Stopping && u.pid.is_none())
+    }));
+    fx.write_unit(
+        "s-stop",
+        &format!(
+            "SERVICE_ID=s-stop\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/s-stop-new.sock\n",
+            helper2.display()
+        ),
+    );
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.unit_launch_manifest("s-stop").unwrap().managed_sockets,
+        vec!["/run/down/s-stop.sock"]
+    );
+    write_mock_cgroup_state(&cg_dir, "s-stop", false, &[]);
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_status("s-stop")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
+    assert!(!fx.paths.run_dir.join("s-stop.sock").exists());
+    assert_eq!(
+        mgr.unit_launch_manifest("s-stop").unwrap().exec,
+        helper2.to_string_lossy()
+    );
+
+    // 3) Launch s-restart -> exit-now -> empty cgroup -> Restarting -> RELOAD mid-Restarting -> applies on next launch!
+    assert!(mgr.queue_with_launch_options(
+        "s-restart",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 2500, |m| {
+        m.unit_status("s-restart")
+            .is_some_and(|u| u.state == ServiceState::Stopping)
+    }));
+    write_mock_cgroup_state(&cg_dir, "s-restart", false, &[]);
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_status("s-restart")
+            .is_some_and(|u| u.state == ServiceState::Restarting)
+    }));
+    fx.write_unit(
+        "s-restart",
+        &format!(
+            "SERVICE_ID=s-restart\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=300\nRESTART_POLICY=never\n",
+            helper2.display()
+        ),
+    );
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.unit_status("s-restart").unwrap().state,
+        ServiceState::Restarting
+    );
+    assert_eq!(
+        mgr.unit_launch_manifest("s-restart").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+    // Backoff expires -> swapped manifest applies for next eligible launch (`helper2`).
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_launch_manifest("s-restart")
+            .is_some_and(|lm| lm.exec == helper2.to_string_lossy())
+            && !matches!(
+                m.unit_status("s-restart").unwrap().state,
+                ServiceState::Restarting | ServiceState::Inactive
+            )
+    }));
+
+    // 4) Force s-quar into Quarantined (UnverifiedNonRoot) -> RELOAD -> kept until RESET!
+    assert!(mgr.queue_with_launch_options("s-quar", LaunchOptions::default()));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("s-quar")
+            .is_some_and(|u| u.state == ServiceState::Stopping)
+    }));
+    write_mock_cgroup_state(&cg_dir, "s-quar", false, &[]);
+    assert!(
+        step_until(&mut mgr, 4000, |m| {
+            m.unit_status("s-quar")
+                .is_some_and(|u| u.state == ServiceState::Quarantined)
+        }),
+        "s-quar status after 4000ms: {:?}",
+        mgr.unit_status("s-quar")
+    );
+    fx.write_unit(
+        "s-quar",
+        &format!(
+            "SERVICE_ID=s-quar\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            helper2.display()
+        ),
+    );
+    let _ = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(
+        mgr.unit_status("s-quar").unwrap().state,
+        ServiceState::Quarantined
+    );
+    assert_eq!(
+        mgr.unit_launch_manifest("s-quar").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+    let (frst, rslt) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=s-quar\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(frst, 0, "reset={rslt}");
+    assert_eq!(
+        mgr.unit_launch_manifest("s-quar").unwrap().exec,
+        helper2.to_string_lossy()
+    );
+
+    // 5) Make active `s-start`'s manifest invalid on disk, RELOAD, then Stop+drain -> moves cleanly to Rejected!
+    fx.write_unit("s-start", "SERVICE_ID=s-start\nEXEC=relative/invalid\n");
+    let (fri, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fri, 0);
+    assert_eq!(
+        mgr.unit_launch_manifest("s-start").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+    let _ = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=s-start\n",
+    );
+    write_mock_cgroup_state(&cg_dir, "s-start", false, &[]);
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_status("s-start").is_none()
+    }));
+    let (f_st, b_st) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Status,
+        "SERVICE=s-start\n",
+    );
+    assert_eq!(f_st, 0);
+    assert!(
+        b_st.contains("STATE=Rejected"),
+        "expected Rejected after stop: {b_st}"
+    );
+
+    // Wait for `s-restart` (which launched helper2) to finish stopping cleanly on shutdown.
+    let _ = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=s-restart\n",
+    );
+    write_mock_cgroup_state(&cg_dir, "s-restart", false, &[]);
+    assert!(step_until(&mut mgr, 4000, |m| {
+        m.unit_status("s-restart")
+            .is_some_and(|u| u.state == ServiceState::Stopped)
+    }));
 
     mgr.begin_shutdown(sys::monotonic_now_ms());
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));

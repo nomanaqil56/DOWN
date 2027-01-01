@@ -617,9 +617,19 @@ impl LineBuffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedManifest {
+    /// Valid replacement manifest staged until the active/retained unit finishes teardown/reset.
+    Update(Box<ServiceManifest>),
+    /// Manifest became invalid, conflicting, or absent on disk while unit remained active/retained.
+    RemovedOrRejected(Option<crate::graph::NodeIssue>),
+}
+
 #[derive(Debug)]
 pub struct UnitSlot {
     pub manifest: ServiceManifest,
+    pub staged_manifest: Option<StagedManifest>,
+    pub pending_retirement: bool,
     pub state: ServiceState,
     pub pid: Option<i32>,
     pub pgid: Option<i32>,
@@ -668,6 +678,8 @@ impl UnitSlot {
     pub fn new(manifest: ServiceManifest) -> Self {
         Self {
             manifest,
+            staged_manifest: None,
+            pending_retirement: false,
             state: ServiceState::Inactive,
             pid: None,
             pgid: None,
@@ -721,6 +733,23 @@ impl UnitSlot {
             && self.security_exec_fcaps_absent
             && self.manifest.uid != 0
             && self.manifest.gid != 0
+    }
+
+    /// Returns `true` only when no live process, retained metadata, cgroup, or open supervision
+    /// file descriptor binds `self.manifest` to an in-flight or uncleaned execution instance.
+    pub fn is_clean_for_manifest_swap(&self) -> bool {
+        matches!(
+            self.state,
+            ServiceState::Inactive | ServiceState::Stopped | ServiceState::Failed
+        ) && self.pid.is_none()
+            && self.pidfd.is_none()
+            && !self.execution_may_have_occurred
+            && !self.meta_retained
+            && self.cgroup.is_none()
+            && !self.awaiting_cgroup_drain
+            && self.exec_rd.is_none()
+            && self.ack_rd.is_none()
+            && self.gate_wr.is_none()
     }
 
     pub fn clear_process_handles(&mut self) {
@@ -815,6 +844,8 @@ pub enum RecoveryDirective {
         recorded_pid: Option<i32>,
         recorded_pgid: Option<i32>,
         recorded_starttime: Option<u64>,
+        recorded_managed_sockets: Vec<String>,
+        recorded_effective_uid: Option<u32>,
     },
     /// Unit must immediately enter `Quarantined` without executing or unlinking sockets/meta.
     Quarantine {
@@ -861,7 +892,14 @@ impl RuntimeStore {
     }
 
     pub fn check_managed_sockets_absent(&self, manifest: &ServiceManifest) -> Option<String> {
-        for filename in manifest.managed_socket_filenames() {
+        self.check_socket_paths_absent(&manifest.managed_sockets)
+    }
+
+    pub fn check_socket_paths_absent(&self, declared_sockets: &[String]) -> Option<String> {
+        for raw in declared_sockets {
+            let Some(filename) = raw.strip_prefix("/run/down/") else {
+                return Some(raw.clone());
+            };
             match sys::path_exists_nofollow(self.run_dirfd.as_raw_fd(), filename) {
                 Ok(false) => {}
                 Ok(true) | Err(_) => return Some(format!("/run/down/{filename}")),
@@ -873,9 +911,43 @@ impl RuntimeStore {
     /// Reclaims declared `MANAGED_SOCKET` paths under `/run/down/` strictly AFTER
     /// `TreeTerminatedVerified` AND `VerifiedConfined` (`anti_escape == true`) have been verified.
     /// Verifies via `O_PATH | O_NOFOLLOW` + `fstat` that each target is genuinely a Unix domain socket
-    /// (`S_IFSOCK`), refusing to unlink regular files, directories, or symlinks.
+    /// (`S_IFSOCK`) owned by `manifest.uid`, refusing to unlink regular files, directories, symlinks,
+    /// or sockets owned by another UID.
     pub fn reclaim_managed_sockets(&self, manifest: &ServiceManifest) -> Result<()> {
-        for filename in manifest.managed_socket_filenames() {
+        self.reclaim_managed_sockets_checked(&manifest.managed_sockets, Some(manifest.uid))
+    }
+
+    /// Reclaims explicit `declared_sockets` strictly owned by `expected_uid`.
+    /// Refuses reclamation when `expected_uid` is unknown (`None`), outside `/run/down/`, non-socket,
+    /// symlink, or owned by any user other than `expected_uid`.
+    pub fn reclaim_managed_sockets_checked(
+        &self,
+        declared_sockets: &[String],
+        expected_uid: Option<u32>,
+    ) -> Result<()> {
+        if declared_sockets.is_empty() {
+            return Ok(());
+        }
+        let Some(owner_uid) = expected_uid else {
+            return Err(DownError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot reclaim managed sockets without verified effective UID",
+            )));
+        };
+        for raw in declared_sockets {
+            let Some(filename) = raw.strip_prefix("/run/down/") else {
+                return Err(DownError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("managed socket '{raw}' outside /run/down/"),
+                )));
+            };
+            if filename.is_empty() || filename.contains('/') || filename == "." || filename == ".."
+            {
+                return Err(DownError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid managed socket path '{raw}'"),
+                )));
+            }
             let probe = match sys::openat_checked(
                 self.run_dirfd.as_raw_fd(),
                 filename,
@@ -892,6 +964,15 @@ impl RuntimeStore {
                 return Err(DownError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("/run/down/{filename} is not a Unix domain socket"),
+                )));
+            }
+            if meta.uid() != owner_uid {
+                return Err(DownError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "/run/down/{filename} owned by uid={} instead of expected owner uid={owner_uid}",
+                        meta.uid()
+                    ),
                 )));
             }
             match sys::unlinkat_checked(self.run_dirfd.as_raw_fd(), filename) {
@@ -1015,10 +1096,8 @@ impl RuntimeStore {
 
         match self.meta_status(&manifest.service_id) {
             MetaStatus::Absent => {
-                if let Some(cg) = existing_cg {
-                    let pop = cg
-                        .is_populated(&active_cg_root.unwrap().config.faults)
-                        .unwrap_or(true);
+                if let (Some(root), Some(cg)) = (active_cg_root, existing_cg) {
+                    let pop = cg.is_populated(&root.config.faults).unwrap_or(true);
                     let procs_nonempty =
                         cg.read_procs_pids().map(|v| !v.is_empty()).unwrap_or(true);
                     if pop || procs_nonempty {
@@ -1036,12 +1115,12 @@ impl RuntimeStore {
                             recorded_pid: None,
                             recorded_pgid: None,
                             recorded_starttime: None,
+                            recorded_managed_sockets: Vec::new(),
+                            recorded_effective_uid: None,
                         };
                     }
                     drop(cg);
-                    if let Some(root) = active_cg_root {
-                        let _ = root.remove_empty_cgroup_by_id(&manifest.service_id);
-                    }
+                    let _ = root.remove_empty_cgroup_by_id(&manifest.service_id);
                 }
                 // Case H: MANAGED_SOCKET present with no valid .meta.
                 if let Some(sock) = occupied_sock {
@@ -1080,6 +1159,8 @@ impl RuntimeStore {
                         recorded_pid: None,
                         recorded_pgid: None,
                         recorded_starttime: None,
+                        recorded_managed_sockets: Vec::new(),
+                        recorded_effective_uid: None,
                     };
                 }
                 RecoveryDirective::Quarantine {
@@ -1091,9 +1172,12 @@ impl RuntimeStore {
             }
             MetaStatus::Valid(rec) => match rec.phase {
                 MetaPhase::Launching => {
+                    let combined_occupied = occupied_sock
+                        .clone()
+                        .or_else(|| self.check_socket_paths_absent(&rec.managed_sockets));
                     // Case A/B: crashed before 'G' released execve/execveat.
                     if let Some(cg) = existing_cg {
-                        let can_clean = occupied_sock.is_none();
+                        let can_clean = combined_occupied.is_none();
                         let reason = if can_clean {
                             QuarantineReason::None
                         } else {
@@ -1115,9 +1199,11 @@ impl RuntimeStore {
                             recorded_pid: None,
                             recorded_pgid: None,
                             recorded_starttime: None,
+                            recorded_managed_sockets: rec.managed_sockets.clone(),
+                            recorded_effective_uid: rec.effective_uid,
                         };
                     }
-                    if let Some(sock) = occupied_sock {
+                    if let Some(sock) = combined_occupied {
                         RecoveryDirective::Quarantine {
                             reason: QuarantineReason::UnownedManagedSocket,
                             confinement_class: ConfinementClass::Uncontained,
@@ -1146,6 +1232,8 @@ impl RuntimeStore {
                                 recorded_pid: rec.pid,
                                 recorded_pgid: rec.pgid,
                                 recorded_starttime: rec.starttime,
+                                recorded_managed_sockets: rec.managed_sockets.clone(),
+                                recorded_effective_uid: rec.effective_uid,
                             };
                         }
                         return RecoveryDirective::Quarantine {
@@ -1245,6 +1333,8 @@ impl RuntimeStore {
                                 recorded_pid: rec.pid,
                                 recorded_pgid: rec.pgid,
                                 recorded_starttime: rec.starttime,
+                                recorded_managed_sockets: rec.managed_sockets.clone(),
+                                recorded_effective_uid: rec.effective_uid,
                             };
                         }
 
@@ -1901,6 +1991,123 @@ mod tests {
             ));
             assert!(sp.exists(), "Case AD must preserve MANAGED_SOCKET for {id}");
             assert!(tr.paths.state_dir.join(format!("{id}.meta")).exists());
+        }
+    }
+
+    #[test]
+    fn reclaim_managed_sockets_enforces_owner_uid_and_recovery_uses_recorded_meta() {
+        let tr = TempRun::new("reclaim-uid");
+        let store = RuntimeStore::open_and_lock(tr.paths.clone()).unwrap();
+        let cg_dir = tr.root.join("cg");
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+        let cg_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_dir),
+            std::process::id() as i32,
+        );
+
+        let sock_path = tr.paths.run_dir.join("svc.sock");
+        drop(UnixDatagram::bind(&sock_path).unwrap());
+        let my_uid = sys::current_uid();
+
+        // Missing expected UID fails closed without removing socket.
+        assert!(
+            store
+                .reclaim_managed_sockets_checked(&["/run/down/svc.sock".into()], None)
+                .is_err()
+        );
+        assert!(sock_path.exists());
+
+        // Mismatched UID fails closed with PermissionDenied without removing socket.
+        let wrong_uid = my_uid.wrapping_add(100);
+        let mismatch =
+            store.reclaim_managed_sockets_checked(&["/run/down/svc.sock".into()], Some(wrong_uid));
+        assert!(mismatch.is_err());
+        assert!(sock_path.exists());
+
+        // Regular file / path traversal / outside /run/down/ rejected safely.
+        let reg_path = tr.paths.run_dir.join("regular.sock");
+        fs::write(&reg_path, b"keep").unwrap();
+        assert!(
+            store
+                .reclaim_managed_sockets_checked(&["/run/down/regular.sock".into()], Some(my_uid))
+                .is_err()
+        );
+        assert!(reg_path.exists());
+        assert!(
+            store
+                .reclaim_managed_sockets_checked(&["/tmp/evil.sock".into()], Some(my_uid))
+                .is_err()
+        );
+
+        // Matching owner UID + Unix socket succeeds and unlinks cleanly.
+        store
+            .reclaim_managed_sockets_checked(&["/run/down/svc.sock".into()], Some(my_uid))
+            .unwrap();
+        assert!(!sock_path.exists());
+
+        // Recovery directive captures .meta recorded_managed_sockets & recorded_effective_uid rather than disk manifest changes!
+        let rec = StateMetaRecord {
+            service_id: "rec-meta-sock".into(),
+            phase: MetaPhase::Running,
+            generation: 1,
+            parent_mgr_pid: store.mgr_pid,
+            parent_mgr_starttime: store.mgr_starttime,
+            exec_path: "/bin/old".into(),
+            managed_sockets: vec!["/run/down/orig-crash.sock".into()],
+            started_monotonic_ns: 1,
+            pid: Some(777777),
+            pgid: Some(777777),
+            starttime: Some(11),
+            cgroup_path: Some("/down/services/rec-meta-sock".into()),
+            contained: true,
+            confinement_class: Some(ConfinementClass::VerifiedConfined),
+            effective_uid: Some(65534),
+            effective_gid: Some(65534),
+            no_new_privs: Some(true),
+            caps_cleared: Some(true),
+            exec_fcaps_absent: Some(true),
+        };
+        store.write_meta_atomic(&rec).unwrap();
+        crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, "rec-meta-sock", false, &[])
+            .unwrap();
+        let disk_changed_manifest = ServiceManifest {
+            service_id: "rec-meta-sock".into(),
+            exec: "/bin/new".into(),
+            arguments: Vec::new(),
+            readiness_mode: ReadinessMode::None,
+            depends_on: Vec::new(),
+            wants: Vec::new(),
+            required: false,
+            start_timeout_ms: 1000,
+            stop_timeout_ms: 1000,
+            restart_policy: RestartPolicy::Never,
+            restart_limit: 1,
+            restart_window_secs: 30,
+            restart_delay_ms: 100,
+            user: "other".into(),
+            group: "other".into(),
+            uid: 12345,
+            gid: 12345,
+            supplementary_gids: vec![12345],
+            managed_sockets: vec!["/run/down/other-victim.sock".into()],
+        };
+        match store.evaluate_startup_recovery_with_cgroup(&disk_changed_manifest, Some(&cg_root)) {
+            RecoveryDirective::CgroupRecovery {
+                verified_confined_meta,
+                recorded_managed_sockets,
+                recorded_effective_uid,
+                ..
+            } => {
+                assert!(verified_confined_meta);
+                assert_eq!(
+                    recorded_managed_sockets,
+                    vec!["/run/down/orig-crash.sock".to_string()]
+                );
+                assert_eq!(recorded_effective_uid, Some(65534));
+            }
+            other => panic!("expected CgroupRecovery, got {other:?}"),
         }
     }
 }

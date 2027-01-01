@@ -91,6 +91,7 @@ pub enum ExecConfirmOutcome {
     AmbiguousQuarantine {
         reason: QuarantineReason,
         detail: String,
+        reaped_exit: Option<ExitDisposition>,
     },
     MetaUpgradeFailedStopping {
         detail: String,
@@ -1028,6 +1029,7 @@ pub fn handle_exec_pipe_ready(
             ExecConfirmOutcome::AmbiguousQuarantine {
                 reason: QuarantineReason::AmbiguousExecConfirmation,
                 detail: "[AMBIGUOUS_EXEC_CONFIRMATION] truncated bytes on exec_pipe".to_string(),
+                reaped_exit: None,
             }
         }
         ExecPipeRead::CleanEof => {
@@ -1036,6 +1038,7 @@ pub fn handle_exec_pipe_ready(
                 return ExecConfirmOutcome::AmbiguousQuarantine {
                     reason: QuarantineReason::ProcessTreeUnverifiedPhase1,
                     detail: "[PROCESS_TREE_UNVERIFIED_PHASE1] exec EOF arrived after EXEC_CONFIRM_TIMEOUT".to_string(),
+                    reaped_exit: None,
                 };
             }
             let Some(pid) = unit.pid else {
@@ -1043,6 +1046,7 @@ pub fn handle_exec_pipe_ready(
                     reason: QuarantineReason::AmbiguousExecConfirmation,
                     detail: "[AMBIGUOUS_EXEC_CONFIRMATION] exec EOF with missing child PID"
                         .to_string(),
+                    reaped_exit: None,
                 };
             };
 
@@ -1054,6 +1058,7 @@ pub fn handle_exec_pipe_ready(
                         return ExecConfirmOutcome::AmbiguousQuarantine {
                             reason: QuarantineReason::AmbiguousExecConfirmation,
                             detail: "[AMBIGUOUS_EXEC_CONFIRMATION] /proc/<pid>/stat vanished after live waitpid".to_string(),
+                            reaped_exit: None,
                         };
                     };
                     let rec = StateMetaRecord {
@@ -1102,7 +1107,7 @@ pub fn handle_exec_pipe_ready(
                     ExecConfirmOutcome::ConfirmedRunning
                 }
                 Ok(Some((_, disp))) => {
-                    // Dead on EOF! Treat strictly as Outcome C Ambiguous Quarantine.
+                    // Dead on EOF! Treat strictly as Outcome C Ambiguous Quarantine and report the already-reaped exit status.
                     unit.last_exit = Some(disp);
                     ExecConfirmOutcome::AmbiguousQuarantine {
                         reason: QuarantineReason::AmbiguousExecConfirmation,
@@ -1110,6 +1115,7 @@ pub fn handle_exec_pipe_ready(
                             "[AMBIGUOUS_EXEC_CONFIRMATION] child exited ({}) before exec confirmation",
                             disp.format_short()
                         ),
+                        reaped_exit: Some(disp),
                     }
                 }
                 Err(err) => ExecConfirmOutcome::AmbiguousQuarantine {
@@ -1117,6 +1123,7 @@ pub fn handle_exec_pipe_ready(
                     detail: format!(
                         "[AMBIGUOUS_EXEC_CONFIRMATION] waitpid failed on EOF check: {err}"
                     ),
+                    reaped_exit: None,
                 },
             }
         }
@@ -1423,12 +1430,15 @@ pub fn finalize_post_exec_tree_terminated(
     }
 
     if shutting_down {
-        // On graceful shutdown, verified confined units reclaim sockets & remove .meta cleanly;
-        // unverified/root units still leave .meta/sockets untouched until reboot clears tmpfs.
+        // On graceful shutdown, verified confined units reclaim sockets strictly matching launch
+        // ownership before removing .meta; failure retains .meta/sockets fail-closed.
         if unit.is_verified_confined() {
-            let _ = store.reclaim_managed_sockets(&unit.manifest);
-            let _ = store.remove_meta_if_present(&unit.manifest.service_id);
-            unit.meta_retained = false;
+            if store.reclaim_managed_sockets(&unit.manifest).is_ok() {
+                let _ = store.remove_meta_if_present(&unit.manifest.service_id);
+                unit.meta_retained = false;
+            } else {
+                unit.quarantine_reason = QuarantineReason::StaleSocketOwnershipUncertain;
+            }
         }
         unit.state = ServiceState::Stopped;
         return (ServiceState::Stopped, None, false);
