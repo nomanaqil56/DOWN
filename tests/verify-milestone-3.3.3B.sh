@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BR2_SOURCE_DIR="${PROJECT_ROOT}/buildroot/source"
 BR2_EXTERNAL_DIR="${PROJECT_ROOT}/buildroot/down-external"
-BUILDROOT_OUT="${BUILDROOT_OUT:-/home/down/DOWN-BUILDS/qemu-aarch64}"
+BUILDROOT_OUT="${DOWN_BUILDROOT_OUT:-${BUILDROOT_OUT:-${HOME}/DOWN-BUILDS/qemu-aarch64}}"
 CARGO_BIN_DIR="${CARGO_HOME:-${HOME}/.cargo}/bin"
 
 PASS_COUNT=0
@@ -61,6 +61,10 @@ echo "=== 1. Workspace fmt, Clippy (-p down-logd --no-deps), tests, invariants, 
         handles_sigint_write_bounds_and_bind_conflict_safely \
         executable_notifies_ready_and_stopping_for_sigterm_and_sigint \
         executable_handles_unset_and_unavailable_notify_socket_safely \
+        accepts_root_owned_active_and_backup_logs \
+        rejects_unexpected_owner_active_and_backup_without_chmod_or_write \
+        enforces_parent_directory_group_world_sticky_and_owner_trust \
+        refuses_symlink_backup_and_permission_tightening_failure_safely \
         rotates_over_multiple_cycles_across_restart_and_graceful_shutdown; do
         echo "${TEST_OUT}" | grep -q "test .*${req_test} \.\.\. ok" || fail "Missing or failed test: ${req_test}"
     done

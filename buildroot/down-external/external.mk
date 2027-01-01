@@ -6,6 +6,7 @@ DOWN_RUST_WORKSPACE_RSYNC_EXCLUSIONS = \
 	--filter='+ /Cargo.toml' \
 	--filter='+ /Cargo.lock' \
 	--filter='+ /.cargo/***' \
+	--filter='+ /scripts/***' \
 	--filter='+ /down-system/' \
 	--filter='+ /down-system/Cargo.toml' \
 	--filter='+ /down-system/src/***' \

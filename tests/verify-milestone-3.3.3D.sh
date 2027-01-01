@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BR2_SOURCE_DIR="${PROJECT_ROOT}/buildroot/source"
 BR2_EXTERNAL_DIR="${PROJECT_ROOT}/buildroot/down-external"
-BUILDROOT_OUT="${BUILDROOT_OUT:-/home/down/DOWN-BUILDS/qemu-aarch64}"
+BUILDROOT_OUT="${DOWN_BUILDROOT_OUT:-${BUILDROOT_OUT:-${HOME}/DOWN-BUILDS/qemu-aarch64}}"
 CARGO_BIN_DIR="${CARGO_HOME:-${HOME}/.cargo}/bin"
 
 PASS_COUNT=0
@@ -67,7 +67,14 @@ echo "=== 1. Workspace fmt, full workspace Clippy, serial & parallel tests, cont
         post_exec_reclaim_requires_both_tree_terminated_and_verified_confined \
         cgroup_v2_verified_confined_end_to_end_and_twenty_cycles \
         cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad \
-        reload_broken_manifest_over_active_unit_avoids_duplicate_list_entries; do
+        reload_broken_manifest_over_active_unit_avoids_duplicate_list_entries \
+        reclaim_managed_sockets_enforces_owner_uid_and_recovery_uses_recorded_meta \
+        reload_preserves_all_ten_unit_timer_deadlines_and_shutdown_ipc_global_deadlines \
+        reload_preserves_launch_manifest_exec_uid_gid_sockets_and_applies_on_next_launch \
+        reload_preserves_launch_dependencies_across_shutdown_and_permanent_loss \
+        reload_preserves_launch_manifest_across_starting_stopping_restarting_and_quarantined \
+        reload_preserves_exact_deadlines_across_startup_shutdown_sigkill_drain_backoff_and_recovery \
+        forced_epoll_registration_failure_does_not_record_false_registered_token; do
         grep -q "test .*${req_test} \.\.\. ok" <<<"${TEST_OUT}" || fail "Missing or failed test: ${req_test}"
     done
 
@@ -176,5 +183,9 @@ make -C "${BR2_SOURCE_DIR}" O="${REPRO_OUT}" BR2_EXTERNAL="${BR2_EXTERNAL_DIR}" 
 grep -qxF 'BR2_PACKAGE_DOWN_SVCMGR=y' "${REPRO_OUT}/.config" || fail "Reproduced .config missing BR2_PACKAGE_DOWN_SVCMGR=y"
 grep -qxF 'BR2_INIT_BUSYBOX=y' "${REPRO_OUT}/.config" || fail "Reproduced .config missing BR2_INIT_BUSYBOX=y"
 pass "down_qemu_aarch64_defconfig reproduces BR2_PACKAGE_DOWN_SVCMGR=y with BusyBox init"
+
+echo "=== 6. Init script verification ==="
+"${SCRIPT_DIR}/test-init-scripts.sh" || fail "test-init-scripts.sh failed"
+pass "S15down-svcmgr and S20down-healthd init script test suite passed"
 
 echo "=== ALL ${PASS_COUNT} MILESTONE 3.3.3D AUTOMATED CHECKS PASSED ==="

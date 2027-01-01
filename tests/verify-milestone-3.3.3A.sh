@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BR2_SOURCE_DIR="${PROJECT_ROOT}/buildroot/source"
 BR2_EXTERNAL_DIR="${PROJECT_ROOT}/buildroot/down-external"
-BUILDROOT_OUT="${BUILDROOT_OUT:-/home/down/DOWN-BUILDS/qemu-aarch64}"
+BUILDROOT_OUT="${DOWN_BUILDROOT_OUT:-${BUILDROOT_OUT:-${HOME}/DOWN-BUILDS/qemu-aarch64}}"
 CARGO_BIN_DIR="${CARGO_HOME:-${HOME}/.cargo}/bin"
 
 PASS_COUNT=0
