@@ -1,30 +1,213 @@
 #!/bin/sh
 
 DAEMON="down-healthd"
-BIN="/usr/bin/$DAEMON"
-CONF="/etc/down/healthd.conf"
-PIDFILE="/var/run/$DAEMON.pid"
-SVCMGR_CTL="/usr/bin/down-svcmgr"
-SVCMGR_SOCK="/run/down/svcmgr.sock"
-LOG_SOCK="/run/down/log.sock"
-HEALTHD_SOCK="/run/down/healthd.sock"
+BIN="${DOWN_HEALTHD_BIN:-/usr/bin/$DAEMON}"
+CONF="${DOWN_HEALTHD_CONF:-/etc/down/healthd.conf}"
+PIDFILE="${DOWN_HEALTHD_PIDFILE:-/var/run/$DAEMON.pid}"
+SVCMGR_CTL="${DOWN_SVCMGR_CTL:-/usr/bin/down-svcmgr}"
+SERVICES_DIR="${DOWN_SERVICES_DIR:-/etc/down/services}"
+SVCMGR_SOCK="${DOWN_SVCMGR_SOCK:-/run/down/svcmgr.sock}"
+LOG_SOCK="${DOWN_LOG_SOCK:-/run/down/log.sock}"
+HEALTHD_SOCK="${DOWN_HEALTHD_SOCK:-/run/down/healthd.sock}"
+HEALTHD_MODE="${DOWN_HEALTHD_MODE:-auto}"
+
+DEP_WAIT_ITERS="${DOWN_HEALTHD_DEP_WAIT_ITERS:-30}"
+START_WAIT_ITERS="${DOWN_INIT_START_WAIT_ITERS:-20}"
+STOP_WAIT_ITERS="${DOWN_INIT_STOP_WAIT_ITERS:-50}"
+KILL_WAIT_ITERS="${DOWN_INIT_KILL_WAIT_ITERS:-10}"
+POLL_SLEEP="${DOWN_INIT_POLL_SLEEP:-0.1}"
+
+is_daemon_running() {
+	[ -x "$BIN" ] && [ -f "$PIDFILE" ] \
+		&& start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null
+}
+
+query_svcmgr_status() {
+	[ -x "$SVCMGR_CTL" ] && [ -S "$SVCMGR_SOCK" ] || return 2
+	"$SVCMGR_CTL" ctl --socket "$SVCMGR_SOCK" status "$DAEMON" 2>/dev/null
+}
+
+extract_field() {
+	printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1
+}
+
+# Echoes: "delegated", "standalone", or "unavailable" (delegated configured but svcmgr unreachable).
+resolve_mode() {
+	case "$HEALTHD_MODE" in
+		delegated)
+			if [ -x "$SVCMGR_CTL" ] && [ -S "$SVCMGR_SOCK" ]; then
+				echo "delegated"
+			else
+				echo "unavailable"
+			fi
+			return 0
+			;;
+		standalone)
+			echo "standalone"
+			return 0
+			;;
+	esac
+
+	if [ -x "$SVCMGR_CTL" ] && [ -S "$SVCMGR_SOCK" ]; then
+		out=$(query_svcmgr_status)
+		rc=$?
+		if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^STATE='; then
+			echo "delegated"
+			return 0
+		fi
+		err=$(extract_field "$out" "ERROR")
+		if [ "$err" = "unknown_service" ]; then
+			echo "standalone"
+			return 0
+		fi
+	fi
+
+	if [ -f "$SERVICES_DIR/$DAEMON.service" ]; then
+		echo "unavailable"
+		return 0
+	fi
+	echo "standalone"
+	return 0
+}
 
 wait_for_dependencies() {
 	i=0
-	while [ "$i" -lt 30 ]; do
+	while [ "$i" -lt "$DEP_WAIT_ITERS" ]; do
 		if [ -S "$SVCMGR_SOCK" ] && [ -S "$LOG_SOCK" ]; then
-			if "$SVCMGR_CTL" ctl status down-logd 2>/dev/null | grep -q '^STATE=Ready$'; then
+			if "$SVCMGR_CTL" ctl --socket "$SVCMGR_SOCK" status down-logd 2>/dev/null | grep -q '^STATE=Ready$'; then
 				return 0
 			fi
 		fi
-		sleep 0.1
+		sleep "$POLL_SLEEP"
 		i=$((i + 1))
 	done
 	return 1
 }
 
+delegated_start() {
+	out=$(query_svcmgr_status)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		echo "FAIL (svcmgr unavailable)"
+		return "$rc"
+	fi
+	state=$(extract_field "$out" "STATE")
+	case "$state" in
+		Ready|Running|Starting|Queued)
+			echo "OK (delegated: $state)"
+			return 0
+			;;
+		Quarantined|Rejected)
+			# Never clear quarantine or unlink managed sockets from init script.
+			echo "FAIL (delegated unit is $state)"
+			return 1
+			;;
+	esac
+
+	start_out=$("$SVCMGR_CTL" ctl --socket "$SVCMGR_SOCK" start "$DAEMON" 2>/dev/null)
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "FAIL"
+		return "$status"
+	fi
+
+	i=0
+	while [ "$i" -lt "$START_WAIT_ITERS" ]; do
+		cur=$(query_svcmgr_status || true)
+		st=$(extract_field "$cur" "STATE")
+		case "$st" in
+			Ready|Running)
+				echo "OK (delegated)"
+				return 0
+				;;
+			Quarantined|Rejected)
+				echo "FAIL (delegated unit entered $st)"
+				return 1
+				;;
+		esac
+		sleep "$POLL_SLEEP"
+		i=$((i + 1))
+	done
+	st=$(extract_field "$start_out" "STATE")
+	echo "OK (delegated: ${st:-async})"
+	return 0
+}
+
+delegated_stop() {
+	out=$(query_svcmgr_status)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		echo "FAIL (svcmgr unavailable)"
+		return "$rc"
+	fi
+	state=$(extract_field "$out" "STATE")
+	case "$state" in
+		Inactive|Stopped|Rejected)
+			echo "NOT RUNNING (delegated: $state)"
+			return 0
+			;;
+		Quarantined)
+			# Never bypass quarantine or delete MANAGED_SOCKET.
+			echo "FAIL (delegated unit is Quarantined)"
+			return 1
+			;;
+	esac
+
+	"$SVCMGR_CTL" ctl --socket "$SVCMGR_SOCK" stop "$DAEMON" >/dev/null 2>&1
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "FAIL"
+		return "$status"
+	fi
+
+	i=0
+	while [ "$i" -lt "$STOP_WAIT_ITERS" ]; do
+		cur=$(query_svcmgr_status || true)
+		st=$(extract_field "$cur" "STATE")
+		case "$st" in
+			Stopped|Inactive)
+				echo "OK (delegated)"
+				return 0
+				;;
+			Quarantined)
+				# Preserves .meta & MANAGED_SOCKET on quarantine.
+				echo "FAIL (delegated unit entered Quarantined)"
+				return 1
+				;;
+		esac
+		sleep "$POLL_SLEEP"
+		i=$((i + 1))
+	done
+	echo "FAIL"
+	return 1
+}
+
 start() {
 	printf 'Starting %s: ' "$DAEMON"
+	mode=$(resolve_mode)
+	case "$mode" in
+		unavailable)
+			echo "FAIL (delegated manager unavailable)"
+			return 1
+			;;
+		delegated)
+			delegated_start
+			return $?
+			;;
+	esac
+
+	if [ ! -x "$BIN" ]; then
+		echo "FAIL (missing executable: $BIN)"
+		return 1
+	fi
+	if is_daemon_running; then
+		echo "OK (already running)"
+		return 0
+	fi
+	if [ -f "$PIDFILE" ]; then
+		rm -f "$PIDFILE"
+	fi
+
 	if ! wait_for_dependencies; then
 		printf '(deps pending) '
 	fi
@@ -33,20 +216,21 @@ start() {
 		--pidfile "$PIDFILE" --exec "$BIN" -- --config "$CONF"
 	status=$?
 	if [ "$status" -ne 0 ]; then
+		rm -f "$PIDFILE" 2>/dev/null || true
 		echo "FAIL"
 		return "$status"
 	fi
 
 	i=0
-	while [ "$i" -lt 20 ]; do
+	while [ "$i" -lt "$START_WAIT_ITERS" ]; do
 		if [ -S "$HEALTHD_SOCK" ]; then
 			echo "OK"
 			return 0
 		fi
-		sleep 0.1
+		sleep "$POLL_SLEEP"
 		i=$((i + 1))
 	done
-	if start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+	if is_daemon_running; then
 		echo "OK (async)"
 		return 0
 	fi
@@ -57,28 +241,48 @@ start() {
 
 stop() {
 	printf 'Stopping %s: ' "$DAEMON"
+	mode=$(resolve_mode)
+	case "$mode" in
+		unavailable)
+			echo "FAIL (delegated manager unavailable)"
+			return 1
+			;;
+		delegated)
+			delegated_stop
+			return $?
+			;;
+	esac
+
 	if [ ! -f "$PIDFILE" ]; then
 		echo "NOT RUNNING"
 		return 0
 	fi
+	if [ ! -x "$BIN" ]; then
+		echo "FAIL (missing executable: $BIN)"
+		return 1
+	fi
+	if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+		rm -f "$PIDFILE"
+		echo "NOT RUNNING (cleaned stale pidfile)"
+		return 0
+	fi
+
 	start-stop-daemon --stop --pidfile "$PIDFILE" --exec "$BIN"
 	status=$?
 	if [ "$status" -ne 0 ]; then
-		if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
-			rm -f "$PIDFILE"
-		fi
 		echo "FAIL"
 		return "$status"
 	fi
+
 	i=0
 	while start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
-		sleep 0.1
+		sleep "$POLL_SLEEP"
 		i=$((i + 1))
-		if [ "$i" -ge 50 ]; then
+		if [ "$i" -ge "$STOP_WAIT_ITERS" ]; then
 			start-stop-daemon --stop --signal KILL --pidfile "$PIDFILE" --exec "$BIN" >/dev/null 2>&1 || true
 			j=0
-			while [ "$j" -lt 10 ] && start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
-				sleep 0.1
+			while [ "$j" -lt "$KILL_WAIT_ITERS" ] && start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
+				sleep "$POLL_SLEEP"
 				j=$((j + 1))
 			done
 			break
@@ -101,7 +305,7 @@ stop() {
 }
 
 restart() {
-	stop
+	stop || return $?
 	start
 }
 

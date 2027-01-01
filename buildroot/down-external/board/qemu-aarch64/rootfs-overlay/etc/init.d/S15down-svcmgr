@@ -1,29 +1,53 @@
 #!/bin/sh
 
 DAEMON="down-svcmgr"
-BIN="/usr/bin/$DAEMON"
-PIDFILE="/var/run/$DAEMON.pid"
+BIN="${DOWN_SVCMGR_BIN:-/usr/bin/$DAEMON}"
+PIDFILE="${DOWN_SVCMGR_PIDFILE:-/var/run/$DAEMON.pid}"
+SVCMGR_SOCK="${DOWN_SVCMGR_SOCK:-/run/down/svcmgr.sock}"
+START_WAIT_ITERS="${DOWN_INIT_START_WAIT_ITERS:-20}"
+STOP_WAIT_ITERS="${DOWN_INIT_STOP_WAIT_ITERS:-160}"
+KILL_WAIT_ITERS="${DOWN_INIT_KILL_WAIT_ITERS:-10}"
+POLL_SLEEP="${DOWN_INIT_POLL_SLEEP:-0.1}"
+
+is_daemon_running() {
+	[ -x "$BIN" ] && [ -f "$PIDFILE" ] \
+		&& start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null
+}
 
 start() {
 	printf 'Starting %s: ' "$DAEMON"
+	if [ ! -x "$BIN" ]; then
+		echo "FAIL (missing executable: $BIN)"
+		return 1
+	fi
+	if is_daemon_running; then
+		echo "OK (already running)"
+		return 0
+	fi
+	if [ -f "$PIDFILE" ]; then
+		# Confirmed via --stop --test above that no live `$BIN` holds `$PIDFILE`.
+		rm -f "$PIDFILE"
+	fi
+
 	start-stop-daemon --start --background --make-pidfile \
 		--pidfile "$PIDFILE" --exec "$BIN"
 	status=$?
 	if [ "$status" -ne 0 ]; then
+		rm -f "$PIDFILE" 2>/dev/null || true
 		echo "FAIL"
 		return "$status"
 	fi
 
 	i=0
-	while [ "$i" -lt 20 ]; do
-		if [ -S "/run/down/svcmgr.sock" ]; then
+	while [ "$i" -lt "$START_WAIT_ITERS" ]; do
+		if [ -S "$SVCMGR_SOCK" ]; then
 			echo "OK"
 			return 0
 		fi
-		sleep 0.1
+		sleep "$POLL_SLEEP"
 		i=$((i + 1))
 	done
-	if start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+	if is_daemon_running; then
 		echo "OK (async)"
 		return 0
 	fi
@@ -38,24 +62,32 @@ stop() {
 		echo "NOT RUNNING"
 		return 0
 	fi
+	if [ ! -x "$BIN" ]; then
+		echo "FAIL (missing executable: $BIN)"
+		return 1
+	fi
+	if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
+		rm -f "$PIDFILE"
+		echo "NOT RUNNING (cleaned stale pidfile)"
+		return 0
+	fi
+
 	start-stop-daemon --stop --pidfile "$PIDFILE" --exec "$BIN"
 	status=$?
 	if [ "$status" -ne 0 ]; then
-		if ! start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; then
-			rm -f "$PIDFILE"
-		fi
 		echo "FAIL"
 		return "$status"
 	fi
+
 	i=0
 	while start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
-		sleep 0.1
+		sleep "$POLL_SLEEP"
 		i=$((i + 1))
-		if [ "$i" -ge 160 ]; then
+		if [ "$i" -ge "$STOP_WAIT_ITERS" ]; then
 			start-stop-daemon --stop --signal KILL --pidfile "$PIDFILE" --exec "$BIN" >/dev/null 2>&1 || true
 			j=0
-			while [ "$j" -lt 10 ] && start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
-				sleep 0.1
+			while [ "$j" -lt "$KILL_WAIT_ITERS" ] && start-stop-daemon --stop --test --quiet --pidfile "$PIDFILE" --exec "$BIN" 2>/dev/null; do
+				sleep "$POLL_SLEEP"
 				j=$((j + 1))
 			done
 			break
@@ -71,7 +103,7 @@ stop() {
 }
 
 restart() {
-	stop
+	stop || return $?
 	start
 }
 
