@@ -154,14 +154,31 @@ impl DependencyGraph {
             }
         }
 
-        // Step 3b: Reject conflicting duplicate MANAGED_SOCKET declarations among otherwise valid units.
+        // Step 3b: Reject conflicting duplicate MANAGED_SOCKET declarations deterministically
+        // using canonical socket leaf names (independent of `;parameter` ordering).
+        // Claims from invalid manifests and from earlier units with graph errors (missing deps,
+        // cycles, or multi-socket partial conflicts) remain reserved so an invalid declaration
+        // never allows another service to silently acquire ownership of the same socket path.
+        let mut claimed_by_invalid: HashMap<&str, &str> = HashMap::new();
+        for inv in invalid {
+            let owner = inv.unit_id.as_deref().unwrap_or("<invalid>");
+            for raw in &inv.claimed_sockets {
+                if let Some(sock_name) = raw.strip_prefix("/run/down/") {
+                    claimed_by_invalid.entry(sock_name).or_insert(owner);
+                }
+            }
+        }
+
         let mut claimed_sockets: HashMap<&str, usize> = HashMap::new();
         for (u, m) in sorted_valid.iter().enumerate() {
-            if issues[u].is_some() {
-                continue;
-            }
             let mut conflict: Option<String> = None;
             for sock_name in m.managed_socket_filenames() {
+                if let Some(&inv_owner) = claimed_by_invalid.get(sock_name) {
+                    conflict = Some(format!(
+                        "/run/down/{sock_name} (also declared by invalid manifest '{inv_owner}')"
+                    ));
+                    break;
+                }
                 if let Some(&owner_u) = claimed_sockets.get(sock_name)
                     && owner_u != u
                 {
@@ -172,12 +189,13 @@ impl DependencyGraph {
                     break;
                 }
             }
-            if let Some(detail) = conflict {
+            for sock_name in m.managed_socket_filenames() {
+                claimed_sockets.entry(sock_name).or_insert(u);
+            }
+            if issues[u].is_none()
+                && let Some(detail) = conflict
+            {
                 issues[u] = Some(NodeIssue::DuplicateManagedSocket(detail));
-            } else {
-                for sock_name in m.managed_socket_filenames() {
-                    claimed_sockets.insert(sock_name, u);
-                }
             }
         }
 
@@ -411,6 +429,7 @@ mod tests {
             gid: 0,
             supplementary_gids: vec![0],
             managed_sockets: Vec::new(),
+            managed_socket_specs: Vec::new(),
         }
     }
 
@@ -454,11 +473,11 @@ mod tests {
             mk_manifest("missing-hard", &["does-not-exist"], &[]),
             mk_manifest("logd", &[], &[]),
         ];
-        let invalid = vec![InvalidManifest {
-            unit_id: Some("bad-unit".to_string()),
-            path: PathBuf::from("/etc/down/services/bad-unit.service"),
-            error: "syntax error".to_string(),
-        }];
+        let invalid = vec![InvalidManifest::new(
+            Some("bad-unit".to_string()),
+            PathBuf::from("/etc/down/services/bad-unit.service"),
+            "syntax error".to_string(),
+        )];
         let mut manifests = manifests;
         manifests.push(mk_manifest("hard-on-bad", &["bad-unit"], &[]));
 
@@ -537,5 +556,221 @@ mod tests {
             r.unit_id == "beta-child"
                 && r.issue == NodeIssue::BlockedByInvalidDependency("beta".to_string())
         }));
+    }
+
+    #[test]
+    fn detects_duplicate_sockets_across_parameters_ordering_multi_socket_and_invalid_manifests() {
+        use crate::manifest::{
+            ManagedSocket, ManagedSocketType, ManifestPolicy, SocketBindMode, SocketMode,
+            discover_services,
+        };
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mk_mgr_sock = |path: &str,
+                           st: ManagedSocketType,
+                           mode: SocketMode,
+                           group: Option<&str>,
+                           gid: Option<u32>,
+                           backlog: Option<u32>,
+                           passcred: Option<bool>| ManagedSocket {
+            path: path.to_string(),
+            filename: path.strip_prefix("/run/down/").unwrap().to_string(),
+            socket_type: Some(st),
+            bind_mode: SocketBindMode::Manager,
+            mode,
+            group: group.map(ToString::to_string),
+            gid,
+            backlog,
+            passcred,
+        };
+
+        // 1) Same path with DIFFERENT parameters & DIFFERENT parameter order across multi-socket services!
+        let mut s_alpha = mk_manifest("alpha", &[], &[]);
+        s_alpha.readiness_mode = ReadinessMode::Notify;
+        s_alpha.user = "nobody".into();
+        s_alpha.uid = 65534;
+        s_alpha.managed_sockets = vec![
+            "/run/down/first.sock".into(),
+            "/run/down/shared.sock".into(),
+        ];
+        s_alpha.managed_socket_specs = vec![
+            mk_mgr_sock(
+                "/run/down/first.sock",
+                ManagedSocketType::Seqpacket,
+                SocketMode::Mode0600,
+                None,
+                None,
+                Some(32),
+                None,
+            ),
+            mk_mgr_sock(
+                "/run/down/shared.sock",
+                ManagedSocketType::Dgram,
+                SocketMode::Mode0660,
+                Some("clients"),
+                Some(100),
+                None,
+                Some(true),
+            ),
+        ];
+
+        let mut s_beta = mk_manifest("beta", &[], &[]);
+        s_beta.readiness_mode = ReadinessMode::Notify;
+        s_beta.user = "nobody".into();
+        s_beta.uid = 65534;
+        s_beta.managed_sockets = vec![
+            "/run/down/shared.sock".into(),
+            "/run/down/beta-only.sock".into(),
+        ];
+        s_beta.managed_socket_specs = vec![
+            mk_mgr_sock(
+                "/run/down/shared.sock",
+                ManagedSocketType::Stream,
+                SocketMode::Mode0600,
+                None,
+                None,
+                Some(16),
+                None,
+            ),
+            mk_mgr_sock(
+                "/run/down/beta-only.sock",
+                ManagedSocketType::Dgram,
+                SocketMode::Mode0666,
+                None,
+                None,
+                None,
+                Some(true),
+            ),
+        ];
+
+        // `gamma` tries to acquire `beta-only.sock` after `beta` failed on `shared.sock`.
+        let mut s_gamma = mk_manifest("gamma", &[], &[]);
+        s_gamma.managed_sockets = vec!["/run/down/beta-only.sock".into()];
+
+        // 2) An earlier unit with MissingDependency claiming `dep-held.sock` prevents `zeta` from acquiring it!
+        let mut s_missing_dep = mk_manifest("aa-missing-dep", &["nonexistent"], &[]);
+        s_missing_dep.managed_sockets = vec!["/run/down/dep-held.sock".into()];
+
+        let mut s_zeta = mk_manifest("zeta", &[], &[]);
+        s_zeta.managed_sockets = vec!["/run/down/dep-held.sock".into()];
+
+        // 3) InvalidManifest claiming `invalid-held.sock` blocks even alphabetically earlier `aa-claimant`!
+        let mut s_aa_claimant = mk_manifest("aa-claimant", &[], &[]);
+        s_aa_claimant.managed_sockets = vec!["/run/down/invalid-held.sock".into()];
+
+        let invalid = vec![InvalidManifest {
+            unit_id: Some("zz-broken".into()),
+            path: PathBuf::from("/etc/down/services/zz-broken.service"),
+            error: "bad param".into(),
+            claimed_sockets: vec!["/run/down/invalid-held.sock".into()],
+        }];
+
+        let dag = DependencyGraph::build(
+            &[
+                s_zeta,
+                s_beta,
+                s_gamma,
+                s_alpha,
+                s_missing_dep,
+                s_aa_claimant,
+            ],
+            &invalid,
+        )
+        .unwrap();
+
+        assert_eq!(dag.launch_order(), &["alpha"]);
+        let issue_of = |id: &str| {
+            dag.rejected()
+                .iter()
+                .find(|r| r.unit_id == id)
+                .map(|r| &r.issue)
+        };
+        assert!(matches!(
+            issue_of("beta"),
+            Some(NodeIssue::DuplicateManagedSocket(_))
+        ));
+        assert!(matches!(
+            issue_of("gamma"),
+            Some(NodeIssue::DuplicateManagedSocket(_))
+        ));
+        assert!(matches!(
+            issue_of("aa-missing-dep"),
+            Some(NodeIssue::MissingDependency(_))
+        ));
+        assert!(matches!(
+            issue_of("zeta"),
+            Some(NodeIssue::DuplicateManagedSocket(_))
+        ));
+        assert!(matches!(
+            issue_of("aa-claimant"),
+            Some(NodeIssue::DuplicateManagedSocket(_))
+        ));
+
+        // 4) Real manifest discovery + DAG build: broken parameter declaration in `down-logd.service`
+        //    still prevents `aa-hijack.service` from silently acquiring `/run/down/log.sock`.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("down-graph-inv-{}-{nanos}", std::process::id()));
+        let svcs = root.join("services");
+        fs::create_dir_all(&svcs).unwrap();
+        fs::set_permissions(&svcs, fs::Permissions::from_mode(0o755)).unwrap();
+        let passwd = root.join("passwd");
+        let group = root.join("group");
+        fs::write(
+            &passwd,
+            "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n",
+        )
+        .unwrap();
+        fs::write(&group, "root:x:0:\nnobody:x:65534:\nclients:x:200:\n").unwrap();
+        let bin = root.join("bin");
+        fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (name, body) in [
+            (
+                "zz-logd",
+                format!(
+                    "SERVICE_ID=zz-logd\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\n\
+                     MANAGED_SOCKET=/run/down/log.sock;type=stream;bind=manager;mode=0666\n",
+                    bin.display()
+                ),
+            ),
+            (
+                "aa-hijack",
+                format!(
+                    "SERVICE_ID=aa-hijack\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\n\
+                     MANAGED_SOCKET=/run/down/log.sock;mode=0660;group=clients;bind=manager;type=dgram\n",
+                    bin.display()
+                ),
+            ),
+            (
+                "bb-svc",
+                format!(
+                    "SERVICE_ID=bb-svc\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\n\
+                     MANAGED_SOCKET=/run/down/bb.sock;bind=manager;type=dgram;mode=0600\n",
+                    bin.display()
+                ),
+            ),
+        ] {
+            let p = svcs.join(format!("{name}.service"));
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let report = discover_services(&svcs, &ManifestPolicy::for_tests(&passwd, &group)).unwrap();
+        let dag2 = DependencyGraph::build(&report.valid, &report.invalid).unwrap();
+        assert_eq!(dag2.launch_order(), &["bb-svc"]);
+        assert!(dag2.rejected().iter().any(|r| {
+            r.unit_id == "aa-hijack" && matches!(r.issue, NodeIssue::DuplicateManagedSocket(_))
+        }));
+        assert!(dag2.rejected().iter().any(|r| {
+            r.unit_id == "zz-logd" && matches!(r.issue, NodeIssue::InvalidManifest(_))
+        }));
+        let _ = fs::remove_dir_all(&root);
     }
 }

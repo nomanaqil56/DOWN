@@ -1,7 +1,7 @@
 # DOWN Service Supervision, Process Ownership & Crash Recovery Specification
 
-- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Phase 1 Implemented) / 3.3.3D (Stage 1 Cgroup v2 Containment Implemented in [`system/down-svcmgr/src/cgroup.rs`](../../system/down-svcmgr/src/cgroup.rs), [`process.rs`](../../system/down-svcmgr/src/process.rs), [`sys.rs`](../../system/down-svcmgr/src/sys.rs), & [`state.rs`](../../system/down-svcmgr/src/state.rs))
-- **Status**: Stage 1 `cgroup v2` containment (`VerifiedConfined` capability/`PR_SET_NO_NEW_PRIVS`/xattr verification + 5-gate `TreeTerminatedVerified` reclaim) is implemented in Milestone 3.3.3D, while Phase 1 fail-closed quarantine rules remain active for `DisabledFallbackPhase1` and non-`VerifiedConfined` (`CooperativeRoot` / `UnverifiedNonRoot`) services; Stage 2/3 resource controller limits remain deferred.
+- **Milestone**: 3.3.2A (Specification) / 3.3.2B (Phase 1 Implemented) / 3.3.3D (Stage 1 Cgroup v2 Containment) / 3.3.3E2.2 (`META_SCHEMA_VERSION=2` & Socket Ownership Metadata in [`system/down-svcmgr/src/state.rs`](../../system/down-svcmgr/src/state.rs))
+- **Status**: Stage 1 `cgroup v2` containment (`VerifiedConfined` capability/`PR_SET_NO_NEW_PRIVS`/xattr verification + 5-gate `TreeTerminatedVerified` reclaim) and `META_SCHEMA_VERSION=2` socket ownership classification (`SOCKET_BIND_MODE`, `SOCKET_OWNER_UID`, legacy `v1` `MissingSecurityClassification`) are implemented, while Phase 1 fail-closed quarantine rules remain active for `DisabledFallbackPhase1` and non-`VerifiedConfined` (`CooperativeRoot` / `UnverifiedNonRoot`) services; E2.3 manager-side socket creation (`bind()` + `LISTEN_FDS`) and Stage 2/3 resource controller limits remain deferred.
 - **Target Mechanisms**: Linux `6.18.7` (`aarch64`), `fork`+`execve`, `signalfd(SIGCHLD)`, `waitpid`, `pidfd_open`/`pidfd_send_signal`, `setpgid`, multiplexed `timerfd`
 
 ---
@@ -131,8 +131,12 @@ Because `/run` is RAM-backed `tmpfs` (`nosuid,nodev`), runtime state under `/run
 - **Directory**: `/run/down/state/` owned by `root:root`, mode `0700`, opened via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` after acquiring `flock(LOCK_EX | LOCK_NB)` on `/run/down/svcmgr.lock`.
 - **Files**: `/run/down/state/<SERVICE_ID>.meta`, regular file (`mode 0600`), always opened with `O_NOFOLLOW`.
 - **Updates**: Written into `<SERVICE_ID>.meta.tmp` (`O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC`, mode `0600`) and swapped atomically onto `<SERVICE_ID>.meta` via `renameat(state_dirfd, tmp, state_dirfd, meta)`.
+- **Schema Version & Socket Ownership Classification (`M3.3.3E2.2`, `META_SCHEMA_VERSION=2`)**:
+  - Current records emit `META_SCHEMA_VERSION=2`, `SOCKET_BIND_MODE=none|manager|self`, and `SOCKET_OWNER_UID=<uid>` (`0` for `manager`, `EFFECTIVE_UID` for `self`, omitted for `none`), alongside `CONTAINED`, `CGROUP_PATH`, `CONFINEMENT_CLASS`, `EFFECTIVE_UID`, `EFFECTIVE_GID`, `NO_NEW_PRIVS`, `CAPS_CLEARED`, and `EXEC_FCAPS_ABSENT`.
+  - Unsupported schema versions (`!= 1 && != 2`), missing/duplicate security fields, internal contradictions (`manager` with non-zero owner or empty sockets, `VerifiedConfined` + sockets with `self`, `none` with sockets/owner), or metadata-vs-manifest bind-mode mismatches fail closed as `CorruptSecurityMetadata` (`Quarantined`).
+  - Legacy `v1` records (`META_SCHEMA_VERSION` absent or `1`) parse cleanly for backwards visibility, never silently upgrade into manager-owned records, and when `CONFINEMENT_CLASS=verified_confined` appears with non-empty `MANAGED_SOCKET` classify strictly as **`MissingSecurityClassification`** (retaining `.meta` and sockets until operator recovery and acknowledged `RESET`).
 - **Three Valid Phases**:
-  - `PHASE=launching`: Written **before** `fork()`. Fields: `SERVICE_ID`, `PHASE`, `GENERATION` (`u64`), `PARENT_MGR_PID`, `PARENT_MGR_STARTTIME`, `EXEC_PATH`, `MANAGED_SOCKET`, `STARTED_MONOTONIC_NS`. (Fail-closed before `fork()` on error.)
+  - `PHASE=launching`: Written **before** `fork()`. Fields: `SERVICE_ID`, `META_SCHEMA_VERSION=2`, `PHASE`, `GENERATION` (`u64`), `PARENT_MGR_PID`, `PARENT_MGR_STARTTIME`, `EXEC_PATH`, `MANAGED_SOCKET`, `SOCKET_BIND_MODE`, optional `SOCKET_OWNER_UID`, `STARTED_MONOTONIC_NS`. (Fail-closed before `fork()` on error.)
   - `PHASE=forked`: Upgraded in parent immediately after `fork()` and **before writing `'G'` to `gate_pipe`**. Adds `PID=<pid>`, `PGID=<pgid>`, `STARTTIME=<proc_starttime>`.
   - `PHASE=running`: Upgraded after `exec_pipe` `EOF`. Confirms live `execve()` tracking.
 - **Metadata Deletion Gate**:

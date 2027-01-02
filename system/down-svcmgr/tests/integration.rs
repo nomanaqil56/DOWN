@@ -943,33 +943,64 @@ fn cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad() {
 
     // Remove p-unit manifest and build rich crash recovery fixture on clean store.
     let _ = fs::remove_file(fx.services_dir.join("p-unit.service"));
-    for (id, sock) in [
-        ("cg-i", None),
-        ("cg-j", Some("cg-j.sock")),
-        ("cg-o", Some("cg-o.sock")),
-        ("cg-ab", Some("cg-ab.sock")),
-        ("cg-ac", Some("cg-ac.sock")),
-        ("cg-ad", Some("cg-ad.sock")),
+    for (id, sock, bind_decl, readiness) in [
+        ("cg-i", None, "", "none"),
+        (
+            "cg-j",
+            Some("cg-j.sock"),
+            ";type=dgram;bind=manager;mode=0600",
+            "notify",
+        ),
+        (
+            "cg-o",
+            Some("cg-o.sock"),
+            ";type=dgram;bind=manager;mode=0600",
+            "notify",
+        ),
+        (
+            "cg-ab",
+            Some("cg-ab.sock"),
+            ";type=dgram;bind=manager;mode=0600",
+            "notify",
+        ),
+        (
+            "cg-ac",
+            Some("cg-ac.sock"),
+            ";type=dgram;bind=manager;mode=0600",
+            "notify",
+        ),
+        (
+            "cg-ad",
+            Some("cg-ad.sock"),
+            ";type=dgram;bind=manager;mode=0600",
+            "notify",
+        ),
     ] {
         let mut body = format!(
-            "SERVICE_ID={id}\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            "SERVICE_ID={id}\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE={readiness}\nRESTART_POLICY=never\n",
             fx.helper.display()
         );
         if let Some(s) = sock {
-            body.push_str(&format!("MANAGED_SOCKET=/run/down/{s}\n"));
+            body.push_str(&format!("MANAGED_SOCKET=/run/down/{s}{bind_decl}\n"));
         }
         fx.write_unit(id, &body);
     }
 
     fs::create_dir_all(&fx.paths.state_dir).unwrap();
+    fs::set_permissions(&fx.paths.run_dir, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fx.paths.state_dir, Permissions::from_mode(0o700)).unwrap();
     let base_rec = |id: &str, phase: MetaPhase, sock: Option<&str>| {
         let mut out = format!(
-            "SERVICE_ID={id}\nPHASE={}\nGENERATION=1\nPARENT_MGR_PID=999991\nPARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nSTARTED_MONOTONIC_NS=1\nCONTAINED=1\nCGROUP_PATH=/down/services/{id}\n",
+            "SERVICE_ID={id}\nMETA_SCHEMA_VERSION=2\nPHASE={}\nGENERATION=1\nPARENT_MGR_PID=999991\nPARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nSTARTED_MONOTONIC_NS=1\nCONTAINED=1\nCGROUP_PATH=/down/services/{id}\n",
             phase.as_str(),
             fx.helper.display()
         );
         if let Some(s) = sock {
-            out.push_str(&format!("MANAGED_SOCKET=/run/down/{s}\n"));
+            out.push_str(&format!(
+                "MANAGED_SOCKET=/run/down/{s}\nSOCKET_BIND_MODE=manager\nSOCKET_OWNER_UID=0\n"
+            ));
+        } else {
+            out.push_str("SOCKET_BIND_MODE=none\n");
         }
         out
     };
@@ -1047,6 +1078,7 @@ fn cgroup_v2_manager_crash_recovery_cases_i_j_n_o_p_ab_ac_ad() {
 
     let mut cfg = fx.manager_config();
     cfg.auto_start_units = false;
+    cfg.runtime_paths.test_manager_uid = Some(sys::current_uid());
     cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
     let mut mgr = DownSvcmgr::start(cfg).unwrap();
 
@@ -2147,7 +2179,7 @@ fn m1_cgroup_drain_timeout_reset_cleanup_failure_and_staged_manifest_swap() {
     fx.write_unit(
         "svc",
         &format!(
-            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc.sock\n",
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc.sock;type=dgram;bind=manager;mode=0600\n",
             fx.helper.display(),
             fx.paths.run_dir.display()
         ),
@@ -2191,7 +2223,7 @@ fn m1_cgroup_drain_timeout_reset_cleanup_failure_and_staged_manifest_swap() {
     fx.write_unit(
         "svc",
         &format!(
-            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc-v2.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc-v2.sock\n",
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc-v2.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc-v2.sock;type=dgram;bind=manager;mode=0600\n",
             helper2.display(),
             fx.paths.run_dir.display()
         ),
@@ -2235,6 +2267,9 @@ fn m1_cgroup_drain_timeout_reset_cleanup_failure_and_staged_manifest_swap() {
     assert_eq!(st_a.cgroup_rel_path.as_deref(), Some("/down/services/svc"));
     let meta_path = fx.paths.state_dir.join("svc.meta");
     let meta_body = fs::read_to_string(&meta_path).unwrap();
+    assert!(meta_body.contains("META_SCHEMA_VERSION=2"));
+    assert!(meta_body.contains("SOCKET_BIND_MODE=manager"));
+    assert!(meta_body.contains("SOCKET_OWNER_UID=0"));
     assert!(meta_body.contains(&format!("PHASE={}", MetaPhase::Running.as_str())));
     assert!(fx.paths.run_dir.join("svc.sock").exists());
     assert!(
@@ -2497,6 +2532,199 @@ fn m1_reset_when_cgroup_dir_removed_externally_clears_stale_state_and_swaps() {
     );
 
     mgr.begin_shutdown(clk.load(Ordering::Acquire));
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn e2_2_v1_quarantine_reset_contradictions_and_invalid_manifest_socket_conflict() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("e22-v1-meta-graph");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    // 1) Legacy v1 VerifiedConfined + MANAGED_SOCKET unit (`v1-svc`).
+    fx.write_unit(
+        "v1-svc",
+        &format!(
+            "SERVICE_ID=v1-svc\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=notify\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/v1-svc.sock;type=dgram;bind=manager;mode=0600\n",
+            fx.helper.display()
+        ),
+    );
+    write_mock_cgroup_state(&cg_dir, "v1-svc", false, &[]);
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("v1-svc.sock")).unwrap());
+    fs::create_dir_all(&fx.paths.state_dir).unwrap();
+    fs::set_permissions(&fx.paths.run_dir, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fx.paths.state_dir, Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fx.paths.state_dir.join("v1-svc.meta"),
+        format!(
+            "SERVICE_ID=v1-svc\nPHASE=running\nGENERATION=1\nPARENT_MGR_PID=999991\nPARENT_MGR_STARTTIME=1\n\
+             EXEC_PATH={}\nMANAGED_SOCKET=/run/down/v1-svc.sock\nSTARTED_MONOTONIC_NS=1\n\
+             CONTAINED=1\nCGROUP_PATH=/down/services/v1-svc\nCONFINEMENT_CLASS=verified_confined\n\
+             EFFECTIVE_UID={}\nEFFECTIVE_GID={}\nNO_NEW_PRIVS=1\nCAPS_CLEARED=1\nEXEC_FCAPS_ABSENT=1\n\
+             PID=888811\nPGID=888811\nSTARTTIME=42\n",
+            fx.helper.display(),
+            sys::current_uid(),
+            sys::current_egid()
+        ),
+    )
+    .unwrap();
+
+    // 2) Metadata (v2 manager) vs Manifest (bind=self) contradiction (`contra-svc`).
+    fx.write_unit(
+        "contra-svc",
+        &format!(
+            "SERVICE_ID=contra-svc\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=notify\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/contra.sock\n",
+            fx.helper.display()
+        ),
+    );
+    drop(UnixDatagram::bind(fx.paths.run_dir.join("contra.sock")).unwrap());
+    fs::write(
+        fx.paths.state_dir.join("contra-svc.meta"),
+        format!(
+            "SERVICE_ID=contra-svc\nMETA_SCHEMA_VERSION=2\nPHASE=running\nGENERATION=1\nPARENT_MGR_PID=999991\n\
+             PARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nMANAGED_SOCKET=/run/down/contra.sock\n\
+             SOCKET_BIND_MODE=manager\nSOCKET_OWNER_UID=0\nSTARTED_MONOTONIC_NS=1\nCONTAINED=0\n\
+             CONFINEMENT_CLASS=uncontained\nPID=888812\nPGID=888812\nSTARTTIME=42\n",
+            fx.helper.display()
+        ),
+    )
+    .unwrap();
+
+    // 3) Unsupported META_SCHEMA_VERSION=9 (`ver-bad`).
+    fx.write_unit(
+        "ver-bad",
+        &format!(
+            "SERVICE_ID=ver-bad\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+    fs::write(
+        fx.paths.state_dir.join("ver-bad.meta"),
+        format!(
+            "SERVICE_ID=ver-bad\nMETA_SCHEMA_VERSION=9\nPHASE=running\nGENERATION=1\nPARENT_MGR_PID=999991\n\
+             PARENT_MGR_STARTTIME=1\nEXEC_PATH={}\nMANAGED_SOCKET=\nSOCKET_BIND_MODE=none\nSTARTED_MONOTONIC_NS=1\n\
+             CONTAINED=0\nPID=888813\nPGID=888813\nSTARTTIME=42\n",
+            fx.helper.display()
+        ),
+    )
+    .unwrap();
+
+    // 4) Broken socket declaration in `zz-broken.service` prevents `aa-hijack.service` from stealing `/run/down/shared-broken.sock`!
+    fx.write_unit(
+        "zz-broken",
+        &format!(
+            "SERVICE_ID=zz-broken\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=notify\n\
+             MANAGED_SOCKET=/run/down/shared-broken.sock;type=stream;bind=manager;mode=0666\n",
+            fx.helper.display()
+        ),
+    );
+    fx.write_unit(
+        "aa-hijack",
+        &format!(
+            "SERVICE_ID=aa-hijack\nEXEC={}\nARGUMENTS=exit-now\nUSER=tester\nREADINESS_MODE=notify\n\
+             MANAGED_SOCKET=/run/down/shared-broken.sock;type=dgram;bind=manager;mode=0600\n",
+            fx.helper.display()
+        ),
+    );
+
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.runtime_paths.test_manager_uid = Some(sys::current_uid());
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start(cfg).unwrap();
+
+    // v1-svc waits in Stopping or drains to Quarantined(MissingSecurityClassification) retaining socket + .meta!
+    assert!(step_until(&mut mgr, 3500, |m| {
+        m.unit_status("v1-svc")
+            .is_some_and(|u| u.state == ServiceState::Quarantined)
+    }));
+    assert_eq!(
+        mgr.unit_status("v1-svc").unwrap().quarantine_reason,
+        QuarantineReason::MissingSecurityClassification
+    );
+    assert!(fx.paths.run_dir.join("v1-svc.sock").exists());
+    assert!(fx.paths.state_dir.join("v1-svc.meta").exists());
+
+    // Reset MUST refuse while v1-svc.sock exists, then clean up cleanly once operator removes socket and passes ACK!
+    let (fr_sock, br_sock) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=v1-svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fr_sock, FLAG_ERROR);
+    assert!(
+        br_sock.contains("ERROR=managed_socket_present"),
+        "{br_sock}"
+    );
+
+    fs::remove_file(fx.paths.run_dir.join("v1-svc.sock")).unwrap();
+    let (fr_ok, br_ok) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=v1-svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fr_ok, 0, "{br_ok}");
+    assert!(br_ok.contains("STATE=Inactive"));
+    assert!(!fx.paths.state_dir.join("v1-svc.meta").exists());
+
+    // contra-svc and ver-bad MUST quarantine with CorruptSecurityMetadata and refuse Reset!
+    let cs = mgr.unit_status("contra-svc").unwrap();
+    assert_eq!(cs.state, ServiceState::Quarantined);
+    assert_eq!(
+        cs.quarantine_reason,
+        QuarantineReason::CorruptSecurityMetadata
+    );
+    assert!(fx.paths.run_dir.join("contra.sock").exists());
+    assert!(fx.paths.state_dir.join("contra-svc.meta").exists());
+    fs::remove_file(fx.paths.run_dir.join("contra.sock")).unwrap();
+    let (fc, bc) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=contra-svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fc, FLAG_ERROR);
+    assert!(bc.contains("ERROR=corrupt_security_metadata"), "{bc}");
+
+    let vb = mgr.unit_status("ver-bad").unwrap();
+    assert_eq!(vb.state, ServiceState::Quarantined);
+    assert_eq!(
+        vb.quarantine_reason,
+        QuarantineReason::CorruptSecurityMetadata
+    );
+    assert!(fx.paths.state_dir.join("ver-bad.meta").exists());
+
+    // aa-hijack MUST NOT load as launchable because zz-broken declared `/run/down/shared-broken.sock`.
+    assert!(mgr.unit_status("aa-hijack").is_none());
+    let (fs_hij, bs_hij) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Status,
+        "SERVICE=aa-hijack\n",
+    );
+    assert_eq!(fs_hij, 0, "{bs_hij}");
+    assert!(bs_hij.contains("STATE=Rejected"), "{bs_hij}");
+    assert!(bs_hij.contains("DuplicateManagedSocket"), "{bs_hij}");
+
+    let (fst_hij, bst_hij) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Start,
+        "SERVICE=aa-hijack\n",
+    );
+    assert_eq!(fst_hij, FLAG_ERROR, "{bst_hij}");
+    assert!(bst_hij.contains("rejected_manifest_or_dag"), "{bst_hij}");
+
+    mgr.begin_shutdown(sys::monotonic_now_ms());
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
     mgr.cleanup_on_exit();
 }

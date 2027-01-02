@@ -28,8 +28,8 @@ use crate::process::{
     STOP_KILL_REAP_GRACE_MS,
 };
 use crate::state::{
-    ConfinementClass, MetaPhase, MetaStatus, QuarantineReason, RecoveryDirective, RuntimePaths,
-    RuntimeStore, ServiceState, StagedManifest, UnitSlot,
+    ConfinementClass, MetaPhase, MetaSocketBindMode, MetaStatus, QuarantineReason,
+    RecoveryDirective, RuntimePaths, RuntimeStore, ServiceState, StagedManifest, UnitSlot,
 };
 use crate::sys::{self};
 use crate::timer::{IPC_IDLE_SWEEP_MS, TimerScheduler, TimerTarget};
@@ -125,7 +125,8 @@ struct RecoveryCgroupPlan {
     confinement_class: ConfinementClass,
     reason: QuarantineReason,
     recorded_managed_sockets: Vec<String>,
-    recorded_effective_uid: Option<u32>,
+    recorded_socket_bind_mode: Option<MetaSocketBindMode>,
+    recorded_socket_owner_uid: Option<u32>,
 }
 
 pub struct DownSvcmgr {
@@ -749,7 +750,8 @@ impl DownSvcmgr {
                 reason,
                 detail,
                 recorded_managed_sockets,
-                recorded_effective_uid,
+                recorded_socket_bind_mode,
+                recorded_socket_owner_uid,
                 ..
             } => {
                 self.log_fwd.log_manager(
@@ -775,7 +777,8 @@ impl DownSvcmgr {
                     confinement_class,
                     reason,
                     recorded_managed_sockets,
-                    recorded_effective_uid,
+                    recorded_socket_bind_mode,
+                    recorded_socket_owner_uid,
                 };
                 if self
                     .cgroup_root
@@ -821,9 +824,12 @@ impl DownSvcmgr {
 
         if plan.can_advance_to_clean_ready {
             if plan.verified_confined_meta {
-                if let Err(err) = self.store.reclaim_managed_sockets_checked(
+                if let Err(err) = self.store.reclaim_managed_sockets_with_security(
                     &plan.recorded_managed_sockets,
-                    plan.recorded_effective_uid,
+                    plan.recorded_socket_bind_mode,
+                    plan.recorded_socket_owner_uid,
+                    plan.confinement_class,
+                    true,
                 ) {
                     self.units[idx].quarantine_reason =
                         QuarantineReason::StaleSocketOwnershipUncertain;
@@ -2969,10 +2975,12 @@ impl DownSvcmgr {
                     );
                 }
                 if let MetaStatus::Valid(ref r) = meta_stat
-                    && matches!(
+                    && (matches!(
                         r.audit_security_recovery(),
                         crate::state::SecurityMetaAudit::CorruptContradiction(_)
-                    )
+                    ) || r
+                        .audit_against_manifest(&self.units[idx].manifest)
+                        .is_some())
                 {
                     return (
                         FLAG_ERROR,

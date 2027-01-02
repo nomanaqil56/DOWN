@@ -18,6 +18,7 @@ pub const RUN_DOWN_DIR: &str = "/run/down";
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024;
 pub const MAX_KEY_LEN: usize = 32;
 pub const MAX_VALUE_LEN: usize = 512;
+pub const MAX_MANAGED_SOCKET_LIST_LEN: usize = 2048;
 pub const MAX_SERVICE_ID_LEN: usize = 32;
 pub const MAX_EXEC_PATH_LEN: usize = 256;
 pub const MAX_ARGS: usize = 16;
@@ -25,6 +26,9 @@ pub const MAX_ARGS_BYTES: usize = 512;
 pub const MAX_DEPS: usize = 16;
 pub const MAX_MANAGED_SOCKETS: usize = 16;
 pub const MAX_SUPPLEMENTARY_GROUPS: usize = 64;
+pub const MIN_SOCKET_BACKLOG: u32 = 1;
+pub const MAX_SOCKET_BACKLOG: u32 = 128;
+pub const DEFAULT_SOCKET_BACKLOG: u32 = 16;
 
 pub const MIN_START_TIMEOUT_MS: u64 = 100;
 pub const MAX_START_TIMEOUT_MS: u64 = 60_000;
@@ -149,6 +153,141 @@ impl ManifestPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedSocketType {
+    Dgram,
+    Seqpacket,
+    Stream,
+}
+
+impl ManagedSocketType {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "dgram" => Some(Self::Dgram),
+            "seqpacket" => Some(Self::Seqpacket),
+            "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dgram => "dgram",
+            Self::Seqpacket => "seqpacket",
+            Self::Stream => "stream",
+        }
+    }
+
+    pub fn is_listening(self) -> bool {
+        matches!(self, Self::Seqpacket | Self::Stream)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketBindMode {
+    Manager,
+    SelfBind,
+}
+
+impl SocketBindMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "manager" => Some(Self::Manager),
+            "self" => Some(Self::SelfBind),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::SelfBind => "self",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketMode {
+    Mode0600,
+    Mode0660,
+    Mode0666,
+}
+
+impl SocketMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "0600" => Some(Self::Mode0600),
+            "0660" => Some(Self::Mode0660),
+            "0666" => Some(Self::Mode0666),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mode0600 => "0600",
+            Self::Mode0660 => "0660",
+            Self::Mode0666 => "0666",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Mode0600 => 0o600,
+            Self::Mode0660 => 0o660,
+            Self::Mode0666 => 0o666,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedSocket {
+    pub path: String,
+    pub filename: String,
+    pub socket_type: Option<ManagedSocketType>,
+    pub bind_mode: SocketBindMode,
+    pub mode: SocketMode,
+    pub group: Option<String>,
+    pub gid: Option<u32>,
+    pub backlog: Option<u32>,
+    pub passcred: Option<bool>,
+}
+
+impl ManagedSocket {
+    /// Constructs a legacy service-bound (`bind=self`) specification from a validated `/run/down/` path.
+    pub fn legacy_self_bound(path: impl Into<String>) -> Result<Self> {
+        let canonical = validate_managed_socket(&path.into())?;
+        let filename = canonical
+            .strip_prefix("/run/down/")
+            .ok_or(DownError::InvalidInput(
+                "MANAGED_SOCKET must start with /run/down/",
+            ))?
+            .to_string();
+        Ok(Self {
+            path: canonical,
+            filename,
+            socket_type: None,
+            bind_mode: SocketBindMode::SelfBind,
+            mode: SocketMode::Mode0600,
+            group: None,
+            gid: None,
+            backlog: None,
+            passcred: None,
+        })
+    }
+
+    pub fn is_manager_bound(&self) -> bool {
+        self.bind_mode == SocketBindMode::Manager
+    }
+
+    pub fn expected_owner_uid(&self, service_uid: u32) -> u32 {
+        match self.bind_mode {
+            SocketBindMode::Manager => 0,
+            SocketBindMode::SelfBind => service_uid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceManifest {
     pub service_id: String,
@@ -170,6 +309,7 @@ pub struct ServiceManifest {
     pub gid: u32,
     pub supplementary_gids: Vec<u32>,
     pub managed_sockets: Vec<String>,
+    pub managed_socket_specs: Vec<ManagedSocket>,
 }
 
 impl ServiceManifest {
@@ -178,6 +318,31 @@ impl ServiceManifest {
             .iter()
             .filter_map(|p| p.strip_prefix("/run/down/"))
     }
+
+    pub fn managed_sockets(&self) -> &[String] {
+        &self.managed_sockets
+    }
+
+    pub fn managed_socket_specs(&self) -> &[ManagedSocket] {
+        &self.managed_socket_specs
+    }
+
+    pub fn socket_bind_mode(&self) -> Option<SocketBindMode> {
+        if let Some(first) = self.managed_socket_specs.first() {
+            Some(first.bind_mode)
+        } else if !self.managed_sockets.is_empty() {
+            Some(SocketBindMode::SelfBind)
+        } else {
+            None
+        }
+    }
+
+    pub fn expected_socket_owner_uid(&self) -> Option<u32> {
+        match self.socket_bind_mode()? {
+            SocketBindMode::Manager => Some(0),
+            SocketBindMode::SelfBind => Some(self.uid),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +350,18 @@ pub struct InvalidManifest {
     pub unit_id: Option<String>,
     pub path: PathBuf,
     pub error: String,
+    pub claimed_sockets: Vec<String>,
+}
+
+impl InvalidManifest {
+    pub fn new(unit_id: Option<String>, path: PathBuf, error: String) -> Self {
+        Self {
+            unit_id,
+            path,
+            error,
+            claimed_sockets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -372,6 +549,7 @@ pub fn discover_services(services_dir: &Path, policy: &ManifestPolicy) -> Result
             Ok(manifest) => report.valid.push(manifest),
             Err(err) => report.invalid.push(InvalidManifest {
                 unit_id: valid_stem,
+                claimed_sockets: extract_claimed_socket_paths_best_effort(&path, policy),
                 path,
                 error: err.to_string(),
             }),
@@ -587,11 +765,16 @@ fn parse_service_manifest_str(
                 message: format!("unknown manifest key '{key}'"),
             });
         }
-        if val.len() > MAX_VALUE_LEN {
+        let max_val_len = if key == "MANAGED_SOCKET" {
+            MAX_MANAGED_SOCKET_LIST_LEN
+        } else {
+            MAX_VALUE_LEN
+        };
+        if val.len() > max_val_len {
             return Err(DownError::LimitExceeded {
                 what: "manifest value",
                 actual: val.len(),
-                limit: MAX_VALUE_LEN,
+                limit: max_val_len,
             });
         }
         if val.bytes().any(|b| b.is_ascii_control()) {
@@ -741,10 +924,16 @@ fn parse_service_manifest_str(
         }
     };
 
-    let managed_sockets = match cfg.get("MANAGED_SOCKET") {
+    let managed_socket_specs = match cfg.get("MANAGED_SOCKET") {
         None => Vec::new(),
-        Some(raw_sockets) => parse_managed_sockets(raw_sockets)?,
+        Some(raw_sockets) => {
+            parse_managed_sockets(raw_sockets, user_entry.uid, readiness_mode, groups, policy)?
+        }
     };
+    let managed_sockets = managed_socket_specs
+        .iter()
+        .map(|spec| spec.path.clone())
+        .collect();
 
     let supplementary_gids = resolve_supplementary_gids(&user_entry.name, gid, groups)?;
 
@@ -768,6 +957,7 @@ fn parse_service_manifest_str(
         gid,
         supplementary_gids,
         managed_sockets,
+        managed_socket_specs,
     })
 }
 
@@ -889,28 +1079,63 @@ fn parse_dep_list(raw: &str, key: &str) -> Result<Vec<String>> {
     Ok(deps)
 }
 
-fn parse_managed_sockets(raw: &str) -> Result<Vec<String>> {
+fn parse_managed_sockets(
+    raw: &str,
+    service_uid: u32,
+    readiness_mode: ReadinessMode,
+    groups: &[GroupEntry],
+    policy: &ManifestPolicy,
+) -> Result<Vec<ManagedSocket>> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
+    if !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(DownError::Config {
+            line: 0,
+            message: "MANAGED_SOCKET cannot contain whitespace, control, or non-ASCII characters"
+                .to_string(),
+        });
+    }
+
     let mut sockets = Vec::new();
-    let mut seen = HashSet::new();
-    for item in raw.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
+    let mut seen_paths = HashSet::new();
+    let mut unified_bind_mode: Option<SocketBindMode> = None;
+
+    for raw_item in raw.split(',') {
+        if raw_item.is_empty() {
             return Err(DownError::Config {
                 line: 0,
-                message: "MANAGED_SOCKET contains empty path item".to_string(),
+                message: "MANAGED_SOCKET contains empty socket entry".to_string(),
             });
         }
-        let validated = validate_managed_socket(trimmed)?;
-        if !seen.insert(validated.clone()) {
+        let spec = parse_single_managed_socket_spec(
+            raw_item,
+            service_uid,
+            readiness_mode,
+            groups,
+            policy,
+        )?;
+        if !seen_paths.insert(spec.path.clone()) {
             return Err(DownError::Config {
                 line: 0,
-                message: format!("duplicate MANAGED_SOCKET '{validated}'"),
+                message: format!("duplicate MANAGED_SOCKET '{}'", spec.path),
             });
         }
-        sockets.push(validated);
+        if let Some(prev_mode) = unified_bind_mode {
+            if prev_mode != spec.bind_mode {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: "MANAGED_SOCKET cannot mix bind=manager and bind=self within a single service".to_string(),
+                });
+            }
+        } else {
+            unified_bind_mode = Some(spec.bind_mode);
+        }
+        sockets.push(spec);
         if sockets.len() > MAX_MANAGED_SOCKETS {
             return Err(DownError::LimitExceeded {
                 what: "MANAGED_SOCKET list",
@@ -920,6 +1145,361 @@ fn parse_managed_sockets(raw: &str) -> Result<Vec<String>> {
         }
     }
     Ok(sockets)
+}
+
+fn parse_single_managed_socket_spec(
+    raw_entry: &str,
+    service_uid: u32,
+    readiness_mode: ReadinessMode,
+    groups: &[GroupEntry],
+    policy: &ManifestPolicy,
+) -> Result<ManagedSocket> {
+    let mut segs = raw_entry.split(';');
+    let raw_path = segs.next().unwrap_or("");
+    if raw_path.is_empty() || raw_path.contains('=') {
+        return Err(DownError::Config {
+            line: 0,
+            message: format!(
+                "MANAGED_SOCKET entry '{raw_entry}' must start with /run/down/<name> path before ';key=value' parameters"
+            ),
+        });
+    }
+    let canonical = validate_managed_socket(raw_path)?;
+    let filename = canonical
+        .strip_prefix("/run/down/")
+        .ok_or(DownError::InvalidInput(
+            "MANAGED_SOCKET path must start with /run/down/",
+        ))?
+        .to_string();
+
+    let mut socket_type: Option<ManagedSocketType> = None;
+    let mut bind_mode_opt: Option<SocketBindMode> = None;
+    let mut mode_opt: Option<SocketMode> = None;
+    let mut group_opt: Option<String> = None;
+    let mut backlog_opt: Option<u32> = None;
+    let mut passcred_opt: Option<bool> = None;
+    let mut has_explicit_params = false;
+
+    for param in segs {
+        has_explicit_params = true;
+        if param.is_empty() {
+            return Err(DownError::Config {
+                line: 0,
+                message: format!("MANAGED_SOCKET '{raw_entry}' contains empty parameter segment"),
+            });
+        }
+        let Some((key, val)) = param.split_once('=') else {
+            return Err(DownError::Config {
+                line: 0,
+                message: format!(
+                    "malformed MANAGED_SOCKET parameter '{param}' (expected key=value)"
+                ),
+            });
+        };
+        if key.is_empty() || val.is_empty() || val.contains('=') {
+            return Err(DownError::Config {
+                line: 0,
+                message: format!("malformed MANAGED_SOCKET parameter '{param}'"),
+            });
+        }
+        match key {
+            "type" => {
+                if socket_type.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'type'".to_string(),
+                    });
+                }
+                let parsed = ManagedSocketType::parse(val).ok_or_else(|| DownError::Config {
+                    line: 0,
+                    message: format!("invalid MANAGED_SOCKET type '{val}'"),
+                })?;
+                socket_type = Some(parsed);
+            }
+            "bind" => {
+                if bind_mode_opt.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'bind'".to_string(),
+                    });
+                }
+                let parsed = SocketBindMode::parse(val).ok_or_else(|| DownError::Config {
+                    line: 0,
+                    message: format!("invalid MANAGED_SOCKET bind mode '{val}'"),
+                })?;
+                bind_mode_opt = Some(parsed);
+            }
+            "mode" => {
+                if mode_opt.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'mode'".to_string(),
+                    });
+                }
+                let parsed = SocketMode::parse(val).ok_or_else(|| DownError::Config {
+                    line: 0,
+                    message: format!(
+                        "invalid MANAGED_SOCKET mode '{val}' (expected 0600, 0660, or 0666)"
+                    ),
+                })?;
+                mode_opt = Some(parsed);
+            }
+            "group" => {
+                if group_opt.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'group'".to_string(),
+                    });
+                }
+                validate_account_token(val, "MANAGED_SOCKET group")?;
+                group_opt = Some(val.to_string());
+            }
+            "backlog" => {
+                if backlog_opt.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'backlog'".to_string(),
+                    });
+                }
+                if !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: format!("invalid MANAGED_SOCKET backlog '{val}'"),
+                    });
+                }
+                let parsed = val.parse::<u32>().map_err(|_| DownError::Config {
+                    line: 0,
+                    message: format!("MANAGED_SOCKET backlog '{val}' overflow"),
+                })?;
+                if !(MIN_SOCKET_BACKLOG..=MAX_SOCKET_BACKLOG).contains(&parsed) {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: format!(
+                            "MANAGED_SOCKET backlog {parsed} out of range ({MIN_SOCKET_BACKLOG}..={MAX_SOCKET_BACKLOG})"
+                        ),
+                    });
+                }
+                backlog_opt = Some(parsed);
+            }
+            "passcred" => {
+                if passcred_opt.is_some() {
+                    return Err(DownError::Config {
+                        line: 0,
+                        message: "duplicate MANAGED_SOCKET parameter 'passcred'".to_string(),
+                    });
+                }
+                let parsed = match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "invalid MANAGED_SOCKET passcred '{val}' (expected true or false)"
+                            ),
+                        });
+                    }
+                };
+                passcred_opt = Some(parsed);
+            }
+            other => {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: format!("unknown MANAGED_SOCKET parameter '{other}'"),
+                });
+            }
+        }
+    }
+
+    let bind_mode = bind_mode_opt.unwrap_or(SocketBindMode::SelfBind);
+
+    match bind_mode {
+        SocketBindMode::Manager => {
+            let st = socket_type.ok_or_else(|| DownError::Config {
+                line: 0,
+                message: format!(
+                    "MANAGED_SOCKET '{canonical}' with bind=manager requires explicit type={{dgram|seqpacket|stream}}"
+                ),
+            })?;
+            if readiness_mode != ReadinessMode::Notify {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: format!(
+                        "MANAGED_SOCKET '{canonical}' with bind=manager requires READINESS_MODE=notify"
+                    ),
+                });
+            }
+            let mode = mode_opt.unwrap_or(SocketMode::Mode0600);
+            let (group, gid) = match mode {
+                SocketMode::Mode0660 => {
+                    let g_name = group_opt.ok_or_else(|| DownError::Config {
+                        line: 0,
+                        message: format!(
+                            "MANAGED_SOCKET '{canonical}' with mode=0660 requires explicit group="
+                        ),
+                    })?;
+                    let ge = resolve_group(&g_name, groups)?;
+                    if ge.gid == 0 {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' with mode=0660 requires a non-root group (use mode=0600 for root-only access)"
+                            ),
+                        });
+                    }
+                    (Some(ge.name.clone()), Some(ge.gid))
+                }
+                SocketMode::Mode0600 | SocketMode::Mode0666 => {
+                    if group_opt.is_some() {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' group= is only valid with mode=0660"
+                            ),
+                        });
+                    }
+                    (None, None)
+                }
+            };
+
+            match st {
+                ManagedSocketType::Dgram => {
+                    if backlog_opt.is_some() {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' backlog is invalid for type=dgram"
+                            ),
+                        });
+                    }
+                    let passcred = passcred_opt.unwrap_or(true);
+                    if mode == SocketMode::Mode0666 && !passcred {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' mode=0666 requires passcred=true"
+                            ),
+                        });
+                    }
+                    Ok(ManagedSocket {
+                        path: canonical,
+                        filename,
+                        socket_type: Some(st),
+                        bind_mode,
+                        mode,
+                        group,
+                        gid,
+                        backlog: None,
+                        passcred: Some(passcred),
+                    })
+                }
+                ManagedSocketType::Seqpacket | ManagedSocketType::Stream => {
+                    if passcred_opt.is_some() {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' passcred is invalid for type={}",
+                                st.as_str()
+                            ),
+                        });
+                    }
+                    if mode == SocketMode::Mode0666 {
+                        return Err(DownError::Config {
+                            line: 0,
+                            message: format!(
+                                "MANAGED_SOCKET '{canonical}' mode=0666 is allowed only for type=dgram with passcred=true"
+                            ),
+                        });
+                    }
+                    Ok(ManagedSocket {
+                        path: canonical,
+                        filename,
+                        socket_type: Some(st),
+                        bind_mode,
+                        mode,
+                        group,
+                        gid,
+                        backlog: Some(backlog_opt.unwrap_or(DEFAULT_SOCKET_BACKLOG)),
+                        passcred: None,
+                    })
+                }
+            }
+        }
+        SocketBindMode::SelfBind => {
+            if service_uid != 0 && (has_explicit_params || policy.trusted_dir_uid.is_some()) {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: format!(
+                        "MANAGED_SOCKET '{canonical}': non-root services (USER != root) cannot use bind=self in /run/down; declare bind=manager;type=..."
+                    ),
+                });
+            }
+            if mode_opt.is_some()
+                || group_opt.is_some()
+                || backlog_opt.is_some()
+                || passcred_opt.is_some()
+            {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: format!(
+                        "MANAGED_SOCKET '{canonical}': mode, group, backlog, and passcred parameters are valid only with bind=manager"
+                    ),
+                });
+            }
+            Ok(ManagedSocket {
+                path: canonical,
+                filename,
+                socket_type,
+                bind_mode: SocketBindMode::SelfBind,
+                mode: SocketMode::Mode0600,
+                group: None,
+                gid: None,
+                backlog: None,
+                passcred: None,
+            })
+        }
+    }
+}
+
+/// Best-effort canonical `/run/down/<leaf>` socket claim scanner for manifests that failed validation,
+/// ensuring broken socket declarations cannot let another service silently claim the same socket path.
+fn extract_claimed_socket_paths_best_effort(path: &Path, policy: &ManifestPolicy) -> Vec<String> {
+    let Ok(raw) = read_regular_nofollow_checked(
+        path,
+        MAX_MANIFEST_BYTES,
+        policy.trusted_file_uid,
+        policy.trusted_file_gid,
+        Some(0o644),
+        "invalid manifest socket scan",
+    ) else {
+        return Vec::new();
+    };
+    let mut claims = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "MANAGED_SOCKET" {
+            continue;
+        }
+        for entry in val.trim().split(',') {
+            let path_part = entry.split(';').next().unwrap_or("").trim();
+            if let Ok(canonical) = validate_managed_socket(path_part)
+                && seen.insert(canonical.clone())
+            {
+                claims.push(canonical);
+                if claims.len() >= MAX_MANAGED_SOCKETS {
+                    return claims;
+                }
+            }
+        }
+    }
+    claims
 }
 
 fn validate_account_token(raw: &str, key: &str) -> Result<()> {
@@ -1423,6 +2003,380 @@ mod tests {
             parse_service_manifest(&svc1, &fx.policy()),
             Err(DownError::LimitExceeded {
                 what: "supplementary groups",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_extended_managed_socket_types_modes_groups_backlog_and_passcred() {
+        let fx = TestFixture::new("ext-sockets");
+        let path = fx.write_service(
+            "multi-sock",
+            &format!(
+                "SERVICE_ID=multi-sock\nEXEC={}\nUSER=nobody\nGROUP=nobody\nREADINESS_MODE=notify\n\
+                 MANAGED_SOCKET=\
+                 /run/down/a.sock;type=dgram;bind=manager,\
+                 /run/down/b.sock;mode=0660;group=netdev;bind=manager;type=dgram;passcred=false,\
+                 /run/down/c.sock;type=dgram;bind=manager;mode=0666,\
+                 /run/down/d.sock;type=seqpacket;bind=manager;backlog=128;group=82;mode=0660,\
+                 /run/down/e.sock;bind=manager;type=stream;backlog=1\n",
+                fx.exec_path.display()
+            ),
+        );
+
+        let m = parse_service_manifest(&path, &fx.policy()).unwrap();
+        assert_eq!(m.socket_bind_mode(), Some(SocketBindMode::Manager));
+        assert_eq!(m.expected_socket_owner_uid(), Some(0));
+        assert_eq!(
+            m.managed_sockets(),
+            &[
+                "/run/down/a.sock",
+                "/run/down/b.sock",
+                "/run/down/c.sock",
+                "/run/down/d.sock",
+                "/run/down/e.sock",
+            ]
+        );
+        let specs = m.managed_socket_specs();
+        assert_eq!(specs.len(), 5);
+
+        assert_eq!(specs[0].socket_type, Some(ManagedSocketType::Dgram));
+        assert_eq!(specs[0].bind_mode, SocketBindMode::Manager);
+        assert_eq!(specs[0].mode, SocketMode::Mode0600);
+        assert_eq!(specs[0].group, None);
+        assert_eq!(specs[0].gid, None);
+        assert_eq!(specs[0].backlog, None);
+        assert_eq!(specs[0].passcred, Some(true));
+
+        assert_eq!(specs[1].mode, SocketMode::Mode0660);
+        assert_eq!(specs[1].group.as_deref(), Some("netdev"));
+        assert_eq!(specs[1].gid, Some(82));
+        assert_eq!(specs[1].passcred, Some(false));
+
+        assert_eq!(specs[2].mode, SocketMode::Mode0666);
+        assert_eq!(specs[2].passcred, Some(true));
+
+        assert_eq!(specs[3].socket_type, Some(ManagedSocketType::Seqpacket));
+        assert_eq!(specs[3].backlog, Some(128));
+        assert_eq!(specs[3].group.as_deref(), Some("netdev"));
+        assert_eq!(specs[3].gid, Some(82));
+        assert_eq!(specs[3].passcred, None);
+
+        assert_eq!(specs[4].socket_type, Some(ManagedSocketType::Stream));
+        assert_eq!(specs[4].backlog, Some(1));
+
+        // Default backlog on listening socket without explicit backlog= is 16.
+        let def_listen = fx.write_service(
+            "def-listen",
+            &format!(
+                "SERVICE_ID=def-listen\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\n\
+                 MANAGED_SOCKET=/run/down/seq.sock;type=seqpacket;bind=manager\n",
+                fx.exec_path.display()
+            ),
+        );
+        let m_def = parse_service_manifest(&def_listen, &fx.policy()).unwrap();
+        assert_eq!(m_def.managed_socket_specs()[0].backlog, Some(16));
+        assert_eq!(m_def.managed_socket_specs()[0].mode, SocketMode::Mode0600);
+
+        // Root service can use legacy bare syntax or explicit bind=self (with optional type).
+        let root_self = fx.write_service(
+            "root-self",
+            &format!(
+                "SERVICE_ID=root-self\nEXEC={}\nUSER=root\nMANAGED_SOCKET=/run/down/r1.sock,/run/down/r2.sock;bind=self;type=seqpacket\n",
+                fx.exec_path.display()
+            ),
+        );
+        let m_root = parse_service_manifest(&root_self, &fx.policy()).unwrap();
+        assert_eq!(m_root.socket_bind_mode(), Some(SocketBindMode::SelfBind));
+        assert_eq!(m_root.expected_socket_owner_uid(), Some(0));
+        assert_eq!(m_root.managed_socket_specs().len(), 2);
+        assert_eq!(m_root.managed_socket_specs()[0].socket_type, None);
+        assert_eq!(
+            m_root.managed_socket_specs()[1].socket_type,
+            Some(ManagedSocketType::Seqpacket)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_socket_parameters_duplicates_ordering_and_unsafe_combinations() {
+        let fx = TestFixture::new("reject-sockets");
+
+        let cases = [
+            // Unknown & duplicate parameters
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;bogus=1",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;type=dgram",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0600;mode=0600",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=8;backlog=16",
+            ),
+            // Invalid ordering and malformed segments / whitespace / control chars
+            (
+                "nobody",
+                "notify",
+                "type=dgram;bind=manager;/run/down/s.sock",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;;type=dgram;bind=manager",
+            ),
+            ("nobody", "notify", "/run/down/s.sock;type;bind=manager"),
+            ("nobody", "notify", "/run/down/s.sock;=dgram;bind=manager"),
+            ("nobody", "notify", "/run/down/s.sock;type=;bind=manager"),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram=1;bind=manager",
+            ),
+            (
+                "nobody",
+                "notify",
+                "\" /run/down/s.sock;type=dgram;bind=manager\"",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s .sock;type=dgram;bind=manager",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type= dgram;bind=manager",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/a.sock;type=dgram;bind=manager, /run/down/b.sock;type=dgram;bind=manager",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram\x07;bind=manager",
+            ),
+            // Duplicate canonical path within single service (identical or differing params)
+            (
+                "nobody",
+                "notify",
+                "/run/down/dup.sock;type=dgram;bind=manager,/run/down/dup.sock;type=stream;bind=manager",
+            ),
+            // Mixed bind=manager and bind=self within single service
+            (
+                "root",
+                "notify",
+                "/run/down/a.sock;type=dgram;bind=manager,/run/down/b.sock",
+            ),
+            // Unsupported type / bind combinations & readiness conflict
+            ("nobody", "notify", "/run/down/s.sock;bind=manager"),
+            ("nobody", "none", "/run/down/s.sock;type=dgram;bind=manager"),
+            ("nobody", "notify", "/run/down/s.sock;type=raw;bind=manager"),
+            ("nobody", "notify", "/run/down/s.sock;bind=other"),
+            // Non-root explicit bind=self rejected cleanly
+            ("nobody", "notify", "/run/down/s.sock;bind=self"),
+            ("nobody", "notify", "/run/down/s.sock;type=dgram"),
+            // Manager-only params rejected on bind=self
+            (
+                "root",
+                "notify",
+                "/run/down/s.sock;bind=self;mode=0660;group=netdev",
+            ),
+            ("root", "notify", "/run/down/s.sock;bind=self;passcred=true"),
+            (
+                "root",
+                "notify",
+                "/run/down/s.sock;bind=self;type=stream;backlog=16",
+            ),
+            // Mode, group, backlog, and passcred cross-field safety
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0777",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0644",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=4600",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=600",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0660",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0660;group=root",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0660;group=0",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0660;group=missinggrp",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0600;group=netdev",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0666;group=netdev",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;mode=0666",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=seqpacket;bind=manager;mode=0666",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;mode=0666;passcred=false",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;passcred=true",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=seqpacket;bind=manager;passcred=false",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;passcred=yes",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=dgram;bind=manager;backlog=16",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=0",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=129",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=+16",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=-1",
+            ),
+            (
+                "nobody",
+                "notify",
+                "/run/down/s.sock;type=stream;bind=manager;backlog=abc",
+            ),
+        ];
+
+        for (i, (user, readiness, spec)) in cases.iter().enumerate() {
+            let id = format!("bad-{i}");
+            let p = fx.write_service(
+                &id,
+                &format!(
+                    "SERVICE_ID={id}\nEXEC={}\nUSER={user}\nREADINESS_MODE={readiness}\nMANAGED_SOCKET={spec}\n",
+                    fx.exec_path.display()
+                ),
+            );
+            assert!(
+                parse_service_manifest(&p, &fx.policy()).is_err(),
+                "expected invalid socket spec '{spec}' (case {i}) to be rejected"
+            );
+        }
+
+        // Production policy (`trusted_dir_uid: Some(0)`) MUST also reject bare legacy syntax for non-root USER.
+        let bare_nonroot = fx.write_service(
+            "bare-nr",
+            &format!(
+                "SERVICE_ID=bare-nr\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\nMANAGED_SOCKET=/run/down/nr.sock\n",
+                fx.exec_path.display()
+            ),
+        );
+        let mut prod_like_policy = fx.policy();
+        prod_like_policy.trusted_dir_uid = Some(0);
+        assert!(parse_service_manifest(&bare_nonroot, &prod_like_policy).is_err());
+        assert!(parse_service_manifest(&bare_nonroot, &fx.policy()).is_ok());
+    }
+
+    #[test]
+    fn enforces_maximum_managed_socket_count_even_with_full_parameters() {
+        let fx = TestFixture::new("max-sockets");
+        let list_16: String = (0..MAX_MANAGED_SOCKETS)
+            .map(|i| format!("/run/down/s{i:02}.sock;type=dgram;bind=manager;mode=0600"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ok_p = fx.write_service(
+            "ok-16",
+            &format!(
+                "SERVICE_ID=ok-16\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\nMANAGED_SOCKET={list_16}\n",
+                fx.exec_path.display()
+            ),
+        );
+        let m_16 = parse_service_manifest(&ok_p, &fx.policy()).unwrap();
+        assert_eq!(m_16.managed_sockets.len(), MAX_MANAGED_SOCKETS);
+        assert_eq!(m_16.managed_socket_specs.len(), MAX_MANAGED_SOCKETS);
+
+        let list_17 = format!("{list_16},/run/down/s16.sock;type=dgram;bind=manager;mode=0600");
+        let bad_p = fx.write_service(
+            "bad-17",
+            &format!(
+                "SERVICE_ID=bad-17\nEXEC={}\nUSER=nobody\nREADINESS_MODE=notify\nMANAGED_SOCKET={list_17}\n",
+                fx.exec_path.display()
+            ),
+        );
+        assert!(matches!(
+            parse_service_manifest(&bad_p, &fx.policy()),
+            Err(DownError::LimitExceeded {
+                limit: MAX_MANAGED_SOCKETS,
                 ..
             })
         ));

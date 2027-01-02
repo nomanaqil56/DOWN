@@ -13,7 +13,7 @@ use down_runtime::error::{DownError, Result};
 use down_runtime::sysinfo::read_proc_starttime;
 
 use crate::cgroup::{CgroupRoot, ServiceCgroup};
-use crate::manifest::{MAX_SERVICE_ID_LEN, ServiceManifest, validate_service_id};
+use crate::manifest::{MAX_SERVICE_ID_LEN, ServiceManifest, SocketBindMode, validate_service_id};
 use crate::process::LaunchOptions;
 use crate::sys::{
     self, ExitDisposition, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH,
@@ -22,6 +22,34 @@ use crate::sys::{
 
 pub const MAX_FAILURE_RING: usize = 20;
 pub const STREAM_LINE_BUF_BYTES: usize = 512;
+pub const META_SCHEMA_V1: u32 = 1;
+pub const META_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaSocketBindMode {
+    None,
+    Manager,
+    SelfBind,
+}
+
+impl MetaSocketBindMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Manager => "manager",
+            Self::SelfBind => "self",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "manager" => Some(Self::Manager),
+            "self" => Some(Self::SelfBind),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimePaths {
@@ -32,6 +60,8 @@ pub struct RuntimePaths {
     pub notify_sock: PathBuf,
     pub log_sock: PathBuf,
     pub require_root_owned: bool,
+    #[doc(hidden)]
+    pub test_manager_uid: Option<u32>,
 }
 
 impl RuntimePaths {
@@ -44,6 +74,7 @@ impl RuntimePaths {
             notify_sock: PathBuf::from("/run/down/notify.sock"),
             log_sock: PathBuf::from("/run/down/log.sock"),
             require_root_owned: true,
+            test_manager_uid: None,
         }
     }
 
@@ -56,6 +87,15 @@ impl RuntimePaths {
             notify_sock: base.join("notify.sock"),
             log_sock: base.join("log.sock"),
             require_root_owned: false,
+            test_manager_uid: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn in_dir_with_test_manager_uid(base: &Path, manager_uid: u32) -> Self {
+        Self {
+            test_manager_uid: Some(manager_uid),
+            ..Self::in_dir(base)
         }
     }
 }
@@ -178,12 +218,15 @@ pub enum SecurityMetaAudit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateMetaRecord {
     pub service_id: String,
+    pub meta_schema_version: u32,
     pub phase: MetaPhase,
     pub generation: u64,
     pub parent_mgr_pid: i32,
     pub parent_mgr_starttime: u64,
     pub exec_path: String,
     pub managed_sockets: Vec<String>,
+    pub socket_bind_mode: Option<MetaSocketBindMode>,
+    pub socket_owner_uid: Option<u32>,
     pub started_monotonic_ns: u64,
     pub pid: Option<i32>,
     pub pgid: Option<i32>,
@@ -199,19 +242,54 @@ pub struct StateMetaRecord {
 }
 
 impl StateMetaRecord {
+    pub fn socket_meta_for_manifest(
+        manifest: &ServiceManifest,
+    ) -> (u32, Option<MetaSocketBindMode>, Option<u32>) {
+        match manifest.socket_bind_mode() {
+            None => (META_SCHEMA_VERSION, Some(MetaSocketBindMode::None), None),
+            Some(SocketBindMode::Manager) => (
+                META_SCHEMA_VERSION,
+                Some(MetaSocketBindMode::Manager),
+                Some(0),
+            ),
+            Some(SocketBindMode::SelfBind) => (
+                META_SCHEMA_VERSION,
+                Some(MetaSocketBindMode::SelfBind),
+                Some(manifest.uid),
+            ),
+        }
+    }
+
     pub fn serialize(&self) -> String {
-        let mut out = format!(
-            "SERVICE_ID={}\nPHASE={}\nGENERATION={}\nPARENT_MGR_PID={}\nPARENT_MGR_STARTTIME={}\nEXEC_PATH={}\nMANAGED_SOCKET={}\nSTARTED_MONOTONIC_NS={}\nCONTAINED={}\n",
-            self.service_id,
+        let mut out = format!("SERVICE_ID={}\n", self.service_id);
+        if self.meta_schema_version >= META_SCHEMA_VERSION {
+            out.push_str(&format!(
+                "META_SCHEMA_VERSION={}\n",
+                self.meta_schema_version
+            ));
+        } else if self.meta_schema_version == 0 {
+            out.push_str("META_SCHEMA_VERSION=0\n");
+        }
+        out.push_str(&format!(
+            "PHASE={}\nGENERATION={}\nPARENT_MGR_PID={}\nPARENT_MGR_STARTTIME={}\nEXEC_PATH={}\nMANAGED_SOCKET={}\n",
             self.phase.as_str(),
             self.generation,
             self.parent_mgr_pid,
             self.parent_mgr_starttime,
             self.exec_path,
             self.managed_sockets.join(","),
+        ));
+        if let Some(bind_mode) = self.socket_bind_mode {
+            out.push_str(&format!("SOCKET_BIND_MODE={}\n", bind_mode.as_str()));
+        }
+        if let Some(owner_uid) = self.socket_owner_uid {
+            out.push_str(&format!("SOCKET_OWNER_UID={owner_uid}\n"));
+        }
+        out.push_str(&format!(
+            "STARTED_MONOTONIC_NS={}\nCONTAINED={}\n",
             self.started_monotonic_ns,
             u8::from(self.contained),
-        );
+        ));
         if let Some(ref cg_path) = self.cgroup_path {
             out.push_str(&format!("CGROUP_PATH={cg_path}\n"));
         }
@@ -257,6 +335,17 @@ impl StateMetaRecord {
                 message: format!(".meta SERVICE_ID '{sid}' mismatches '{expected_service_id}'"),
             });
         }
+        let meta_schema_version = match cfg.get_u64("META_SCHEMA_VERSION")? {
+            None => META_SCHEMA_V1,
+            Some(v) if v == u64::from(META_SCHEMA_V1) => META_SCHEMA_V1,
+            Some(v) if v == u64::from(META_SCHEMA_VERSION) => META_SCHEMA_VERSION,
+            Some(other) => {
+                return Err(DownError::Config {
+                    line: 0,
+                    message: format!("unsupported META_SCHEMA_VERSION '{other}' (supported: 1, 2)"),
+                });
+            }
+        };
         let phase_raw = cfg.get("PHASE").ok_or(DownError::Config {
             line: 0,
             message: "missing PHASE in .meta".to_string(),
@@ -376,15 +465,36 @@ impl StateMetaRecord {
         let no_new_privs = parse_optional_meta_bool(&cfg, "NO_NEW_PRIVS")?;
         let caps_cleared = parse_optional_meta_bool(&cfg, "CAPS_CLEARED")?;
         let exec_fcaps_absent = parse_optional_meta_bool(&cfg, "EXEC_FCAPS_ABSENT")?;
+        let socket_bind_mode = match cfg.get("SOCKET_BIND_MODE") {
+            None => None,
+            Some(raw_bm) => {
+                let parsed =
+                    MetaSocketBindMode::parse(raw_bm).ok_or_else(|| DownError::Config {
+                        line: 0,
+                        message: format!("invalid SOCKET_BIND_MODE '{raw_bm}'"),
+                    })?;
+                Some(parsed)
+            }
+        };
+        let socket_owner_uid = match cfg.get_u64("SOCKET_OWNER_UID")? {
+            None => None,
+            Some(v) => Some(u32::try_from(v).map_err(|_| DownError::Config {
+                line: 0,
+                message: "SOCKET_OWNER_UID overflow".to_string(),
+            })?),
+        };
 
         Ok(Self {
             service_id: sid.to_string(),
+            meta_schema_version,
             phase,
             generation,
             parent_mgr_pid,
             parent_mgr_starttime,
             exec_path,
             managed_sockets,
+            socket_bind_mode,
+            socket_owner_uid,
             started_monotonic_ns,
             pid,
             pgid,
@@ -400,8 +510,7 @@ impl StateMetaRecord {
         })
     }
 
-    /// Evaluates persisted security classification fail-closed without inferring `VerifiedConfined` from UID alone.
-    pub fn audit_security_recovery(&self) -> SecurityMetaAudit {
+    fn audit_base_confinement(&self) -> SecurityMetaAudit {
         let Some(class) = self.confinement_class else {
             return SecurityMetaAudit::MissingClassification("missing CONFINEMENT_CLASS");
         };
@@ -476,6 +585,118 @@ impl StateMetaRecord {
                 }
                 SecurityMetaAudit::VerifiedConfined
             }
+        }
+    }
+
+    /// Evaluates persisted security classification fail-closed without inferring `VerifiedConfined` from UID alone,
+    /// and enforces v1/v2 socket security classification rules.
+    pub fn audit_security_recovery(&self) -> SecurityMetaAudit {
+        match self.meta_schema_version {
+            META_SCHEMA_V1 => {
+                if self.socket_bind_mode.is_some() || self.socket_owner_uid.is_some() {
+                    return SecurityMetaAudit::CorruptContradiction(
+                        "v1 metadata illegally declares SOCKET_BIND_MODE/SOCKET_OWNER_UID without META_SCHEMA_VERSION=2",
+                    );
+                }
+                let base = self.audit_base_confinement();
+                if base == SecurityMetaAudit::VerifiedConfined && !self.managed_sockets.is_empty() {
+                    return SecurityMetaAudit::MissingClassification(
+                        "legacy v1 VerifiedConfined meta with MANAGED_SOCKET lacks SOCKET_BIND_MODE and SOCKET_OWNER_UID",
+                    );
+                }
+                base
+            }
+            META_SCHEMA_VERSION => {
+                let base = self.audit_base_confinement();
+                if matches!(base, SecurityMetaAudit::CorruptContradiction(_)) {
+                    return base;
+                }
+                match (self.socket_bind_mode, self.socket_owner_uid) {
+                    (None, Some(_)) => SecurityMetaAudit::CorruptContradiction(
+                        "SOCKET_OWNER_UID present without SOCKET_BIND_MODE",
+                    ),
+                    (None, None) => SecurityMetaAudit::MissingClassification(
+                        "v2 metadata missing SOCKET_BIND_MODE",
+                    ),
+                    (Some(MetaSocketBindMode::None), Some(_)) => {
+                        SecurityMetaAudit::CorruptContradiction(
+                            "SOCKET_BIND_MODE=none contradicts present SOCKET_OWNER_UID",
+                        )
+                    }
+                    (Some(MetaSocketBindMode::None), None) => {
+                        if !self.managed_sockets.is_empty() {
+                            SecurityMetaAudit::CorruptContradiction(
+                                "SOCKET_BIND_MODE=none contradicts non-empty MANAGED_SOCKET",
+                            )
+                        } else {
+                            base
+                        }
+                    }
+                    (Some(MetaSocketBindMode::Manager), owner_opt) => {
+                        if self.managed_sockets.is_empty() {
+                            return SecurityMetaAudit::CorruptContradiction(
+                                "SOCKET_BIND_MODE=manager contradicts empty MANAGED_SOCKET",
+                            );
+                        }
+                        let Some(owner) = owner_opt else {
+                            return SecurityMetaAudit::MissingClassification(
+                                "SOCKET_BIND_MODE=manager missing SOCKET_OWNER_UID",
+                            );
+                        };
+                        if owner != 0 {
+                            return SecurityMetaAudit::CorruptContradiction(
+                                "SOCKET_BIND_MODE=manager requires SOCKET_OWNER_UID=0",
+                            );
+                        }
+                        base
+                    }
+                    (Some(MetaSocketBindMode::SelfBind), owner_opt) => {
+                        if self.managed_sockets.is_empty() {
+                            return SecurityMetaAudit::CorruptContradiction(
+                                "SOCKET_BIND_MODE=self contradicts empty MANAGED_SOCKET",
+                            );
+                        }
+                        let Some(owner) = owner_opt else {
+                            return SecurityMetaAudit::MissingClassification(
+                                "SOCKET_BIND_MODE=self missing SOCKET_OWNER_UID",
+                            );
+                        };
+                        let Some(euid) = self.effective_uid else {
+                            return SecurityMetaAudit::MissingClassification(
+                                "SOCKET_BIND_MODE=self missing EFFECTIVE_UID",
+                            );
+                        };
+                        if owner != euid {
+                            return SecurityMetaAudit::CorruptContradiction(
+                                "SOCKET_BIND_MODE=self requires SOCKET_OWNER_UID == EFFECTIVE_UID",
+                            );
+                        }
+                        if self.confinement_class == Some(ConfinementClass::VerifiedConfined) {
+                            return SecurityMetaAudit::CorruptContradiction(
+                                "CONFINEMENT_CLASS=verified_confined with MANAGED_SOCKET contradicts SOCKET_BIND_MODE=self",
+                            );
+                        }
+                        base
+                    }
+                }
+            }
+            _ => SecurityMetaAudit::CorruptContradiction("unsupported META_SCHEMA_VERSION"),
+        }
+    }
+
+    /// Verifies that persisted v2 socket bind mode metadata does not contradict the loaded manifest.
+    pub fn audit_against_manifest(&self, manifest: &ServiceManifest) -> Option<&'static str> {
+        if self.meta_schema_version < META_SCHEMA_VERSION {
+            return None;
+        }
+        match (self.socket_bind_mode, manifest.socket_bind_mode()) {
+            (Some(MetaSocketBindMode::Manager), Some(SocketBindMode::SelfBind)) => {
+                Some("metadata SOCKET_BIND_MODE=manager contradicts manifest bind=self")
+            }
+            (Some(MetaSocketBindMode::SelfBind), Some(SocketBindMode::Manager)) => {
+                Some("metadata SOCKET_BIND_MODE=self contradicts manifest bind=manager")
+            }
+            _ => None,
         }
     }
 }
@@ -857,6 +1078,8 @@ pub enum RecoveryDirective {
         recorded_pgid: Option<i32>,
         recorded_starttime: Option<u64>,
         recorded_managed_sockets: Vec<String>,
+        recorded_socket_bind_mode: Option<MetaSocketBindMode>,
+        recorded_socket_owner_uid: Option<u32>,
         recorded_effective_uid: Option<u32>,
     },
     /// Unit must immediately enter `Quarantined` without executing or unlinking sockets/meta.
@@ -920,13 +1143,118 @@ impl RuntimeStore {
         None
     }
 
+    /// Resolves expected filesystem owner UID for reclaiming managed sockets.
+    /// Production mode (`require_root_owned == true`) strictly enforces `uid = 0` for manager-bound sockets.
+    pub fn resolve_socket_owner_uid(
+        &self,
+        bind_mode: MetaSocketBindMode,
+        recorded_owner_uid: Option<u32>,
+    ) -> Result<u32> {
+        match bind_mode {
+            MetaSocketBindMode::None => Err(DownError::InvalidInput(
+                "cannot resolve socket owner UID for SOCKET_BIND_MODE=none",
+            )),
+            MetaSocketBindMode::Manager => {
+                if recorded_owner_uid != Some(0) {
+                    return Err(DownError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "manager-bound socket metadata requires SOCKET_OWNER_UID=0",
+                    )));
+                }
+                if self.paths.require_root_owned {
+                    Ok(0)
+                } else {
+                    Ok(self.paths.test_manager_uid.unwrap_or(0))
+                }
+            }
+            MetaSocketBindMode::SelfBind => recorded_owner_uid.ok_or_else(|| {
+                DownError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "self-bound socket missing recorded owner UID",
+                ))
+            }),
+        }
+    }
+
     /// Reclaims declared `MANAGED_SOCKET` paths under `/run/down/` strictly AFTER
     /// `TreeTerminatedVerified` AND `VerifiedConfined` (`anti_escape == true`) have been verified.
-    /// Verifies via `O_PATH | O_NOFOLLOW` + `fstat` that each target is genuinely a Unix domain socket
-    /// (`S_IFSOCK`) owned by `manifest.uid`, refusing to unlink regular files, directories, symlinks,
-    /// or sockets owned by another UID.
     pub fn reclaim_managed_sockets(&self, manifest: &ServiceManifest) -> Result<()> {
-        self.reclaim_managed_sockets_checked(&manifest.managed_sockets, Some(manifest.uid))
+        let Some(bind_mode) = manifest.socket_bind_mode() else {
+            return Ok(());
+        };
+        match bind_mode {
+            SocketBindMode::Manager => {
+                let uid = self.resolve_socket_owner_uid(MetaSocketBindMode::Manager, Some(0))?;
+                self.reclaim_managed_sockets_checked(&manifest.managed_sockets, Some(uid))
+            }
+            SocketBindMode::SelfBind => {
+                self.reclaim_managed_sockets_checked(&manifest.managed_sockets, Some(manifest.uid))
+            }
+        }
+    }
+
+    /// Reclaims sockets after full containment, process-tree termination, bind-mode, and owner checks.
+    pub fn reclaim_managed_sockets_with_security(
+        &self,
+        declared_sockets: &[String],
+        bind_mode: Option<MetaSocketBindMode>,
+        recorded_owner_uid: Option<u32>,
+        confinement_class: ConfinementClass,
+        tree_terminated_verified: bool,
+    ) -> Result<()> {
+        if !tree_terminated_verified {
+            return Err(DownError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing socket reclamation while process tree termination is unverified",
+            )));
+        }
+        if !confinement_class.anti_escape_verified() {
+            return Err(DownError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing socket reclamation under confinement class '{}'",
+                    confinement_class.as_str()
+                ),
+            )));
+        }
+        if declared_sockets.is_empty() {
+            return Ok(());
+        }
+        let Some(mode) = bind_mode else {
+            return Err(DownError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing socket reclamation: missing SOCKET_BIND_MODE classification",
+            )));
+        };
+        let expected_uid = self.resolve_socket_owner_uid(mode, recorded_owner_uid)?;
+        self.reclaim_managed_sockets_checked(declared_sockets, Some(expected_uid))
+    }
+
+    /// Reclaims sockets described in `record` strictly after `audit_security_recovery() == VerifiedConfined`
+    /// and verified cgroup process-tree termination.
+    pub fn reclaim_managed_sockets_for_record(
+        &self,
+        record: &StateMetaRecord,
+        tree_terminated_verified: bool,
+    ) -> Result<()> {
+        if !matches!(
+            record.audit_security_recovery(),
+            SecurityMetaAudit::VerifiedConfined
+        ) {
+            return Err(DownError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing socket reclamation for non-VerifiedConfined or corrupt metadata record",
+            )));
+        }
+        self.reclaim_managed_sockets_with_security(
+            &record.managed_sockets,
+            record.socket_bind_mode,
+            record.socket_owner_uid,
+            record
+                .confinement_class
+                .unwrap_or(ConfinementClass::Uncontained),
+            tree_terminated_verified,
+        )
     }
 
     /// Reclaims explicit `declared_sockets` strictly owned by `expected_uid`.
@@ -1128,6 +1456,8 @@ impl RuntimeStore {
                             recorded_pgid: None,
                             recorded_starttime: None,
                             recorded_managed_sockets: Vec::new(),
+                            recorded_socket_bind_mode: None,
+                            recorded_socket_owner_uid: None,
                             recorded_effective_uid: None,
                         };
                     }
@@ -1154,6 +1484,9 @@ impl RuntimeStore {
                     || err.contains("NO_NEW_PRIVS")
                     || err.contains("CAPS_CLEARED")
                     || err.contains("EXEC_FCAPS_ABSENT")
+                    || err.contains("META_SCHEMA_VERSION")
+                    || err.contains("SOCKET_BIND_MODE")
+                    || err.contains("SOCKET_OWNER_UID")
                 {
                     QuarantineReason::CorruptSecurityMetadata
                 } else {
@@ -1172,6 +1505,8 @@ impl RuntimeStore {
                         recorded_pgid: None,
                         recorded_starttime: None,
                         recorded_managed_sockets: Vec::new(),
+                        recorded_socket_bind_mode: None,
+                        recorded_socket_owner_uid: None,
                         recorded_effective_uid: None,
                     };
                 }
@@ -1184,6 +1519,36 @@ impl RuntimeStore {
             }
             MetaStatus::Valid(rec) => match rec.phase {
                 MetaPhase::Launching => {
+                    let launch_contradiction = match rec.audit_security_recovery() {
+                        SecurityMetaAudit::CorruptContradiction(w) => Some(w),
+                        _ => rec.audit_against_manifest(manifest),
+                    };
+                    if let Some(why) = launch_contradiction {
+                        if let Some(cg) = existing_cg {
+                            return RecoveryDirective::CgroupRecovery {
+                                cgroup: cg,
+                                retain_meta: true,
+                                verified_confined_meta: false,
+                                can_advance_to_clean_ready: false,
+                                confinement_class: ConfinementClass::Uncontained,
+                                reason: QuarantineReason::CorruptSecurityMetadata,
+                                detail: format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                                recorded_pid: None,
+                                recorded_pgid: None,
+                                recorded_starttime: None,
+                                recorded_managed_sockets: rec.managed_sockets.clone(),
+                                recorded_socket_bind_mode: rec.socket_bind_mode,
+                                recorded_socket_owner_uid: rec.socket_owner_uid,
+                                recorded_effective_uid: rec.effective_uid,
+                            };
+                        }
+                        return RecoveryDirective::Quarantine {
+                            reason: QuarantineReason::CorruptSecurityMetadata,
+                            confinement_class: ConfinementClass::Uncontained,
+                            retain_meta: true,
+                            detail: format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                        };
+                    }
                     let combined_occupied = occupied_sock
                         .clone()
                         .or_else(|| self.check_socket_paths_absent(&rec.managed_sockets));
@@ -1212,6 +1577,8 @@ impl RuntimeStore {
                             recorded_pgid: None,
                             recorded_starttime: None,
                             recorded_managed_sockets: rec.managed_sockets.clone(),
+                            recorded_socket_bind_mode: rec.socket_bind_mode,
+                            recorded_socket_owner_uid: rec.socket_owner_uid,
                             recorded_effective_uid: rec.effective_uid,
                         };
                     }
@@ -1231,7 +1598,11 @@ impl RuntimeStore {
                 }
                 MetaPhase::Forked | MetaPhase::Running => {
                     let pre_audit = rec.audit_security_recovery();
-                    if let SecurityMetaAudit::CorruptContradiction(why) = pre_audit {
+                    let manifest_contradiction = rec.audit_against_manifest(manifest);
+                    if let Some(why) = match pre_audit {
+                        SecurityMetaAudit::CorruptContradiction(w) => Some(w),
+                        _ => manifest_contradiction,
+                    } {
                         if let Some(cg) = existing_cg {
                             return RecoveryDirective::CgroupRecovery {
                                 cgroup: cg,
@@ -1245,6 +1616,8 @@ impl RuntimeStore {
                                 recorded_pgid: rec.pgid,
                                 recorded_starttime: rec.starttime,
                                 recorded_managed_sockets: rec.managed_sockets.clone(),
+                                recorded_socket_bind_mode: rec.socket_bind_mode,
+                                recorded_socket_owner_uid: rec.socket_owner_uid,
                                 recorded_effective_uid: rec.effective_uid,
                             };
                         }
@@ -1253,6 +1626,22 @@ impl RuntimeStore {
                             confinement_class: ConfinementClass::Uncontained,
                             retain_meta: true,
                             detail: format!("[CORRUPT_SECURITY_METADATA] {why}"),
+                        };
+                    }
+
+                    if rec.contained
+                        && active_cg_root.is_none()
+                        && let SecurityMetaAudit::MissingClassification(why) = pre_audit
+                    {
+                        return RecoveryDirective::Quarantine {
+                            reason: QuarantineReason::MissingSecurityClassification,
+                            confinement_class: rec
+                                .confinement_class
+                                .unwrap_or(ConfinementClass::UnverifiedNonRoot),
+                            retain_meta: true,
+                            detail: format!(
+                                "[MISSING_SECURITY_CLASSIFICATION] {why}; retaining meta and sockets"
+                            ),
                         };
                     }
 
@@ -1346,6 +1735,8 @@ impl RuntimeStore {
                                 recorded_pgid: rec.pgid,
                                 recorded_starttime: rec.starttime,
                                 recorded_managed_sockets: rec.managed_sockets.clone(),
+                                recorded_socket_bind_mode: rec.socket_bind_mode,
+                                recorded_socket_owner_uid: rec.socket_owner_uid,
                                 recorded_effective_uid: rec.effective_uid,
                             };
                         }
@@ -1600,6 +1991,10 @@ mod tests {
             gid: 0,
             supplementary_gids: vec![0],
             managed_sockets: sockets.iter().map(|s| s.to_string()).collect(),
+            managed_socket_specs: sockets
+                .iter()
+                .filter_map(|s| crate::manifest::ManagedSocket::legacy_self_bound(*s).ok())
+                .collect(),
         }
     }
 
@@ -1614,12 +2009,15 @@ mod tests {
         let m = test_manifest("svc-a", &["/run/down/svc-a.sock"]);
         let rec1 = StateMetaRecord {
             service_id: "svc-a".into(),
+            meta_schema_version: META_SCHEMA_VERSION,
             phase: MetaPhase::Launching,
             generation: 1,
             parent_mgr_pid: store.mgr_pid,
             parent_mgr_starttime: store.mgr_starttime,
             exec_path: m.exec.clone(),
             managed_sockets: m.managed_sockets.clone(),
+            socket_bind_mode: Some(MetaSocketBindMode::SelfBind),
+            socket_owner_uid: Some(0),
             started_monotonic_ns: 100,
             pid: None,
             pgid: None,
@@ -1662,12 +2060,15 @@ mod tests {
         store
             .write_meta_atomic(&StateMetaRecord {
                 service_id: "case-a".into(),
+                meta_schema_version: META_SCHEMA_VERSION,
                 phase: MetaPhase::Launching,
                 generation: 1,
                 parent_mgr_pid: store.mgr_pid,
                 parent_mgr_starttime: store.mgr_starttime,
                 exec_path: "/bin/true".into(),
                 managed_sockets: vec!["/run/down/case-a.sock".into()],
+                socket_bind_mode: Some(MetaSocketBindMode::SelfBind),
+                socket_owner_uid: Some(0),
                 started_monotonic_ns: 1,
                 pid: None,
                 pgid: None,
@@ -1693,12 +2094,15 @@ mod tests {
         store
             .write_meta_atomic(&StateMetaRecord {
                 service_id: "case-c".into(),
+                meta_schema_version: META_SCHEMA_VERSION,
                 phase: MetaPhase::Forked,
                 generation: 1,
                 parent_mgr_pid: store.mgr_pid,
                 parent_mgr_starttime: store.mgr_starttime,
                 exec_path: "/bin/true".into(),
                 managed_sockets: vec!["/run/down/case-c.sock".into()],
+                socket_bind_mode: Some(MetaSocketBindMode::SelfBind),
+                socket_owner_uid: Some(0),
                 started_monotonic_ns: 1,
                 pid: Some(999_999_999),
                 pgid: Some(999_999_999),
@@ -1729,12 +2133,15 @@ mod tests {
         store
             .write_meta_atomic(&StateMetaRecord {
                 service_id: "case-g".into(),
+                meta_schema_version: META_SCHEMA_VERSION,
                 phase: MetaPhase::Running,
                 generation: 1,
                 parent_mgr_pid: store.mgr_pid,
                 parent_mgr_starttime: store.mgr_starttime,
                 exec_path: "/bin/true".into(),
                 managed_sockets: vec!["/run/down/case-g.sock".into()],
+                socket_bind_mode: Some(MetaSocketBindMode::SelfBind),
+                socket_owner_uid: Some(0),
                 started_monotonic_ns: 1,
                 pid: Some(self_pid),
                 pgid: Some(self_pid),
@@ -1840,17 +2247,31 @@ mod tests {
             gid: 65534,
             supplementary_gids: vec![65534],
             managed_sockets: vec![format!("/run/down/{sock}")],
+            managed_socket_specs: vec![crate::manifest::ManagedSocket {
+                path: format!("/run/down/{sock}"),
+                filename: sock.to_string(),
+                socket_type: Some(crate::manifest::ManagedSocketType::Dgram),
+                bind_mode: SocketBindMode::Manager,
+                mode: crate::manifest::SocketMode::Mode0600,
+                group: None,
+                gid: None,
+                backlog: None,
+                passcred: Some(true),
+            }],
         };
 
-        // Case M: Valid VerifiedConfined metadata recovers and authorizes socket reclamation once empty.
+        // Case M: Valid VerifiedConfined v2 metadata recovers and authorizes manager-owned socket reclamation once empty.
         let mut vc = StateMetaRecord {
             service_id: "vc-ok".into(),
+            meta_schema_version: META_SCHEMA_VERSION,
             phase: MetaPhase::Running,
             generation: 1,
             parent_mgr_pid: store.mgr_pid,
             parent_mgr_starttime: store.mgr_starttime,
             exec_path: "/bin/true".into(),
             managed_sockets: vec!["/run/down/vc.sock".into()],
+            socket_bind_mode: Some(MetaSocketBindMode::Manager),
+            socket_owner_uid: Some(0),
             started_monotonic_ns: 1,
             pid: Some(424242),
             pgid: Some(424242),
@@ -2059,15 +2480,18 @@ mod tests {
             .unwrap();
         assert!(!sock_path.exists());
 
-        // Recovery directive captures .meta recorded_managed_sockets & recorded_effective_uid rather than disk manifest changes!
+        // Recovery directive captures .meta recorded_managed_sockets, socket ownership & effective_uid rather than disk manifest changes!
         let rec = StateMetaRecord {
             service_id: "rec-meta-sock".into(),
+            meta_schema_version: META_SCHEMA_VERSION,
             phase: MetaPhase::Running,
             generation: 1,
             parent_mgr_pid: store.mgr_pid,
             parent_mgr_starttime: store.mgr_starttime,
             exec_path: "/bin/old".into(),
             managed_sockets: vec!["/run/down/orig-crash.sock".into()],
+            socket_bind_mode: Some(MetaSocketBindMode::Manager),
+            socket_owner_uid: Some(0),
             started_monotonic_ns: 1,
             pid: Some(777777),
             pgid: Some(777777),
@@ -2088,7 +2512,7 @@ mod tests {
             service_id: "rec-meta-sock".into(),
             exec: "/bin/new".into(),
             arguments: Vec::new(),
-            readiness_mode: ReadinessMode::None,
+            readiness_mode: ReadinessMode::Notify,
             depends_on: Vec::new(),
             wants: Vec::new(),
             required: false,
@@ -2104,11 +2528,24 @@ mod tests {
             gid: 12345,
             supplementary_gids: vec![12345],
             managed_sockets: vec!["/run/down/other-victim.sock".into()],
+            managed_socket_specs: vec![crate::manifest::ManagedSocket {
+                path: "/run/down/other-victim.sock".into(),
+                filename: "other-victim.sock".into(),
+                socket_type: Some(crate::manifest::ManagedSocketType::Dgram),
+                bind_mode: SocketBindMode::Manager,
+                mode: crate::manifest::SocketMode::Mode0600,
+                group: None,
+                gid: None,
+                backlog: None,
+                passcred: Some(true),
+            }],
         };
         match store.evaluate_startup_recovery_with_cgroup(&disk_changed_manifest, Some(&cg_root)) {
             RecoveryDirective::CgroupRecovery {
                 verified_confined_meta,
                 recorded_managed_sockets,
+                recorded_socket_bind_mode,
+                recorded_socket_owner_uid,
                 recorded_effective_uid,
                 ..
             } => {
@@ -2117,9 +2554,436 @@ mod tests {
                     recorded_managed_sockets,
                     vec!["/run/down/orig-crash.sock".to_string()]
                 );
+                assert_eq!(recorded_socket_bind_mode, Some(MetaSocketBindMode::Manager));
+                assert_eq!(recorded_socket_owner_uid, Some(0));
                 assert_eq!(recorded_effective_uid, Some(65534));
             }
             other => panic!("expected CgroupRecovery, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v2_metadata_round_trip_v1_quarantine_contradictions_and_manifest_checks() {
+        let tr = TempRun::new("v2-v1-meta");
+        let cg_dir = tr.root.join("cg");
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpu memory\n").unwrap();
+        let cg_root = CgroupRoot::init(
+            crate::cgroup::CgroupConfig::in_test_dir(&cg_dir),
+            std::process::id() as i32,
+        );
+        let store = RuntimeStore::open_and_lock(tr.paths.clone()).unwrap();
+
+        let mk_mgr_manifest = |id: &str, sock: &str| {
+            let mut m = test_manifest(id, &[sock]);
+            m.user = "nobody".into();
+            m.group = "nobody".into();
+            m.uid = 65534;
+            m.gid = 65534;
+            m.supplementary_gids = vec![65534];
+            m.managed_socket_specs = vec![crate::manifest::ManagedSocket {
+                path: sock.into(),
+                filename: sock.strip_prefix("/run/down/").unwrap().into(),
+                socket_type: Some(crate::manifest::ManagedSocketType::Dgram),
+                bind_mode: SocketBindMode::Manager,
+                mode: crate::manifest::SocketMode::Mode0600,
+                group: None,
+                gid: None,
+                backlog: None,
+                passcred: Some(true),
+            }];
+            m
+        };
+
+        // 1) v2 metadata round-trip for Manager (owner=0), SelfBind (owner=uid), and None (owner=None).
+        let m_mgr = mk_mgr_manifest("v2-mgr", "/run/down/v2-mgr.sock");
+        let (v_mgr, bm_mgr, own_mgr) = StateMetaRecord::socket_meta_for_manifest(&m_mgr);
+        assert_eq!(
+            (v_mgr, bm_mgr, own_mgr),
+            (2, Some(MetaSocketBindMode::Manager), Some(0))
+        );
+        let rec_mgr = StateMetaRecord {
+            service_id: "v2-mgr".into(),
+            meta_schema_version: v_mgr,
+            phase: MetaPhase::Running,
+            generation: 1,
+            parent_mgr_pid: store.mgr_pid,
+            parent_mgr_starttime: store.mgr_starttime,
+            exec_path: "/bin/true".into(),
+            managed_sockets: m_mgr.managed_sockets.clone(),
+            socket_bind_mode: bm_mgr,
+            socket_owner_uid: own_mgr,
+            started_monotonic_ns: 1,
+            pid: Some(555001),
+            pgid: Some(555001),
+            starttime: Some(99),
+            cgroup_path: Some("/down/services/v2-mgr".into()),
+            contained: true,
+            confinement_class: Some(ConfinementClass::VerifiedConfined),
+            effective_uid: Some(65534),
+            effective_gid: Some(65534),
+            no_new_privs: Some(true),
+            caps_cleared: Some(true),
+            exec_fcaps_absent: Some(true),
+        };
+        store.write_meta_atomic(&rec_mgr).unwrap();
+        let parsed_mgr = match store.meta_status("v2-mgr") {
+            MetaStatus::Valid(r) => r,
+            other => panic!("expected Valid, got {other:?}"),
+        };
+        assert_eq!(parsed_mgr, rec_mgr);
+        assert_eq!(
+            parsed_mgr.audit_security_recovery(),
+            SecurityMetaAudit::VerifiedConfined
+        );
+        assert_eq!(parsed_mgr.audit_against_manifest(&m_mgr), None);
+
+        let m_self = test_manifest("v2-self", &["/run/down/v2-self.sock"]);
+        let (v_self, bm_self, own_self) = StateMetaRecord::socket_meta_for_manifest(&m_self);
+        assert_eq!(
+            (v_self, bm_self, own_self),
+            (2, Some(MetaSocketBindMode::SelfBind), Some(0))
+        );
+        let m_none = test_manifest("v2-none", &[]);
+        let (v_none, bm_none, own_none) = StateMetaRecord::socket_meta_for_manifest(&m_none);
+        assert_eq!(
+            (v_none, bm_none, own_none),
+            (2, Some(MetaSocketBindMode::None), None)
+        );
+
+        // 2) Legacy v1 record (META_SCHEMA_VERSION absent) with VerifiedConfined + MANAGED_SOCKET:
+        //    parses cleanly, MUST NEVER upgrade to manager-owned, MUST classify MissingSecurityClassification,
+        //    and MUST retain .meta & socket (both with cgroup and without cgroup).
+        let v1_raw = "SERVICE_ID=v1-vc\nPHASE=running\nGENERATION=1\nPARENT_MGR_PID=1\nPARENT_MGR_STARTTIME=1\n\
+             EXEC_PATH=/bin/true\nMANAGED_SOCKET=/run/down/v1-vc.sock\nSTARTED_MONOTONIC_NS=1\n\
+             CONTAINED=1\nCGROUP_PATH=/down/services/v1-vc\nCONFINEMENT_CLASS=verified_confined\n\
+             EFFECTIVE_UID=65534\nEFFECTIVE_GID=65534\nNO_NEW_PRIVS=1\nCAPS_CLEARED=1\n\
+             EXEC_FCAPS_ABSENT=1\nPID=555002\nPGID=555002\nSTARTTIME=77\n";
+        let parsed_v1 = StateMetaRecord::parse(v1_raw, "v1-vc").unwrap();
+        assert_eq!(parsed_v1.meta_schema_version, META_SCHEMA_V1);
+        assert_eq!(parsed_v1.socket_bind_mode, None);
+        assert_eq!(parsed_v1.socket_owner_uid, None);
+        assert!(matches!(
+            parsed_v1.audit_security_recovery(),
+            SecurityMetaAudit::MissingClassification(_)
+        ));
+        store.write_meta_atomic(&parsed_v1).unwrap();
+        crate::cgroup::write_mock_cgroup_state_for_tests(&cg_dir, "v1-vc", false, &[]).unwrap();
+        let v1_sock = tr.paths.run_dir.join("v1-vc.sock");
+        drop(UnixDatagram::bind(&v1_sock).unwrap());
+        let m_v1 = mk_mgr_manifest("v1-vc", "/run/down/v1-vc.sock");
+        assert!(matches!(
+            store.evaluate_startup_recovery_with_cgroup(&m_v1, Some(&cg_root)),
+            RecoveryDirective::CgroupRecovery {
+                reason: QuarantineReason::MissingSecurityClassification,
+                verified_confined_meta: false,
+                can_advance_to_clean_ready: false,
+                retain_meta: true,
+                recorded_socket_bind_mode: None,
+                recorded_socket_owner_uid: None,
+                ..
+            }
+        ));
+        assert!(
+            v1_sock.exists(),
+            "legacy v1 recovery must never unlink socket"
+        );
+        assert!(tr.paths.state_dir.join("v1-vc.meta").exists());
+
+        // Legacy v1 without cgroup root also fails closed as MissingSecurityClassification!
+        assert!(matches!(
+            store.evaluate_startup_recovery(&m_v1),
+            RecoveryDirective::Quarantine {
+                reason: QuarantineReason::MissingSecurityClassification,
+                retain_meta: true,
+                ..
+            }
+        ));
+
+        // 3) Unsupported schema versions, corrupt tokens, missing required keys, and duplicate keys -> CorruptSecurityMetadata!
+        for bad_ver in ["0", "3", "99", "two"] {
+            let mut raw = rec_mgr.serialize().replace(
+                "META_SCHEMA_VERSION=2",
+                &format!("META_SCHEMA_VERSION={bad_ver}"),
+            );
+            if !raw.contains("META_SCHEMA_VERSION") {
+                raw.push_str(&format!("META_SCHEMA_VERSION={bad_ver}\n"));
+            }
+            assert!(StateMetaRecord::parse(&raw, "v2-mgr").is_err());
+            fs::write(tr.paths.state_dir.join("v2-mgr.meta"), &raw).unwrap();
+            assert!(matches!(
+                store.evaluate_startup_recovery_with_cgroup(&m_mgr, Some(&cg_root)),
+                RecoveryDirective::Quarantine {
+                    reason: QuarantineReason::CorruptSecurityMetadata,
+                    retain_meta: true,
+                    ..
+                }
+            ));
+        }
+
+        let dup_raw = format!("{}SOCKET_BIND_MODE=manager\n", rec_mgr.serialize());
+        assert!(StateMetaRecord::parse(&dup_raw, "v2-mgr").is_err());
+
+        for missing_key in ["SERVICE_ID=", "PHASE=", "EXEC_PATH="] {
+            let filtered: String = rec_mgr
+                .serialize()
+                .lines()
+                .filter(|l| !l.starts_with(missing_key))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert!(StateMetaRecord::parse(&filtered, "v2-mgr").is_err());
+        }
+
+        // 4) Explicit contradiction checks & missing v2 socket security fields:
+        for mutator in [
+            Box::new(|r: &mut StateMetaRecord| r.socket_owner_uid = Some(65534))
+                as Box<dyn FnOnce(&mut StateMetaRecord)>,
+            Box::new(|r: &mut StateMetaRecord| r.managed_sockets.clear()),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.socket_bind_mode = Some(MetaSocketBindMode::SelfBind);
+                r.socket_owner_uid = Some(65534);
+            }),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.socket_bind_mode = Some(MetaSocketBindMode::SelfBind);
+                r.socket_owner_uid = Some(0);
+                r.confinement_class = Some(ConfinementClass::UnverifiedNonRoot);
+            }),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.socket_bind_mode = Some(MetaSocketBindMode::None);
+            }),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.socket_bind_mode = Some(MetaSocketBindMode::None);
+                r.managed_sockets.clear();
+                r.socket_owner_uid = Some(0);
+            }),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.socket_bind_mode = None;
+                r.socket_owner_uid = Some(0);
+            }),
+            Box::new(|r: &mut StateMetaRecord| {
+                r.meta_schema_version = META_SCHEMA_V1;
+                r.socket_bind_mode = Some(MetaSocketBindMode::Manager);
+                r.socket_owner_uid = Some(0);
+            }),
+        ] {
+            let mut bad = rec_mgr.clone();
+            mutator(&mut bad);
+            assert!(
+                matches!(
+                    bad.audit_security_recovery(),
+                    SecurityMetaAudit::CorruptContradiction(_)
+                ),
+                "expected CorruptContradiction for {bad:?}"
+            );
+        }
+
+        // Missing SOCKET_BIND_MODE or SOCKET_OWNER_UID in v2 -> MissingClassification
+        let mut miss_bm = rec_mgr.clone();
+        miss_bm.socket_bind_mode = None;
+        miss_bm.socket_owner_uid = None;
+        assert!(matches!(
+            miss_bm.audit_security_recovery(),
+            SecurityMetaAudit::MissingClassification(_)
+        ));
+        let mut miss_uid = rec_mgr.clone();
+        miss_uid.socket_owner_uid = None;
+        assert!(matches!(
+            miss_uid.audit_security_recovery(),
+            SecurityMetaAudit::MissingClassification(_)
+        ));
+
+        // Manifest bind=self vs metadata SOCKET_BIND_MODE=manager (and reverse) -> CorruptSecurityMetadata!
+        let m_self_contradict = test_manifest("v2-mgr", &["/run/down/v2-mgr.sock"]);
+        assert!(rec_mgr.audit_against_manifest(&m_self_contradict).is_some());
+        store.write_meta_atomic(&rec_mgr).unwrap();
+        assert!(matches!(
+            store.evaluate_startup_recovery(&m_self_contradict),
+            RecoveryDirective::Quarantine {
+                reason: QuarantineReason::CorruptSecurityMetadata,
+                retain_meta: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reclaim_managed_sockets_enforces_security_gates_and_bind_modes() {
+        let tr = TempRun::new("reclaim-gates");
+        let my_uid = sys::current_uid();
+        let store = RuntimeStore::open_and_lock(tr.paths.clone()).unwrap();
+
+        let sock_path = tr.paths.run_dir.join("mgr.sock");
+        drop(UnixDatagram::bind(&sock_path).unwrap());
+
+        // 1) Strict default paths (`test_manager_uid: None`) expecting UID 0 MUST reject non-root socket (`uid=my_uid`) when my_uid != 0!
+        if my_uid != 0 {
+            assert!(
+                store
+                    .reclaim_managed_sockets_with_security(
+                        &["/run/down/mgr.sock".into()],
+                        Some(MetaSocketBindMode::Manager),
+                        Some(0),
+                        ConfinementClass::VerifiedConfined,
+                        true,
+                    )
+                    .is_err()
+            );
+            assert!(sock_path.exists());
+        }
+
+        // Drop strict lock and re-open with `test_manager_uid = Some(my_uid)` simulating manager ownership in unprivileged test dir.
+        drop(store);
+        let store_mgr = RuntimeStore::open_and_lock(RuntimePaths::in_dir_with_test_manager_uid(
+            &tr.paths.run_dir,
+            my_uid,
+        ))
+        .unwrap();
+
+        // 2) Blocked while tree termination is unverified!
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_with_security(
+                    &["/run/down/mgr.sock".into()],
+                    Some(MetaSocketBindMode::Manager),
+                    Some(0),
+                    ConfinementClass::VerifiedConfined,
+                    false,
+                )
+                .is_err()
+        );
+        assert!(sock_path.exists());
+
+        // 3) Blocked for non-VerifiedConfined classes even when tree terminated!
+        for cls in [
+            ConfinementClass::CooperativeRoot,
+            ConfinementClass::UnverifiedNonRoot,
+            ConfinementClass::Uncontained,
+        ] {
+            assert!(
+                store_mgr
+                    .reclaim_managed_sockets_with_security(
+                        &["/run/down/mgr.sock".into()],
+                        Some(MetaSocketBindMode::Manager),
+                        Some(0),
+                        cls,
+                        true,
+                    )
+                    .is_err()
+            );
+            assert!(sock_path.exists());
+        }
+
+        // 4) Blocked for ambiguous legacy metadata (None bind mode or v1 VerifiedConfined record)!
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_with_security(
+                    &["/run/down/mgr.sock".into()],
+                    None,
+                    Some(0),
+                    ConfinementClass::VerifiedConfined,
+                    true,
+                )
+                .is_err()
+        );
+        let v1_rec = StateMetaRecord {
+            service_id: "v1".into(),
+            meta_schema_version: META_SCHEMA_V1,
+            phase: MetaPhase::Running,
+            generation: 1,
+            parent_mgr_pid: store_mgr.mgr_pid,
+            parent_mgr_starttime: store_mgr.mgr_starttime,
+            exec_path: "/bin/true".into(),
+            managed_sockets: vec!["/run/down/mgr.sock".into()],
+            socket_bind_mode: None,
+            socket_owner_uid: None,
+            started_monotonic_ns: 1,
+            pid: Some(12345),
+            pgid: Some(12345),
+            starttime: Some(1),
+            cgroup_path: Some("/down/services/v1".into()),
+            contained: true,
+            confinement_class: Some(ConfinementClass::VerifiedConfined),
+            effective_uid: Some(65534),
+            effective_gid: Some(65534),
+            no_new_privs: Some(true),
+            caps_cleared: Some(true),
+            exec_fcaps_absent: Some(true),
+        };
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_for_record(&v1_rec, true)
+                .is_err()
+        );
+        assert!(sock_path.exists());
+
+        // 5) Blocked for foreign owner, non-socket regular file, and symlink!
+        let reg_path = tr.paths.run_dir.join("reg.sock");
+        fs::write(&reg_path, b"not-a-sock").unwrap();
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_with_security(
+                    &["/run/down/reg.sock".into()],
+                    Some(MetaSocketBindMode::Manager),
+                    Some(0),
+                    ConfinementClass::VerifiedConfined,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(reg_path.exists());
+
+        let sym_path = tr.paths.run_dir.join("sym.sock");
+        std::os::unix::fs::symlink(&sock_path, &sym_path).unwrap();
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_with_security(
+                    &["/run/down/sym.sock".into()],
+                    Some(MetaSocketBindMode::Manager),
+                    Some(0),
+                    ConfinementClass::VerifiedConfined,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(sym_path.symlink_metadata().is_ok());
+
+        // 6) Valid manager-owned socket reclamation after VerifiedConfined + TreeTerminatedVerified succeeds!
+        let v2_rec = StateMetaRecord {
+            meta_schema_version: META_SCHEMA_VERSION,
+            socket_bind_mode: Some(MetaSocketBindMode::Manager),
+            socket_owner_uid: Some(0),
+            ..v1_rec
+        };
+        store_mgr
+            .reclaim_managed_sockets_for_record(&v2_rec, true)
+            .unwrap();
+        assert!(!sock_path.exists());
+
+        // SelfBind owner mismatch vs match check.
+        let self_sock = tr.paths.run_dir.join("self.sock");
+        drop(UnixDatagram::bind(&self_sock).unwrap());
+        assert!(
+            store_mgr
+                .reclaim_managed_sockets_with_security(
+                    &["/run/down/self.sock".into()],
+                    Some(MetaSocketBindMode::SelfBind),
+                    Some(my_uid.wrapping_add(500)),
+                    ConfinementClass::VerifiedConfined,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(self_sock.exists());
+        store_mgr
+            .reclaim_managed_sockets_with_security(
+                &["/run/down/self.sock".into()],
+                Some(MetaSocketBindMode::SelfBind),
+                Some(my_uid),
+                ConfinementClass::VerifiedConfined,
+                true,
+            )
+            .unwrap();
+        assert!(!self_sock.exists());
     }
 }

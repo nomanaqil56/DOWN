@@ -354,14 +354,19 @@ pub fn start_pre_gate_launch(
     unit.security_exec_fcaps_absent = exec_fcaps_clean;
 
     unit.generation = unit.generation.saturating_add(1);
+    let (meta_schema_version, socket_bind_mode, socket_owner_uid) =
+        StateMetaRecord::socket_meta_for_manifest(&unit.manifest);
     let launching_rec = StateMetaRecord {
         service_id: unit.manifest.service_id.clone(),
+        meta_schema_version,
         phase: MetaPhase::Launching,
         generation: unit.generation,
         parent_mgr_pid: store.mgr_pid,
         parent_mgr_starttime: store.mgr_starttime,
         exec_path: unit.manifest.exec.clone(),
         managed_sockets: unit.manifest.managed_sockets.clone(),
+        socket_bind_mode,
+        socket_owner_uid,
         started_monotonic_ns: sys::monotonic_now_ns(),
         pid: None,
         pgid: None,
@@ -708,14 +713,19 @@ pub fn complete_pre_gate_after_ack(
     }
 
     // Step 8: Persist durable `PHASE=forked` `.meta` including exact verified `CONFINEMENT_CLASS`.
+    let (meta_schema_version, socket_bind_mode, socket_owner_uid) =
+        StateMetaRecord::socket_meta_for_manifest(&unit.manifest);
     let forked_rec = StateMetaRecord {
         service_id: unit.manifest.service_id.clone(),
+        meta_schema_version,
         phase: MetaPhase::Forked,
         generation: unit.generation,
         parent_mgr_pid: store.mgr_pid,
         parent_mgr_starttime: store.mgr_starttime,
         exec_path: unit.manifest.exec.clone(),
         managed_sockets: unit.manifest.managed_sockets.clone(),
+        socket_bind_mode,
+        socket_owner_uid,
         started_monotonic_ns: sys::monotonic_now_ns(),
         pid: Some(pid),
         pgid: Some(pid),
@@ -1065,14 +1075,19 @@ pub fn handle_exec_pipe_ready(
                             reaped_exit: None,
                         };
                     };
+                    let (meta_schema_version, socket_bind_mode, socket_owner_uid) =
+                        StateMetaRecord::socket_meta_for_manifest(&unit.manifest);
                     let rec = StateMetaRecord {
                         service_id: unit.manifest.service_id.clone(),
+                        meta_schema_version,
                         phase: MetaPhase::Running,
                         generation: unit.generation,
                         parent_mgr_pid: store.mgr_pid,
                         parent_mgr_starttime: store.mgr_starttime,
                         exec_path: unit.manifest.exec.clone(),
                         managed_sockets: unit.manifest.managed_sockets.clone(),
+                        socket_bind_mode,
+                        socket_owner_uid,
                         started_monotonic_ns: sys::monotonic_now_ns(),
                         pid: Some(pid),
                         pgid: unit.pgid.or(Some(pid)),
@@ -1786,6 +1801,10 @@ mod tests {
                 gid,
                 supplementary_gids: sup,
                 managed_sockets: sockets.iter().map(|s| s.to_string()).collect(),
+                managed_socket_specs: sockets
+                    .iter()
+                    .filter_map(|s| crate::manifest::ManagedSocket::legacy_self_bound(*s).ok())
+                    .collect(),
             }
         }
     }
@@ -2685,12 +2704,15 @@ mod tests {
             drop(UnixDatagram::bind(&sock_path).unwrap());
             let meta_rec = StateMetaRecord {
                 service_id: id.into(),
+                meta_schema_version: crate::state::META_SCHEMA_VERSION,
                 phase: MetaPhase::Running,
                 generation: 1,
                 parent_mgr_pid: fx.store.mgr_pid,
                 parent_mgr_starttime: fx.store.mgr_starttime,
                 exec_path: "/bin/true".into(),
                 managed_sockets: vec![sock_decl],
+                socket_bind_mode: Some(crate::state::MetaSocketBindMode::SelfBind),
+                socket_owner_uid: Some(sys::current_uid()),
                 started_monotonic_ns: 1,
                 pid: Some(12345),
                 pgid: Some(12345),

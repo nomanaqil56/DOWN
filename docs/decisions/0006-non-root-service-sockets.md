@@ -1,10 +1,10 @@
 # ADR-0006: Non-Root Service Socket Architecture (`M3.3.3E2`)
 
 - **Date:** 2027-01-02
-- **Status:** Proposed (Final Review Corrections Applied — Pending Independent Security Approval; Not Implementation-Ready Until Approved)
+- **Status:** Accepted Architecture — Staged Implementation In Progress (E2.1 Complete, **E2.2 Complete**, E2.3–E2.5 Pending)
 - **Milestone:** M3.3.3E2 — Secure Non-Root Service Socket Architecture
 - **Related Specification:** [`docs/architecture/non-root-service-sockets.md`](../architecture/non-root-service-sockets.md)
-- **Source Code Baseline:** `558d448b844434bf7e6c52093227a1939f5466a1` (`main`, completely untouched by M3.3.3E2)
+- **Design Baseline:** `558d448b844434bf7e6c52093227a1939f5466a1` (`E2.1` completed at `b2d020cc95ca85ef531e1880aa749e8e3f96e501`; `E2.2` covers `manifest.rs`/`graph.rs`/`state.rs`/`process.rs`/`manager.rs`)
 
 ---
 
@@ -41,4 +41,7 @@ Adopt **Option C** with the following corrected creation, validation, and recove
 - **Unresolved Trade-offs / E2 Verification Items:**
   - `tests/verify-milestone-3.3.3D.sh:99` currently forbids `umask(` across `system/down-svcmgr/src/*.rs` and `down-runtime/src/*.rs`; E2 must explicitly narrow that static check to allow only single-threaded `down-svcmgr`'s RAII `ScopedUmask` (or switch to a short-lived pre-`bind` helper fork).
   - Runtime ARM64 QEMU check of `SYS_fchmodat2` (`452` verified in `glibc 2.44` ARM64 headers), Rust 2024 `env` mutation safety, shared-`nobody` client UID distinction, and `0o666` global log churn remain E2 work items.
-  - **No code, configs, manifests, or tests have been modified (`M3.3.3E2` is documentation-only).**
+- **Implementation Status (`M3.3.3E2.2`):**
+  - **Implemented (`E2.1`):** `down-runtime` socket activation (`LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES`, `/proc/self/fd` defense-in-depth scan, atomic rollback), pre-bind `SO_PASSCRED`, sentinel rejection, and `SYS_fchmodat2`/`fchownat` bindings.
+  - **Implemented (`E2.2`):** Structured `MANAGED_SOCKET` manifest parsing and cross-field validation (`manifest.rs`), canonical path DAG conflict detection including invalid-manifest claim reservation (`graph.rs`), `META_SCHEMA_VERSION=2` with `SOCKET_BIND_MODE` / `SOCKET_OWNER_UID` / legacy `v1` `MissingSecurityClassification` / manifest-contradiction checks (`state.rs`/`process.rs`/`manager.rs`), and parameterized `reclaim_managed_sockets_with_security`.
+  - **Deferred (`E2.3`–`E2.5`):** Manager-created sockets remain **not operational yet**; `E2.3` adds manager-side `bind()`, `ScopedUmask`, `fchownat`, `fchmodat2`, `listen()`, and `child_exec_trampoline` `[3, 3 + K)` relocation + `LISTEN_PID`; `E2.4` migrates `down-logd`/`down-healthd`/Buildroot; `E2.5` runs full QEMU runtime verification.

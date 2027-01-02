@@ -1,9 +1,9 @@
 # DOWN OS — M3.3.3E2: Secure Non-Root Service Socket Architecture
 
-- **Milestone:** M3.3.3E2 (Architecture & Security Investigation — **Descriptor Sanitization & Final Review Corrections Applied; Not Implemented**)
-- **Repository Baseline:** `main` @ `558d448b844434bf7e6c52093227a1939f5466a1` (source code, manifests, Buildroot configs, and tests unchanged since M3.3.3E1)
+- **Milestone:** M3.3.3E2 (Architecture Approved -> Staged Implementation: E2.1 Complete, **E2.2 Complete**, E2.3–E2.5 Pending)
+- **Original Spec Baseline:** `main` @ `558d448b844434bf7e6c52093227a1939f5466a1`
 - **Decision Record:** [ADR-0006: Non-Root Service Socket Architecture](../decisions/0006-non-root-service-sockets.md)
-- **Status:** Corrected Architecture Specification Pending Final Independent Approval
+- **Status:** Stage E2.1 (`down-runtime` activation & credential hardening) and Stage E2.2 (`down-svcmgr` extended `MANAGED_SOCKET` syntax, DAG conflict reservation, `META_SCHEMA_VERSION=2`, `v1` `MissingSecurityClassification`, and parameterized reclaim gates) implemented. **Manager-created sockets are NOT operational yet** (E2.3 implements manager-side `bind()`, `ScopedUmask`, `fchownat`, `fchmodat2`, and child FD relocation).
 
 > **Evidence Epistemology:** Behaviors inspected in repository source files and measured empirically on Linux headers/kernels are marked **Verified Fact**; target-deployment conditions pending E2 implementation/QEMU execution are marked **Assumption / Constraint**; unimplemented future changes are marked **Proposed Design (Unimplemented)**.
 
@@ -186,8 +186,17 @@ All descriptor intervals below use **explicit half-open notation `[lo, hi)`** (c
 - **`0o660`** *(`0:<socket_gid>`, `socket_gid != 0`)*: kernel restricts path access strictly to root + members of `<socket_gid>`.
 - **`0o666`** *(`0:0`, restricted `SOCK_DGRAM` sinks only)*: world-reachable path; `0o666` rejected on `seqpacket`/`stream`, logs `WARNING [PUBLIC_SOCKET_MODE]`, grants zero sender trust by DAC alone — every message requires `SO_PASSCRED=1` pre-bind, `recv_authenticated()`, sentinel validation (`pid > 0`, `uid/gid != u32::MAX`), `576`B frame bounds, stack buffers, `MAX_BATCH_PER_POLL=64` with `signalfd` priority, `MSG_DONTWAIT`/`ENOBUFS` client backpressure, `512 KiB` disk log rotation cap, and silent `stats.rejected` drops without log amplification. Exec/SUID/SGID/sticky bits (`mode & !0o666`) are always rejected.
 
-### 7.5 Manifest Extension Summary
-Extend `MANAGED_SOCKET` value grammar cleanly (`<path>[;key=val;...]`): optional `type={dgram,seqpacket,stream}`, `bind={manager,self}`, `mode=<octal>`, `group=<name|gid>`, `backlog=<1..=128>`, `passcred={true,false}` (bare path defaults `bind=self` only when `USER == root`; `USER != root` requires `bind=manager;type=...` and `READINESS_MODE=notify`). Conflict checking strips parameters and keys cleanly on `<path>`.
+### 7.5 Manifest Extension Summary (`Implemented in E2.2`)
+`MANAGED_SOCKET` value grammar (`<= 2048` B total list length, `<= 16` canonical `/run/down/<filename>` entries `<= 107` B each, ASCII only with zero whitespace/control chars) supports `<path>[;key=val;...]`:
+- **`type`**: `dgram`, `seqpacket`, or `stream` (required for `bind=manager`; optional for `bind=self`).
+- **`bind`**: `manager` or `self` (bare `/run/down/<name>` defaults to `bind=self`, rejected for `USER != root` under production policy; explicit `;bind=self` or params without `bind=manager` always rejected for `USER != root`; mixing `manager` and `self` in one service rejected; `bind=manager` mandates `READINESS_MODE=notify`).
+- **`mode`**: strictly `"0600"`, `"0660"`, or `"0666"` (`0600` default; manager-only params `mode`/`group`/`backlog`/`passcred` rejected on `bind=self`).
+- **`group`**: required and valid **only** with `mode=0660`, resolved through `/etc/group` requiring non-root `gid != 0`.
+- **`backlog`**: valid **only** for `seqpacket`/`stream`, strict integer in `1..=128` (`16` default for `bind=manager`; rejected for `dgram`).
+- **`passcred`**: `"true"` or `"false"`, valid **only** for `dgram` (`true` default for `bind=manager;type=dgram`; `mode=0666` mandates `type=dgram` and `passcred=true`).
+- Graph conflict checking ([`graph.rs`](../../system/down-svcmgr/src/graph.rs)) keys strictly on canonical `<path>` leaf filenames independent of parameters/order and preserves socket claims from `InvalidManifest` and pre-existing graph error units so broken declarations cannot silently yield socket ownership to another service.
+
+> **E2.2 Boundary Note:** E2.2 parses, validates, persists (`META_SCHEMA_VERSION=2`, `SOCKET_BIND_MODE`, `SOCKET_OWNER_UID`), classifies legacy `v1` (`MissingSecurityClassification`), and parameterizes reclamation gates only. Manager-side socket creation and FD inheritance are **not yet active** until **E2.3**.
 
 ---
 
@@ -305,9 +314,9 @@ When upgrading from `M3.3.3E1` (`v1`) to `E2` (`v2`), any `v1` `.meta` record (`
 
 ---
 
-## 13. Implementation Breakdown for Future E2 Phase
-1. **E2.1 (`down-runtime`):** Move `enable_passcred()` pre-`bind` in `UnixDgramSocket::bind_internal`, reject sentinel `ucred` (`pid <= 0`, `u32::MAX`), add `SO_TYPE`/`SO_ACCEPTCONN`/`SYS_fchmodat2`/`fchownat` FFI bindings, implement `down_runtime::activation` (with `/proc/self/fd` `[3 + K, u32::MAX]` scan and atomic rollback). Keep `umask()` strictly excluded from `down-runtime`.
-2. **E2.2 (`down-svcmgr` manifest/state/graph):** Add extended `MANAGED_SOCKET` params, `META_SCHEMA_VERSION=2`, `SOCKET_BIND_MODE`, `SOCKET_OWNER_UID`, `v1` `MissingSecurityClassification` & contradiction audits, parameterized `reclaim_managed_sockets_checked`.
-3. **E2.3 (`down-svcmgr` process/sys/manager):** Pre-`bind` `SO_PASSCRED=1`, `ScopedUmask` around `bind()`, `fchownat` + `fchmodat2(0o660)`, independent `openat(O_PATH|O_NOFOLLOW)`+`fstat` check, safe batch rollback, post-verify `listen()`, Stage C–F `child_exec_trampoline` (`S = max(32, N)`, `[3, 3+K)` + `[3+K, N)` control/error slots + pre-`setuid` `sanitize_fds_from(N)` + hardened `/proc/self/fd` fallback with checked `close(target)` & final `close(dir_fd)` + pre-fork `LISTEN_PID` slot), E1-preserving recovery & `Reset`.
-4. **E2.4 (`down-logd`, `down-healthd`, Buildroot):** Adoption wiring + standalone fallback `0o666`, migrate `down-logd.service` to `USER=nobody` `VerifiedConfined`, reconcile `verify-milestone-3.3.3D.sh:99`.
-5. **E2.5 (Verification):** Run `T-U1..T-U6`, `T-S1..T-S10`, `T-I1`, workspace fmt/clippy/tests, Buildroot rebuild, and `T-Q1` QEMU verification.
+## 13. Staged Implementation Status Across E2.1–E2.5
+1. **E2.1 (`down-runtime` — Implemented):** Moved `enable_passcred()` pre-`bind` in `UnixDgramSocket::bind_internal`, rejected sentinel `ucred` (`pid <= 0`, `u32::MAX`), added `SO_TYPE`/`SO_ACCEPTCONN`/`SYS_fchmodat2`/`fchownat` FFI bindings, and implemented `down_runtime::activation` (with `/proc/self/fd` `[3 + K, u32::MAX]` scan and atomic rollback). Kept `umask()` strictly excluded from `down-runtime`.
+2. **E2.2 (`down-svcmgr` manifest/state/graph — Implemented):** Implemented extended `MANAGED_SOCKET` types and validation in `manifest.rs`, canonical conflict & invalid-manifest reservation in `graph.rs`, `META_SCHEMA_VERSION=2` / `SOCKET_BIND_MODE` / `SOCKET_OWNER_UID` / legacy `v1` `MissingSecurityClassification` / manifest-contradiction checks in `state.rs` + `process.rs` + `manager.rs`, and parameterized `reclaim_managed_sockets_with_security`. **Manager-side socket creation and child FD inheritance are deferred to E2.3.**
+3. **E2.3 (`down-svcmgr` process/sys/manager — Deferred):** Pre-`bind` `SO_PASSCRED=1`, `ScopedUmask` around `bind()`, `fchownat` + `fchmodat2(0o660)`, independent `openat(O_PATH|O_NOFOLLOW)`+`fstat` check, safe batch rollback, post-verify `listen()`, Stage C–F `child_exec_trampoline` (`S = max(32, N)`, `[3, 3+K)` + `[3+K, N)` control/error slots + pre-`setuid` `sanitize_fds_from(N)` + hardened `/proc/self/fd` fallback with checked `close(target)` & final `close(dir_fd)` + pre-fork `LISTEN_PID` slot), and E2.3 runtime integration tests (`T-U3`, `T-S1..T-S8`).
+4. **E2.4 (`down-logd`, `down-healthd`, Buildroot — Deferred):** Adoption wiring + standalone fallback `0o666`, migrating `down-logd.service` to `USER=nobody` `VerifiedConfined`, reconciling `verify-milestone-3.3.3D.sh:99`.
+5. **E2.5 (QEMU Verification — Deferred):** Full Buildroot ARM64 rebuild and `T-Q1` live QEMU runtime verification (`Linux 6.18.7`).
