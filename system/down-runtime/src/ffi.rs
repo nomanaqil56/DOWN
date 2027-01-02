@@ -18,15 +18,19 @@ pub type gid_t = u32;
 pub type mode_t = u32;
 
 pub const AF_UNIX: c_int = 1;
+pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_DGRAM: c_int = 2;
 pub const SOCK_SEQPACKET: c_int = 5;
 pub const SOCK_NONBLOCK: c_int = 2048;
 pub const SOCK_CLOEXEC: c_int = 524_288;
 
 pub const SOL_SOCKET: c_int = 1;
+pub const SO_TYPE: c_int = 3;
 pub const SO_ERROR: c_int = 4;
 pub const SO_PASSCRED: c_int = 16;
 pub const SO_PEERCRED: c_int = 17;
+pub const SO_ACCEPTCONN: c_int = 30;
+pub const SO_DOMAIN: c_int = 39;
 pub const SCM_CREDENTIALS: c_int = 2;
 
 pub const POLLOUT: i16 = 0x004;
@@ -62,17 +66,31 @@ pub const SFD_CLOEXEC: c_int = 524_288;
 pub const SIG_BLOCK: c_int = 0;
 pub const SIG_SETMASK: c_int = 2;
 
+pub const F_GETFD: c_int = 1;
+pub const F_SETFD: c_int = 2;
 pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
+pub const FD_CLOEXEC: c_int = 1;
+pub const AT_FDCWD: c_int = -100;
+pub const O_RDONLY: c_int = 0;
 pub const O_NONBLOCK: c_int = 2048;
 pub const O_CLOEXEC: c_int = 524_288;
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECTORY: c_int = 0o200_000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: c_int = 0o040_000;
 #[cfg(target_arch = "x86_64")]
 pub const O_NOFOLLOW: c_int = 0o400_000;
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: c_int = 0o100_000;
 
-pub const EAGAIN: i32 = 11;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS64: c_long = 217;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_GETDENTS64: c_long = 61;
+
 pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
 pub const EISCONN: i32 = 106;
 pub const ENOTCONN: i32 = 107;
 pub const EALREADY: i32 = 114;
@@ -266,9 +284,12 @@ const _: () = {
 };
 
 unsafe extern "C" {
+    pub fn openat(dirfd: c_int, pathname: *const u8, flags: c_int, ...) -> RawFd;
+    pub fn close(fd: RawFd) -> c_int;
     pub fn read(fd: RawFd, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn fcntl(fd: RawFd, cmd: c_int, ...) -> c_int;
     pub fn poll(fds: *mut PollFd, nfds: nfds_t, timeout: c_int) -> c_int;
+    pub fn syscall(number: c_long, ...) -> c_long;
 
     pub fn epoll_create1(flags: c_int) -> RawFd;
     pub fn epoll_ctl(epfd: RawFd, op: c_int, fd: RawFd, event: *mut EpollEvent) -> c_int;

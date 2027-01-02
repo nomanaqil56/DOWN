@@ -21,6 +21,22 @@ pub struct PeerCredentials {
     pub gid: u32,
 }
 
+impl PeerCredentials {
+    /// Validates kernel-supplied peer credentials against kernel sentinel/invalid values.
+    pub fn validate(self) -> Result<Self> {
+        if self.pid <= 0 {
+            return Err(DownError::InvalidInput("invalid kernel peer PID sentinel"));
+        }
+        if self.uid == u32::MAX {
+            return Err(DownError::InvalidInput("invalid kernel peer UID sentinel"));
+        }
+        if self.gid == u32::MAX {
+            return Err(DownError::InvalidInput("invalid kernel peer GID sentinel"));
+        }
+        Ok(self)
+    }
+}
+
 /// Lifecycle state of a client [`UnixSeqpacketStream`] socket.
 ///
 /// Nonblocking `connect()` calls do not assume immediate readiness:
@@ -86,6 +102,10 @@ impl UnixSeqpacketListener {
         }
 
         Ok(Self { fd })
+    }
+
+    pub(crate) fn from_validated_fd(fd: OwnedFd) -> Self {
+        Self { fd }
     }
 
     pub fn accept(&self) -> Result<Option<UnixSeqpacketStream>> {
@@ -284,11 +304,12 @@ impl UnixSeqpacketStream {
         if len as usize != size_of::<ffi::UCred>() {
             return Err(DownError::InvalidInput("unexpected SO_PEERCRED length"));
         }
-        Ok(PeerCredentials {
+        PeerCredentials {
             pid: cred.pid,
             uid: cred.uid,
             gid: cred.gid,
-        })
+        }
+        .validate()
     }
 
     pub fn send(&self, data: &[u8]) -> Result<usize> {
@@ -388,6 +409,10 @@ impl UnixDgramSocket {
         })
     }
 
+    pub(crate) fn from_validated_fd(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+
     pub fn bind(path: &Path, enable_passcred: bool) -> Result<Self> {
         Self::bind_internal(path, enable_passcred, None)
     }
@@ -400,16 +425,17 @@ impl UnixDgramSocket {
 
     fn bind_internal(path: &Path, enable_passcred: bool, mode: Option<u32>) -> Result<Self> {
         let (addr, addr_len) = encode_unix_addr(path)?;
-        let fd = create_dgram_fd()?;
-        bind_unix_socket(&fd, path, &addr, addr_len, mode)?;
+        let sock = Self {
+            fd: create_dgram_fd()?,
+        };
 
-        let bound = Self { fd };
-
+        // Configure SO_PASSCRED before bind(2) so zero datagrams can arrive without SCM_CREDENTIALS.
         if enable_passcred {
-            bound.enable_passcred()?;
+            sock.enable_passcred()?;
         }
 
-        Ok(bound)
+        bind_unix_socket(&sock.fd, path, &addr, addr_len, mode)?;
+        Ok(sock)
     }
 
     /// Enables `SO_PASSCRED` so incoming datagrams include kernel-supplied
@@ -496,6 +522,15 @@ impl UnixDgramSocket {
         &self,
         buf: &mut [u8],
     ) -> Result<Option<(usize, Option<PeerCredentials>)>> {
+        let mut cmsg_space = ffi::CmsgUcredSpace::default();
+        self.recv_with_creds_buf(buf, &mut cmsg_space.buf)
+    }
+
+    fn recv_with_creds_buf(
+        &self,
+        buf: &mut [u8],
+        ctrl_buf: &mut [u8],
+    ) -> Result<Option<(usize, Option<PeerCredentials>)>> {
         if buf.is_empty() {
             return Err(DownError::InvalidInput("receive buffer cannot be empty"));
         }
@@ -504,14 +539,13 @@ impl UnixDgramSocket {
             iov_base: buf.as_mut_ptr().cast::<ffi::c_void>(),
             iov_len: buf.len(),
         };
-        let mut cmsg_space = ffi::CmsgUcredSpace::default();
         let mut msg = ffi::MsgHdr {
             msg_name: core::ptr::null_mut(),
             msg_namelen: 0,
             msg_iov: &mut iov,
             msg_iovlen: 1,
-            msg_control: cmsg_space.buf.as_mut_ptr().cast::<ffi::c_void>(),
-            msg_controllen: cmsg_space.buf.len(),
+            msg_control: ctrl_buf.as_mut_ptr().cast::<ffi::c_void>(),
+            msg_controllen: ctrl_buf.len(),
             msg_flags: 0,
         };
 
@@ -541,7 +575,7 @@ impl UnixDgramSocket {
             ));
         }
 
-        let creds = extract_scm_credentials(&cmsg_space.buf[..msg.msg_controllen]);
+        let creds = extract_scm_credentials(&ctrl_buf[..msg.msg_controllen])?;
         Ok(Some((n, creds)))
     }
 
@@ -757,50 +791,76 @@ fn not_connected_error(msg: &'static str) -> DownError {
     DownError::Io(io::Error::new(io::ErrorKind::NotConnected, msg))
 }
 
-fn extract_scm_credentials(ctrl: &[u8]) -> Option<PeerCredentials> {
+fn extract_scm_credentials(ctrl: &[u8]) -> Result<Option<PeerCredentials>> {
     let hdr_size = size_of::<ffi::CMsgHdr>();
     let data_offset = ffi::cmsg_align(hdr_size);
     let min_ucred_cmsg = ffi::cmsg_len(size_of::<ffi::UCred>());
     let mut offset = 0usize;
 
-    while let Some(hdr_end) = offset.checked_add(hdr_size) {
+    while offset < ctrl.len() {
+        let Some(hdr_end) = offset.checked_add(hdr_size) else {
+            return Err(DownError::InvalidInput(
+                "malformed credential control message offset",
+            ));
+        };
         if hdr_end > ctrl.len() {
-            break;
+            return Err(DownError::InvalidInput(
+                "truncated credential control message header",
+            ));
         }
+        // SAFETY: `offset + hdr_size <= ctrl.len()` checked immediately above.
         let hdr =
             unsafe { core::ptr::read_unaligned(ctrl.as_ptr().add(offset).cast::<ffi::CMsgHdr>()) };
         let Some(msg_end) = offset.checked_add(hdr.cmsg_len) else {
-            break;
+            return Err(DownError::InvalidInput(
+                "malformed credential control message length",
+            ));
         };
         if hdr.cmsg_len < hdr_size || msg_end > ctrl.len() {
-            break;
+            return Err(DownError::InvalidInput(
+                "malformed credential control message bounds",
+            ));
         }
-        if hdr.cmsg_level == ffi::SOL_SOCKET
-            && hdr.cmsg_type == ffi::SCM_CREDENTIALS
-            && hdr.cmsg_len >= min_ucred_cmsg
-        {
+        if hdr.cmsg_level == ffi::SOL_SOCKET && hdr.cmsg_type == ffi::SCM_CREDENTIALS {
+            if hdr.cmsg_len < min_ucred_cmsg {
+                return Err(DownError::InvalidInput(
+                    "undersized SCM_CREDENTIALS control message",
+                ));
+            }
             let Some(ucred_off) = offset.checked_add(data_offset) else {
-                break;
+                return Err(DownError::InvalidInput(
+                    "malformed SCM_CREDENTIALS payload offset",
+                ));
             };
+            // SAFETY: `hdr.cmsg_len >= min_ucred_cmsg` and `msg_end <= ctrl.len()` ensure `UCred` fits in bounds.
             let ucred_ptr = unsafe { ctrl.as_ptr().add(ucred_off).cast::<ffi::UCred>() };
             let uc = unsafe { core::ptr::read_unaligned(ucred_ptr) };
-            return Some(PeerCredentials {
+            let validated = PeerCredentials {
                 pid: uc.pid,
                 uid: uc.uid,
                 gid: uc.gid,
-            });
+            }
+            .validate()?;
+            return Ok(Some(validated));
         }
         let step = ffi::cmsg_align(hdr.cmsg_len);
         if step == 0 {
-            break;
+            return Err(DownError::InvalidInput(
+                "zero-length credential control message step",
+            ));
         }
         let Some(next) = offset.checked_add(step) else {
-            break;
+            return Err(DownError::InvalidInput(
+                "overflowing credential control message alignment",
+            ));
         };
+        if next > ctrl.len() {
+            break;
+        }
         offset = next;
     }
 
-    None
+    Ok(None)
 }
 
 fn encode_unix_addr(path: &Path) -> Result<(ffi::SockAddrUn, ffi::socklen_t)> {
@@ -831,7 +891,7 @@ fn encode_unix_addr(path: &Path) -> Result<(ffi::SockAddrUn, ffi::socklen_t)> {
     Ok((addr, addr_len))
 }
 
-fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> Result<()> {
+pub(crate) fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> Result<()> {
     let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFL) };
     if flags < 0 {
         return Err(DownError::last_os_error());
@@ -1446,5 +1506,244 @@ mod tests {
         assert!(matches!(err, DownError::InvalidInput(_)));
         fs::remove_file(&sym_dir).unwrap();
         fs::remove_dir(&sym_target).unwrap();
+    }
+
+    fn read_sockopt_int(fd: RawFd, optname: ffi::c_int) -> ffi::c_int {
+        let mut val: ffi::c_int = -1;
+        let mut len = size_of::<ffi::c_int>() as ffi::socklen_t;
+        // SAFETY: Valid `c_int` storage matching `socklen_t`.
+        let rc = unsafe {
+            ffi::getsockopt(
+                fd,
+                ffi::SOL_SOCKET,
+                optname,
+                (&mut val as *mut ffi::c_int).cast::<ffi::c_void>(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(len as usize, size_of::<ffi::c_int>());
+        val
+    }
+
+    fn build_scm_ucred_cmsg(cmsg_len_val: usize, ucred: ffi::UCred) -> Vec<u8> {
+        let total = ffi::cmsg_align(ffi::cmsg_len(size_of::<ffi::UCred>()));
+        let mut buf = vec![0u8; total];
+        let hdr = ffi::CMsgHdr {
+            cmsg_len: cmsg_len_val,
+            cmsg_level: ffi::SOL_SOCKET,
+            cmsg_type: ffi::SCM_CREDENTIALS,
+        };
+        let hdr_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&hdr as *const ffi::CMsgHdr).cast::<u8>(),
+                size_of::<ffi::CMsgHdr>(),
+            )
+        };
+        buf[..size_of::<ffi::CMsgHdr>()].copy_from_slice(hdr_bytes);
+        let data_off = ffi::cmsg_align(size_of::<ffi::CMsgHdr>());
+        let cred_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&ucred as *const ffi::UCred).cast::<u8>(),
+                size_of::<ffi::UCred>(),
+            )
+        };
+        buf[data_off..data_off + size_of::<ffi::UCred>()].copy_from_slice(cred_bytes);
+        buf
+    }
+
+    #[test]
+    fn extract_scm_credentials_rejects_sentinels_and_malformed_cmsgs() {
+        assert_eq!(extract_scm_credentials(&[]).unwrap(), None);
+
+        let valid = build_scm_ucred_cmsg(
+            ffi::cmsg_len(size_of::<ffi::UCred>()),
+            ffi::UCred {
+                pid: 4242,
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        assert_eq!(
+            extract_scm_credentials(&valid).unwrap(),
+            Some(PeerCredentials {
+                pid: 4242,
+                uid: 1000,
+                gid: 1000
+            })
+        );
+
+        // PID zero and negative PID sentinels must fail.
+        for bad_pid in [0, -1, i32::MIN] {
+            let bad = build_scm_ucred_cmsg(
+                ffi::cmsg_len(size_of::<ffi::UCred>()),
+                ffi::UCred {
+                    pid: bad_pid,
+                    uid: 1000,
+                    gid: 1000,
+                },
+            );
+            assert!(matches!(
+                extract_scm_credentials(&bad),
+                Err(DownError::InvalidInput(_))
+            ));
+        }
+
+        // UID and GID u32::MAX overflow sentinels must fail.
+        let bad_uid = build_scm_ucred_cmsg(
+            ffi::cmsg_len(size_of::<ffi::UCred>()),
+            ffi::UCred {
+                pid: 100,
+                uid: u32::MAX,
+                gid: 1000,
+            },
+        );
+        assert!(matches!(
+            extract_scm_credentials(&bad_uid),
+            Err(DownError::InvalidInput(_))
+        ));
+
+        let bad_gid = build_scm_ucred_cmsg(
+            ffi::cmsg_len(size_of::<ffi::UCred>()),
+            ffi::UCred {
+                pid: 100,
+                uid: 1000,
+                gid: u32::MAX,
+            },
+        );
+        assert!(matches!(
+            extract_scm_credentials(&bad_gid),
+            Err(DownError::InvalidInput(_))
+        ));
+
+        // Undersized SCM_CREDENTIALS control message must fail.
+        let undersized = build_scm_ucred_cmsg(
+            ffi::cmsg_len(4),
+            ffi::UCred {
+                pid: 100,
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        assert!(matches!(
+            extract_scm_credentials(&undersized),
+            Err(DownError::InvalidInput(_))
+        ));
+
+        // Truncated header, zero cmsg_len, & declared cmsg_len exceeding buffer must fail.
+        assert!(matches!(
+            extract_scm_credentials(&valid[..4]),
+            Err(DownError::InvalidInput(_))
+        ));
+        let zero_len = build_scm_ucred_cmsg(
+            0,
+            ffi::UCred {
+                pid: 100,
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        assert!(matches!(
+            extract_scm_credentials(&zero_len),
+            Err(DownError::InvalidInput(_))
+        ));
+        let oversized_len = build_scm_ucred_cmsg(
+            valid.len() + 16,
+            ffi::UCred {
+                pid: 100,
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        assert!(matches!(
+            extract_scm_credentials(&oversized_len),
+            Err(DownError::InvalidInput(_))
+        ));
+
+        // Real kernel MSG_CTRUNC when ancillary control buffer is undersized for SCM_CREDENTIALS.
+        let ctrunc_path = test_sock_path("ctrunc");
+        let ctrunc_rx = UnixDgramSocket::bind(&ctrunc_path, true).unwrap();
+        let ctrunc_tx = UnixDgramSocket::unbound().unwrap();
+        ctrunc_tx.send_to(b"CTRUNC_TEST", &ctrunc_path).unwrap();
+        let mut payload_buf = [0u8; 32];
+        let mut tiny_ctrl = [0u8; 4];
+        let ctrunc_err = ctrunc_rx
+            .recv_with_creds_buf(&mut payload_buf, &mut tiny_ctrl)
+            .unwrap_err();
+        assert!(matches!(ctrunc_err, DownError::InvalidInput(_)));
+        drop(ctrunc_rx);
+        fs::remove_file(&ctrunc_path).unwrap();
+    }
+
+    #[test]
+    fn dgram_passcred_is_active_from_bind_and_disabled_remains_off() {
+        // 1. Disabled remains SO_PASSCRED == 0.
+        let off_path = test_sock_path("passcred-off");
+        let rx_off = UnixDgramSocket::bind(&off_path, false).unwrap();
+        assert_eq!(
+            read_sockopt_int(rx_off.as_fd().as_raw_fd(), ffi::SO_PASSCRED),
+            0
+        );
+        drop(rx_off);
+        fs::remove_file(&off_path).unwrap();
+
+        // 2. Concurrent sender hammering across bind() sees zero uncredentialed datagrams.
+        for round in 0..8 {
+            let path = test_sock_path(&format!("passcred-race-{round}"));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_child = std::sync::Arc::clone(&done);
+            let path_child = path.clone();
+
+            let sender_thread = std::thread::spawn(move || {
+                let tx = UnixDgramSocket::unbound().unwrap();
+                let mut sent = 0usize;
+                while !done_child.load(std::sync::atomic::Ordering::Acquire) && sent < 32 {
+                    if tx.send_to(b"RACE_PING", &path_child).is_ok() {
+                        sent += 1;
+                    }
+                    std::thread::yield_now();
+                }
+                sent
+            });
+
+            // Brief yield so sender hammers bind(2) instantaneously.
+            std::thread::yield_now();
+            let rx = UnixDgramSocket::bind(&path, true).unwrap();
+            assert_eq!(
+                read_sockopt_int(rx.as_fd().as_raw_fd(), ffi::SO_PASSCRED),
+                1
+            );
+
+            let mut received = 0usize;
+            for _ in 0..200 {
+                let mut buf = [0u8; 32];
+                match rx.recv_authenticated(&mut buf) {
+                    Ok(Some((n, creds))) => {
+                        assert_eq!(&buf[..n], b"RACE_PING");
+                        assert!(creds.pid > 0);
+                        assert_ne!(creds.uid, u32::MAX);
+                        assert_ne!(creds.gid, u32::MAX);
+                        received += 1;
+                        if received >= 5 {
+                            break;
+                        }
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(err) => panic!("SO_PASSCRED race exposed unauthenticated dgram: {err}"),
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = sender_thread.join().unwrap();
+            assert!(received > 0, "round {round} received zero datagrams");
+
+            // Drain any trailing queued datagrams and verify all carry valid credentials.
+            let mut buf = [0u8; 32];
+            while let Some((n, creds)) = rx.recv_authenticated(&mut buf).unwrap() {
+                assert_eq!(&buf[..n], b"RACE_PING");
+                assert!(creds.pid > 0);
+            }
+            drop(rx);
+            fs::remove_file(&path).unwrap();
+        }
     }
 }

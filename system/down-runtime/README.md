@@ -5,7 +5,7 @@ Shared core Rust runtime foundation crate (`down-runtime v0.1.0`, `edition = "20
 ## Design Goals
 
 - **Zero external crates**: Empty `[dependencies]` in `Cargo.toml`; offline-reproducible with `cargo ... --offline --locked`.
-- **Direct glibc FFI (`src/ffi.rs`)**: Calls Linux kernel interfaces (`epoll`, `timerfd`, `signalfd`, `poll`, `AF_UNIX`, `SO_PEERCRED`, `SO_ERROR`, `SO_PASSCRED`/`SCM_CREDENTIALS`, `getpeername`, `fcntl`) directly through `extern "C"` bindings against target glibc (`2.44`), verified by compile-time layout/offset assertions for both `aarch64` and `x86_64`.
+- **Direct glibc FFI (`src/ffi.rs`)**: Calls Linux kernel interfaces (`epoll`, `timerfd`, `signalfd`, `poll`, `AF_UNIX`, `SO_PEERCRED`, `SO_ERROR`, `SO_PASSCRED`/`SCM_CREDENTIALS`, `SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`, `getpeername`, `fcntl`, `openat`/`close`/`SYS_getdents64`) directly through `extern "C"` bindings against target glibc (`2.44`), verified by compile-time layout/offset assertions for both `aarch64` and `x86_64`.
 - **Single-threaded event-driven model**: No Tokio, async runtime, or background worker thread pools.
 - **Explicit error handling**: Uses `DownError` and `Result<T>` without panic-driven control flow.
 
@@ -13,10 +13,11 @@ Shared core Rust runtime foundation crate (`down-runtime v0.1.0`, `edition = "20
 
 | Module | Responsibilities | Key Public Types & Functions |
 | :--- | :--- | :--- |
+| `activation` | Pre-bound Unix socket activation (`LISTEN_*`) & `/proc/self/fd` validation | `MAX_MANAGED_SOCKETS` (`16`), `FIRST_ACTIVATED_FD` (`3`), `ActivatedSocketType`, `ExpectedSocket`, `ActivationOutcome`, `AdoptedSocket`, `ActivatedSockets`, `adopt_inherited_sockets`, `adopt_inherited_sockets_with` |
 | `error` | Common error type and `io::Error` conversion | `DownError`, `Result<T>` (`Display`, `std::error::Error`, `From<io::Error>`) |
 | `config` | Bounded strict `KEY=VALUE` configuration parsing (`O_NOFOLLOW`) | `DEFAULT_MAX_CONFIG_BYTES` (`65536`), `ConfigOptions`, `KeyValueConfig` (`parse_str`, `parse_file`, `parse_file_nofollow`, `get`, `get_u64`, `get_bool`, `len`, `iter`) |
 | `event` | Non-blocking `epoll`, `timerfd`, and `signalfd` event primitives | `EventMask`, `EpollEvent`, `Epoll`, `TimerFd`, `SignalSet`, `SignalMaskGuard`, `SignalFd`, `SignalInfo`, `signals` |
-| `ipc` | Bounded `AF_UNIX` `SOCK_SEQPACKET` & `SOCK_DGRAM` sockets + connection state | `MAX_UNIX_PATH_LEN` (`107`), `DEFAULT_MAX_MSG_BYTES` (`4096`), `PeerCredentials`, `ConnectionState`, `ensure_socket_parent_dir`, `UnixSeqpacketListener` (`bind`, `bind_with_backlog`, `bind_with_mode`), `UnixSeqpacketStream` (`connect`, `connection_state`, `is_connected`, `finish_connect`, `peer_credentials`), `UnixDgramSocket` (`bind`, `bind_with_mode`, `SO_PASSCRED` / `SCM_CREDENTIALS`) |
+| `ipc` | Bounded `AF_UNIX` `SOCK_SEQPACKET` & `SOCK_DGRAM` sockets + connection state | `MAX_UNIX_PATH_LEN` (`107`), `DEFAULT_MAX_MSG_BYTES` (`4096`), `PeerCredentials` (`validate`), `ConnectionState`, `ensure_socket_parent_dir`, `UnixSeqpacketListener` (`bind`, `bind_with_backlog`, `bind_with_mode`), `UnixSeqpacketStream` (`connect`, `connection_state`, `is_connected`, `finish_connect`, `peer_credentials`), `UnixDgramSocket` (`bind`, `bind_with_mode`, pre-bind `SO_PASSCRED` / `SCM_CREDENTIALS` sentinel checks) |
 | `notify` | Lifecycle readiness/watchdog datagram notifications (`NOTIFY_SOCKET`) | `NOTIFY_ENV_VAR`, `DEFAULT_NOTIFY_SOCKET`, `NotifyState` (`Ready`, `Stopping`, `Watchdog`), `ReceivedNotify`, `send_notify`, `notify_ready`, `notify_stopping`, `notify_watchdog`, `NotifyReceiver` (`bind`, `bind_with_mode`) |
 | `sysinfo` | Reusable `/proc`, `/sys`, device-tree, and `/etc/os-release` parsers | `MemInfo`, `CpuStat`, `UptimeInfo`, `LoadAvg`, `ProcStatus`, `OsReleaseInfo`, `read_meminfo`, `read_cpu_stat`, `read_uptime`, `read_loadavg`, `read_proc_status`, `read_self_status`, `read_os_release`, `read_hostname`, `read_kernel_version`, `read_machine_model`, `read_cpu_summary` |
 | `ffi` (private) | Verified glibc `2.44` ABI types and syscalls | Compile-time `size_of` / `align_of` / `offset_of` checks covering `EpollEvent` (`aarch64` `#[repr(C)]` 16 B vs. `x86_64` `#[repr(C, packed)]` 12 B), `TimeSpec`, `ITimerSpec`, `SignalfdSiginfo`, `SockAddrUn`, `UCred`, `Iovec`, `MsgHdr`, `CMsgHdr`, `PollFd` |
@@ -79,8 +80,9 @@ All fallible APIs return `down_runtime::Result<T>` (`std::result::Result<T, Down
 
 ## Security Model for Unix Credentials
 
-- Connected streams (`UnixSeqpacketStream::peer_credentials`) query `SO_PEERCRED` (`getsockopt`) directly from the kernel once `Connected`.
-- Datagram receivers (`UnixDgramSocket::enable_passcred` + `recv_authenticated`) enable `SO_PASSCRED` and parse `SCM_CREDENTIALS` ancillary messages via `recvmsg()`. Payloads containing PID/UID/GID strings are never trusted for authentication.
+- Connected streams (`UnixSeqpacketStream::peer_credentials`) query `SO_PEERCRED` (`getsockopt`) directly from the kernel once `Connected` and reject invalid sentinel values (`pid <= 0`, `uid == u32::MAX`, `gid == u32::MAX`).
+- Datagram receivers (`UnixDgramSocket::bind(..., true)` / `enable_passcred` + `recv_authenticated`) enable `SO_PASSCRED` **before** `bind(2)` and parse `SCM_CREDENTIALS` ancillary messages via `recvmsg()`, rejecting `MSG_TRUNC`, `MSG_CTRUNC`, malformed/undersized control headers, and sentinel `ucred` values (`pid <= 0`, `uid == u32::MAX`, `gid == u32::MAX`). Payloads containing PID/UID/GID strings are never trusted for authentication.
+- Activated services calling `down_runtime::activation::adopt_inherited_sockets()` validate `LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES`, verify kernel socket domain/type/`SO_ACCEPTCONN`/`SO_PASSCRED` across `[3, 3 + K)`, arm `FD_CLOEXEC=1` immediately, check `/proc/self/fd` across `[3 + K, u32::MAX]` with checked `close(dir_fd)`, and roll back `[3, 3 + K)` atomically on any failure.
 
 ## Build & Testing
 

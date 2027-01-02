@@ -5,3 +5,8 @@ edition = "2024"
 description = "Shared core runtime foundation for DOWN OS userspace services"
 
 [dependencies]
+
+[[test]]
+name = "activation_e2e"
+path = "tests/activation_e2e.rs"
+harness = false
