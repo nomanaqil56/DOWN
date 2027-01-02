@@ -2127,3 +2127,376 @@ fn forced_epoll_registration_failure_does_not_record_false_registered_token() {
     assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
     mgr.cleanup_on_exit();
 }
+
+#[test]
+fn m1_cgroup_drain_timeout_reset_cleanup_failure_and_staged_manifest_swap() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("m1-cgroup-consistency");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    let helper2 = fx.root.join("helper-v2");
+    fs::copy(&fx.helper, &helper2).unwrap();
+    fs::set_permissions(&helper2, Permissions::from_mode(0o755)).unwrap();
+
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc.sock\n",
+            fx.helper.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+
+    let clk = Arc::new(AtomicU64::new(400_000));
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk.clone())).unwrap();
+    assert!(mgr.cgroup_root().is_active());
+
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [sys::current_uid(); 4],
+        gids: [sys::current_egid(); 4],
+        groups: vec![sys::current_egid()],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+
+    // Launch `svc` with VerifiedConfined + ManagedSocket and wait until Ready.
+    assert!(mgr.queue_with_launch_options(
+        "svc",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc.clone()),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    assert!(fx.paths.run_dir.join("svc.sock").exists());
+
+    // Stage a manifest update while `svc` is active.
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep {}/svc-v2.sock\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc-v2.sock\n",
+            helper2.display(),
+            fx.paths.run_dir.display()
+        ),
+    );
+    clk.store(400_500, Ordering::Release);
+    let (fr, rbody) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0, "reload={rbody}");
+    assert!(matches!(
+        mgr.unit_staged_manifest("svc"),
+        Some(StagedManifest::Update(m)) if m.exec == helper2.to_string_lossy()
+    ));
+
+    // TEST A: Trigger Stop while cgroup stays populated -> CgroupDrainTimeout fires -> Quarantined(CgroupNotEmpty).
+    mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = true;
+    write_mock_cgroup_state(&cg_dir, "svc", true, &[999_991]);
+    let (fst, stbody) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=svc\n",
+    );
+    assert_eq!(fst, 0, "stop={stbody}");
+
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.timer_deadline("svc", UnitTimerKind::CgroupDrainTimeout)
+            .is_some()
+    }));
+    let drain_dl = mgr
+        .timer_deadline("svc", UnitTimerKind::CgroupDrainTimeout)
+        .unwrap();
+    clk.store(drain_dl, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+
+    let st_a = mgr.unit_status("svc").unwrap();
+    assert_eq!(st_a.state, ServiceState::Quarantined);
+    assert_eq!(st_a.quarantine_reason, QuarantineReason::CgroupNotEmpty);
+    assert!(
+        st_a.contained,
+        "timed-out occupied cgroup must retain contained=true"
+    );
+    assert_eq!(st_a.cgroup_rel_path.as_deref(), Some("/down/services/svc"));
+    let meta_path = fx.paths.state_dir.join("svc.meta");
+    let meta_body = fs::read_to_string(&meta_path).unwrap();
+    assert!(meta_body.contains(&format!("PHASE={}", MetaPhase::Running.as_str())));
+    assert!(fx.paths.run_dir.join("svc.sock").exists());
+    assert!(
+        mgr.unit_staged_manifest("svc").is_some(),
+        "staged manifest MUST remain blocked while Quarantine / cgroup state persists"
+    );
+    assert_eq!(
+        mgr.unit_launch_manifest("svc").unwrap().exec,
+        fx.helper.to_string_lossy()
+    );
+
+    // Clear the old socket manually per Quarantined recovery prerequisites, then test TEST D cleanup failures!
+    fs::remove_file(fx.paths.run_dir.join("svc.sock")).unwrap();
+
+    // TEST D1: Populated cgroup fails Reset with `cgroup_still_populated`, preserving Quarantine, `.meta`, cgroup path & blocked swap!
+    let (fd1, bd1) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fd1, FLAG_ERROR, "expected error: {bd1}");
+    assert!(bd1.contains("ERROR=cgroup_still_populated"), "bd1={bd1}");
+    let st_d1 = mgr.unit_status("svc").unwrap();
+    assert_eq!(st_d1.state, ServiceState::Quarantined);
+    assert!(st_d1.contained);
+    assert_eq!(st_d1.cgroup_rel_path.as_deref(), Some("/down/services/svc"));
+    assert!(meta_path.exists());
+    assert!(mgr.unit_staged_manifest("svc").is_some());
+
+    // Drain mock cgroup state and remove stuck fault.
+    mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = false;
+    write_mock_cgroup_state(&cg_dir, "svc", false, &[]);
+
+    // TEST D2: Non-populated cgroup whose `rmdir` fails (EBUSY) fails Reset with `cgroup_remove_failed` and blocks swap!
+    mgr.cgroup_root_mut().config.faults.simulate_rmdir_ebusy = true;
+    let (fd2, bd2) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fd2, FLAG_ERROR, "expected error: {bd2}");
+    assert!(bd2.contains("ERROR=cgroup_remove_failed"), "bd2={bd2}");
+    let st_d2 = mgr.unit_status("svc").unwrap();
+    assert_eq!(st_d2.state, ServiceState::Quarantined);
+    assert!(st_d2.contained);
+    assert_eq!(st_d2.cgroup_rel_path.as_deref(), Some("/down/services/svc"));
+    assert!(meta_path.exists());
+    assert!(mgr.unit_staged_manifest("svc").is_some());
+    mgr.cgroup_root_mut().config.faults.simulate_rmdir_ebusy = false;
+
+    // TEST B & C: Successful Reset removes empty cgroup dir, unlinks .meta, clears stale `cgroup`/`contained`,
+    // transitions cleanly to Inactive, and immediately applies the eligible staged manifest update!
+    let (f_noack, b_noack) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\n",
+    );
+    assert_eq!(f_noack, FLAG_ERROR);
+    assert!(
+        b_noack.contains("ERROR=ack_unverified_tree_required"),
+        "b_noack={b_noack}"
+    );
+
+    let (frst, brst) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(frst, 0, "reset={brst}");
+    assert!(brst.contains("STATE=Inactive"), "reset={brst}");
+
+    let st_b = mgr.unit_status("svc").unwrap();
+    assert_eq!(st_b.state, ServiceState::Inactive);
+    assert_eq!(st_b.quarantine_reason, QuarantineReason::None);
+    assert!(
+        !st_b.contained,
+        "Reset must clear contained once cgroup is removed"
+    );
+    assert_eq!(st_b.cgroup_rel_path, None);
+    assert!(!meta_path.exists());
+    assert!(!cg_dir.join("down").join("services").join("svc").exists());
+    assert!(
+        mgr.unit_staged_manifest("svc").is_none(),
+        "staged manifest must be applied cleanly after verified Reset"
+    );
+    assert_eq!(
+        mgr.unit_launch_manifest("svc").unwrap().exec,
+        helper2.to_string_lossy()
+    );
+
+    // Repeated Reset after returning to Inactive fails cleanly as invalid_state without side effects.
+    let (frpt, brpt) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(frpt, FLAG_ERROR);
+    assert!(brpt.contains("ERROR=invalid_state"), "repeat={brpt}");
+
+    // Relaunch with newly swapped manifest (`helper2` + `svc-v2.sock`) and verify clean stop drain.
+    assert!(mgr.queue_with_launch_options(
+        "svc",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+    assert!(fx.paths.run_dir.join("svc-v2.sock").exists());
+
+    mgr.begin_shutdown(clk.load(Ordering::Acquire));
+    assert!(step_until(&mut mgr, 2000, |m| {
+        if m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Stopping)
+        {
+            write_mock_cgroup_state(&cg_dir, "svc", false, &[]);
+        }
+        m.is_shutdown_complete()
+    }));
+    mgr.cleanup_on_exit();
+}
+
+#[test]
+fn m1_reset_when_cgroup_dir_removed_externally_clears_stale_state_and_swaps() {
+    let _guard = integration_lock();
+    let fx = EnvFx::new("m1-reset-ext-rmdir");
+    let cg_dir = fx.root.join("cgfs");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+    fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+    fs::create_dir_all(fx.paths.log_sock.parent().unwrap()).unwrap();
+    let _log_dgram = UnixDgramSocket::bind(&fx.paths.log_sock, true).unwrap();
+
+    let helper2 = fx.root.join("helper-v2");
+    fs::copy(&fx.helper, &helper2).unwrap();
+    fs::set_permissions(&helper2, Permissions::from_mode(0o755)).unwrap();
+
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\n",
+            fx.helper.display()
+        ),
+    );
+
+    let clk = Arc::new(AtomicU64::new(500_000));
+    let mut cfg = fx.manager_config();
+    cfg.auto_start_units = false;
+    cfg.cgroup_config = down_svcmgr::cgroup::CgroupConfig::in_test_dir(&cg_dir);
+    let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk.clone())).unwrap();
+
+    let clean_proc = sys::ProcSecurityStatus {
+        uids: [sys::current_uid(); 4],
+        gids: [sys::current_egid(); 4],
+        groups: vec![sys::current_egid()],
+        no_new_privs: 1,
+        cap_inh: 0,
+        cap_prm: 0,
+        cap_eff: 0,
+        cap_bnd: 0,
+        cap_amb: 0,
+    };
+
+    assert!(mgr.queue_with_launch_options(
+        "svc",
+        LaunchOptions {
+            simulate_proc_status: Some(clean_proc),
+            require_verified_confined: true,
+            ..LaunchOptions::default()
+        },
+    ));
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.unit_status("svc")
+            .is_some_and(|u| u.state == ServiceState::Ready)
+    }));
+
+    fx.write_unit(
+        "svc",
+        &format!(
+            "SERVICE_ID=svc\nEXEC={}\nARGUMENTS=ready-sleep\nUSER=tester\nREADINESS_MODE=notify\nSTOP_TIMEOUT=400\nRESTART_POLICY=never\n",
+            helper2.display()
+        ),
+    );
+    let (fr, _) = rpc_with_mgr(&mut mgr, &fx.paths.svcmgr_sock, RpcOp::Reload, "");
+    assert_eq!(fr, 0);
+    assert!(mgr.unit_staged_manifest("svc").is_some());
+
+    // Enter Quarantine via drain timeout while populated.
+    mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = true;
+    write_mock_cgroup_state(&cg_dir, "svc", true, &[888_881]);
+    let (fst, _) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Stop,
+        "SERVICE=svc\n",
+    );
+    assert_eq!(fst, 0);
+    assert!(step_until(&mut mgr, 3000, |m| {
+        m.timer_deadline("svc", UnitTimerKind::CgroupDrainTimeout)
+            .is_some()
+    }));
+    let dl = mgr
+        .timer_deadline("svc", UnitTimerKind::CgroupDrainTimeout)
+        .unwrap();
+    clk.store(dl, Ordering::Release);
+    assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+    assert_eq!(
+        mgr.unit_status("svc").unwrap().state,
+        ServiceState::Quarantined
+    );
+
+    // Operator/kernel removes empty cgroup dir externally before Reset, leaving stale `units[idx].cgroup` in memory.
+    mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = false;
+    write_mock_cgroup_state(&cg_dir, "svc", false, &[]);
+    fs::remove_dir_all(cg_dir.join("down").join("services").join("svc")).unwrap();
+
+    // Missing ACK must still fail closed (`ack_unverified_tree_required`).
+    let (fno, bno) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\n",
+    );
+    assert_eq!(fno, FLAG_ERROR);
+    assert!(
+        bno.contains("ERROR=ack_unverified_tree_required"),
+        "bno={bno}"
+    );
+    assert!(mgr.unit_status("svc").unwrap().contained);
+    assert!(mgr.unit_staged_manifest("svc").is_some());
+
+    // Explicit Reset with ACK must clear stale cgroup fields and swap staged manifest immediately!
+    let (fok, bok) = rpc_with_mgr(
+        &mut mgr,
+        &fx.paths.svcmgr_sock,
+        RpcOp::Reset,
+        "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+    );
+    assert_eq!(fok, 0, "bok={bok}");
+    assert!(bok.contains("STATE=Inactive"), "bok={bok}");
+
+    let st = mgr.unit_status("svc").unwrap();
+    assert_eq!(st.state, ServiceState::Inactive);
+    assert!(!st.contained);
+    assert_eq!(st.cgroup_rel_path, None);
+    assert!(mgr.unit_staged_manifest("svc").is_none());
+    assert_eq!(
+        mgr.unit_launch_manifest("svc").unwrap().exec,
+        helper2.to_string_lossy()
+    );
+
+    mgr.begin_shutdown(clk.load(Ordering::Acquire));
+    assert!(step_until(&mut mgr, 2000, |m| m.is_shutdown_complete()));
+    mgr.cleanup_on_exit();
+}

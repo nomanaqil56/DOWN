@@ -2,6 +2,22 @@
 
 All notable changes to DOWN OS are documented in this file.
 
+## [M3.3.3E1 — Cgroup State Consistency Remediation (Pending Review)] - 2027-01-02
+
+### Fixed
+- **Cgroup Membership State Consistency (`down-svcmgr`, [`state.rs`](system/down-svcmgr/src/state.rs), [`process.rs`](system/down-svcmgr/src/process.rs), [`manager.rs`](system/down-svcmgr/src/manager.rs))**:
+  - Added [`UnitSlot::has_no_cgroup_membership`](system/down-svcmgr/src/state.rs) and [`UnitSlot::clear_cgroup_membership`](system/down-svcmgr/src/state.rs) so `cgroup`, `cgroup_rel_path`, and `contained` are cleared strictly together only after verified cgroup drain/removal (or confirmed absence), replacing partial `cgroup = None` updates that left stale `cgroup_rel_path`/`contained`.
+  - Tightened [`UnitSlot::is_clean_for_manifest_swap`](system/down-svcmgr/src/state.rs) and [`apply_staged_manifest_if_eligible`](system/down-svcmgr/src/manager.rs) to require `has_no_cgroup_membership()` cleanly.
+  - Preserved fail-closed retention of `(cgroup, cgroup_rel_path, contained)` when `TimerTarget::CgroupDrainTimeout` transitions to `Quarantined(CgroupNotEmpty)` (or `Stopped` during shutdown), prevented [`resync_unit_epoll_tokens`](system/down-svcmgr/src/manager.rs) from re-registering `TOKEN_CGROUP_EVENTS_BASE` once `awaiting_cgroup_drain` is cleared, and ordered `clear_cgroup_membership()` after `finalize_post_exec_tree_terminated` in [`try_complete_cgroup_drain`](system/down-svcmgr/src/manager.rs) / [`classify_reaped_exit_with_cgroup`](system/down-svcmgr/src/process.rs) so `is_verified_confined()` socket/meta reclamation keeps seeing `contained == true`.
+  - Hardened [`RpcOp::Reset`](system/down-svcmgr/src/manager.rs): returns explicit errors on `open_existing_service_cgroup` failure (`cgroup_open_failed`), live/populated/EBUSY cgroups (`recovery_in_progress`, `cgroup_still_populated`, `cgroup_remove_failed`), and precondition checks (`managed_socket_present`, corrupt `.meta`, `ack_unverified_tree_required`, also requiring ACK if stale `u.cgroup` outlived an externally removed dir) **before** destructive cgroup `rmdir` or `.meta` unlink, clears all cgroup/security membership fields cleanly on success (including externally removed empty dir cases), transitions to `Inactive`, and calls `apply_staged_manifest_if_eligible`.
+
+### Added
+- **M1 Regression Tests (`down-svcmgr`, [`manager.rs`](system/down-svcmgr/src/manager.rs), [`integration.rs`](system/down-svcmgr/tests/integration.rs))**:
+  - Added 2 unit tests (`cgroup_drain_timeout_retains_or_clears_cgroup_fields_consistently_and_gates_swap`, `rpc_reset_validates_cgroup_open_failure_and_clears_stale_fields_strictly_after_removal`) and 2 integration tests (`m1_cgroup_drain_timeout_reset_cleanup_failure_and_staged_manifest_swap`, `m1_reset_when_cgroup_dir_removed_externally_clears_stale_state_and_swaps`), expanding workspace total from `138` to `142` (`56` in `down-svcmgr`: `39` unit + `17` integration).
+
+### Verified
+- Passed `cargo fmt --all -- --check`, `cargo clippy --workspace --offline --locked --all-targets -- -D warnings`, serial and parallel `RUSTFLAGS="-D warnings" cargo test --workspace --offline --locked` (`142/142`), `RUSTFLAGS="-D warnings" cargo build --release --offline --locked --target aarch64-unknown-linux-gnu --workspace` (ARM64 PIE ELF verified against read-only `/home/down/DOWN-BUILDS/qemu-aarch64` `libc.so.6` GLIBC symbols), `DOWN_BUILDROOT_OUT=/home/down/DOWN-BUILDS/qemu-aarch64 tests/verify-milestone-3.3.3D.sh` (`6/6` including `9/9` init script tests), and live ARM64 QEMU (`Linux 6.18.7`, disposable `rootfs.ext4` with stripped M3.3.3E1 `down-svcmgr`) verifying BusyBox PID 1, `cgroup2`, `CooperativeRoot` quarantine + staged manifest hold, `Reset` refusal/ACK override + swap, `VerifiedConfined` (`65534:65534`, `NoNewPrivs=1`, zero caps) relaunch, `setsid()` `cgroup.kill` cleanup, and clean `poweroff`.
+
 ## [Unreleased — Repository Audit & Hardening Remediation] - 2027-01-01
 
 ### Fixed

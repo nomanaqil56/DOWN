@@ -817,12 +817,15 @@ pub fn abort_pre_gate_timeout(
 }
 
 fn cleanup_unit_empty_cgroup(unit: &mut UnitSlot, cg_root: Option<&CgroupRoot>) {
-    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.take())
-        && root
+    if let (Some(root), Some(cg)) = (cg_root, unit.cgroup.take()) {
+        if root
             .verify_and_remove_empty_service_cgroup(&cg, None)
-            .is_err()
-    {
-        unit.cgroup = Some(cg);
+            .is_ok()
+        {
+            unit.clear_cgroup_membership();
+        } else {
+            unit.cgroup = Some(cg);
+        }
     }
 }
 
@@ -924,6 +927,7 @@ fn abort_pre_gate_optional(
                     .verify_and_remove_empty_service_cgroup(&cg, None)
                     .is_ok()
                 {
+                    unit.clear_cgroup_membership();
                     true
                 } else {
                     unit.cgroup = Some(cg);
@@ -1209,7 +1213,7 @@ pub fn classify_reaped_exit_with_cgroup(
                         "[MISSING_CGROUP_FOR_CONTAINED_META] pre-gate cgroup '{}' disappeared during abort",
                         cg.cgroup_rel_path
                     );
-                    unit.cgroup = None;
+                    unit.clear_cgroup_membership();
                     unit.awaiting_cgroup_drain = false;
                     unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
                     unit.state = ServiceState::Quarantined;
@@ -1220,7 +1224,7 @@ pub fn classify_reaped_exit_with_cgroup(
                 unit.pre_gate_abort_pending = true;
                 return (ServiceState::Stopping, None, true);
             }
-            unit.cgroup = None;
+            unit.clear_cgroup_membership();
         }
         unit.awaiting_cgroup_drain = false;
         if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
@@ -1275,7 +1279,7 @@ pub fn classify_reaped_exit_with_cgroup(
                         "[MISSING_CGROUP_FOR_CONTAINED_META] cgroup '{}' vanished on pre-exec errno={errno}",
                         cg.cgroup_rel_path
                     );
-                    unit.cgroup = None;
+                    unit.clear_cgroup_membership();
                     unit.awaiting_cgroup_drain = false;
                     unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
                     unit.state = ServiceState::Quarantined;
@@ -1288,7 +1292,7 @@ pub fn classify_reaped_exit_with_cgroup(
                 unit.state = ServiceState::Stopping;
                 return (ServiceState::Stopping, None, true);
             }
-            unit.cgroup = None;
+            unit.clear_cgroup_membership();
         }
         unit.awaiting_cgroup_drain = false;
         if let Some(sock) = store.check_managed_sockets_absent(&unit.manifest) {
@@ -1326,7 +1330,7 @@ pub fn classify_reaped_exit_with_cgroup(
                     cg.cgroup_rel_path,
                     disp.format_short()
                 );
-                unit.cgroup = None;
+                unit.clear_cgroup_membership();
                 unit.awaiting_cgroup_drain = false;
                 unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
                 unit.state = ServiceState::Quarantined;
@@ -1356,7 +1360,7 @@ pub fn classify_reaped_exit_with_cgroup(
                     cg.cgroup_rel_path,
                     disp.format_short()
                 );
-                unit.cgroup = None;
+                unit.clear_cgroup_membership();
                 unit.awaiting_cgroup_drain = false;
                 unit.quarantine_reason = QuarantineReason::MissingCgroupForContainedMeta;
                 unit.state = ServiceState::Quarantined;
@@ -1369,7 +1373,7 @@ pub fn classify_reaped_exit_with_cgroup(
         }
         unit.cgroup = None;
         unit.awaiting_cgroup_drain = false;
-        return finalize_post_exec_tree_terminated(
+        let out = finalize_post_exec_tree_terminated(
             unit,
             store,
             disp,
@@ -1378,6 +1382,10 @@ pub fn classify_reaped_exit_with_cgroup(
             restart_requested_by_operator,
             now_ms,
         );
+        // Safe to clear all cgroup membership fields strictly AFTER `finalize_post_exec_tree_terminated`
+        // evaluates `unit.is_verified_confined()` for socket reclaim and `.meta` cleanup.
+        unit.clear_cgroup_membership();
+        return out;
     }
 
     if shutting_down {

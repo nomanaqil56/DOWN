@@ -745,11 +745,25 @@ impl UnitSlot {
             && self.pidfd.is_none()
             && !self.execution_may_have_occurred
             && !self.meta_retained
-            && self.cgroup.is_none()
+            && self.has_no_cgroup_membership()
             && !self.awaiting_cgroup_drain
             && self.exec_rd.is_none()
             && self.ack_rd.is_none()
             && self.gate_wr.is_none()
+    }
+
+    /// Returns `true` strictly when no cgroup handle, relative path, or containment
+    /// flag remains associated with this unit slot.
+    pub fn has_no_cgroup_membership(&self) -> bool {
+        self.cgroup.is_none() && self.cgroup_rel_path.is_none() && !self.contained
+    }
+
+    /// Clears the three mutually dependent cgroup membership fields together
+    /// strictly after the cgroup directory has been safely removed or confirmed absent.
+    pub fn clear_cgroup_membership(&mut self) {
+        self.cgroup = None;
+        self.cgroup_rel_path = None;
+        self.contained = false;
     }
 
     pub fn clear_process_handles(&mut self) {
@@ -772,9 +786,7 @@ impl UnitSlot {
     }
 
     pub fn clear_cgroup_and_security_state(&mut self) {
-        self.cgroup = None;
-        self.cgroup_rel_path = None;
-        self.contained = false;
+        self.clear_cgroup_membership();
         self.confinement_class = ConfinementClass::Uncontained;
         self.security_no_new_privs = false;
         self.security_caps_cleared = false;

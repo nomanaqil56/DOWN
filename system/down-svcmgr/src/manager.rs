@@ -815,7 +815,7 @@ impl DownSvcmgr {
     fn finish_cgroup_recovery(&mut self, idx: usize) {
         self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
         self.timers.cancel(TimerTarget::CgroupDrainTimeout(idx));
-        self.units[idx].cgroup = None;
+        self.units[idx].clear_cgroup_membership();
         self.units[idx].awaiting_cgroup_drain = false;
         let plan = std::mem::take(&mut self.recovery_cgroup[idx]);
 
@@ -1033,7 +1033,7 @@ impl DownSvcmgr {
                 && self.units[idx].pid.is_none()
                 && !self.units[idx].execution_may_have_occurred
                 && !self.units[idx].meta_retained
-                && self.units[idx].cgroup.is_none()
+                && self.units[idx].has_no_cgroup_membership()
                 && !self.units[idx].awaiting_cgroup_drain
                 && !self.recovery_active[idx]
                 && !self.recovery_cgroup[idx].active);
@@ -1231,7 +1231,9 @@ impl DownSvcmgr {
                     service_id,
                 );
             }
-            if let Some(ref cg) = u.cgroup {
+            if u.awaiting_cgroup_drain
+                && let Some(ref cg) = u.cgroup
+            {
                 let tok = TOKEN_CGROUP_EVENTS_BASE + pos as u64;
                 let fd = cg.events_fd();
                 let was_reg = previously_registered_fds.contains(&fd.as_raw_fd());
@@ -1545,6 +1547,7 @@ impl DownSvcmgr {
                     now_ms,
                 },
             );
+            self.units[idx].clear_cgroup_membership();
             if let Some(m) = msg {
                 self.log_fwd.log_manager(LogLevel::Warning, &m, true);
             }
@@ -1556,6 +1559,12 @@ impl DownSvcmgr {
                 }
                 ServiceState::Quarantined | ServiceState::Stopped if !self.shutting_down => {
                     self.handle_permanent_unit_loss(idx, now_ms);
+                    if st == ServiceState::Stopped {
+                        self.apply_staged_manifest_if_eligible(idx);
+                    }
+                }
+                ServiceState::Stopped if self.shutting_down => {
+                    self.apply_staged_manifest_if_eligible(idx);
                 }
                 _ => {}
             }
@@ -1571,6 +1580,9 @@ impl DownSvcmgr {
             self.restart_requested[idx],
             now_ms,
         );
+        // Clear all three cgroup membership fields only AFTER `finalize_post_exec_tree_terminated`
+        // evaluates `is_verified_confined()` for socket reclaim and `.meta` cleanup.
+        self.units[idx].clear_cgroup_membership();
         self.apply_post_exit_transition(idx, new_state, detail, now_ms);
     }
 
@@ -2181,7 +2193,9 @@ impl DownSvcmgr {
                             self.unregister_token_only(TOKEN_CGROUP_EVENTS_BASE + idx as u64);
                             self.units[idx].awaiting_cgroup_drain = false;
                             self.recovery_cgroup[idx] = RecoveryCgroupPlan::default();
-                            // Fail closed: keep cgroup, .meta, and any MANAGED_SOCKET untouched!
+                            // Fail closed: the cgroup failed empty-drain verification, so processes may still
+                            // reside inside it. Deliberately retain `cgroup`, `cgroup_rel_path`, `contained`,
+                            // `.meta`, and any `MANAGED_SOCKET` until `RpcOp::Reset` confirms safe removal!
                             self.units[idx].state = if self.shutting_down {
                                 ServiceState::Stopped
                             } else {
@@ -2888,17 +2902,34 @@ impl DownSvcmgr {
                 ) {
                     return (FLAG_ERROR, "OK=0\nERROR=invalid_state\n".into(), false);
                 }
-                if self.recovery_active[idx] || self.units[idx].awaiting_cgroup_drain {
+                if self.recovery_active[idx]
+                    || self.units[idx].awaiting_cgroup_drain
+                    || self.units[idx].pid.is_some()
+                {
                     return (
                         FLAG_ERROR,
                         "OK=0\nERROR=recovery_in_progress\n".into(),
                         false,
                     );
                 }
-                if let Ok(Some(ref cg)) = self.cgroup_root.open_existing_service_cgroup(id) {
+                let disk_cg = match self.cgroup_root.open_existing_service_cgroup(id) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "[CGROUP_OPEN_FAILED] cannot inspect cgroup for '{id}' during RESET: {err}"
+                            ),
+                            true,
+                        );
+                        return (FLAG_ERROR, "OK=0\nERROR=cgroup_open_failed\n".into(), false);
+                    }
+                };
+                if let Some(ref cg) = disk_cg {
                     if cg
                         .is_populated(&self.cgroup_root.config.faults)
                         .unwrap_or(true)
+                        || cg.read_procs_pids().map(|p| !p.is_empty()).unwrap_or(true)
                     {
                         return (
                             FLAG_ERROR,
@@ -2906,17 +2937,17 @@ impl DownSvcmgr {
                             false,
                         );
                     }
-                    if self
-                        .cgroup_root
-                        .verify_and_remove_empty_service_cgroup(cg, None)
-                        .is_err()
-                    {
-                        return (
-                            FLAG_ERROR,
-                            "OK=0\nERROR=cgroup_remove_failed\n".into(),
-                            false,
-                        );
-                    }
+                } else if let Some(ref mem_cg) = self.units[idx].cgroup
+                    && (mem_cg
+                        .is_populated(&self.cgroup_root.config.faults)
+                        .unwrap_or(false)
+                        || mem_cg.read_procs_pids().is_ok_and(|p| !p.is_empty()))
+                {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=cgroup_still_populated\n".into(),
+                        false,
+                    );
                 }
                 if self
                     .store
@@ -2954,12 +2985,45 @@ impl DownSvcmgr {
                     .requires_unverified_tree_ack()
                     || (self.units[idx].execution_may_have_occurred
                         && !self.units[idx].is_verified_confined())
+                    || (self.units[idx].cgroup.is_some() && disk_cg.is_none())
                     || matches!(meta_stat, MetaStatus::Valid(ref r) if r.phase != MetaPhase::Launching);
                 let ack_given = kv.get("ACK_UNVERIFIED_TREE") == Some("1");
                 if needs_ack && !ack_given {
                     return (
                         FLAG_ERROR,
                         "OK=0\nERROR=ack_unverified_tree_required\n".into(),
+                        false,
+                    );
+                }
+                if let Some(ref cg) = disk_cg {
+                    if let Err(err) = self
+                        .cgroup_root
+                        .verify_and_remove_empty_service_cgroup(cg, self.units[idx].pid)
+                    {
+                        self.log_fwd.log_manager(
+                            LogLevel::Error,
+                            &format!(
+                                "[CGROUP_REMOVE_FAILED] cannot remove cgroup for '{id}' during RESET: {err}"
+                            ),
+                            true,
+                        );
+                        let msg = if err.contains("[CGROUP_NOT_EMPTY]") {
+                            "OK=0\nERROR=cgroup_still_populated\n"
+                        } else {
+                            "OK=0\nERROR=cgroup_remove_failed\n"
+                        };
+                        return (FLAG_ERROR, msg.into(), false);
+                    }
+                    // Directory is now verified empty and removed on disk; never keep a stale
+                    // handle/path in memory even if the subsequent `.meta` unlink fails.
+                    self.units[idx].clear_cgroup_membership();
+                } else if self.units[idx].cgroup.is_some()
+                    && !self.cgroup_root.is_active()
+                    && self.cgroup_root.config.faults.simulate_rmdir_ebusy
+                {
+                    return (
+                        FLAG_ERROR,
+                        "OK=0\nERROR=cgroup_remove_failed\n".into(),
                         false,
                     );
                 }
@@ -2981,6 +3045,7 @@ impl DownSvcmgr {
                     );
                 }
                 let u = &mut self.units[idx];
+                u.clear_cgroup_and_security_state();
                 u.meta_retained = false;
                 u.execution_may_have_occurred = false;
                 u.exec_timeout_triggered = false;
@@ -2990,7 +3055,14 @@ impl DownSvcmgr {
                 u.failure_ring_ms.clear();
                 u.state = ServiceState::Inactive;
                 self.apply_staged_manifest_if_eligible(idx);
-                (0, format!("OK=1\nSERVICE={id}\nSTATE=Inactive\n"), false)
+                (
+                    0,
+                    format!(
+                        "OK=1\nSERVICE={id}\nSTATE={}\n",
+                        self.units[idx].state.as_str()
+                    ),
+                    false,
+                )
             }
             RpcOp::Shutdown => (0, "OK=1\nSHUTDOWN=starting\n".into(), true),
             RpcOp::Reload => {
@@ -3421,6 +3493,307 @@ mod tests {
             }
             assert_eq!(mgr.ipc_idle_deadline(), Some(orig_ipc_idle));
         }
+
+        mgr.cleanup_on_exit();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cgroup_drain_timeout_retains_or_clears_cgroup_fields_consistently_and_gates_swap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "down-svcmgr-m1-drain-{}-{nanos}",
+            std::process::id()
+        ));
+        let services_dir = root.join("services");
+        let run_dir = root.join("run");
+        let cg_dir = root.join("cgfs");
+        fs::create_dir_all(&services_dir).unwrap();
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+        let passwd = root.join("passwd");
+        let group = root.join("group");
+        let uid = sys::current_uid();
+        let gid = sys::current_egid();
+        fs::write(&passwd, format!("tester:x:{uid}:{gid}:test:/:/bin/sh\n")).unwrap();
+        fs::write(&group, format!("tester:x:{gid}:tester\n")).unwrap();
+
+        let bin1 = root.join("svc-bin-1");
+        let bin2 = root.join("svc-bin-2");
+        fs::write(&bin1, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&bin2, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin1, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin2, Permissions::from_mode(0o755)).unwrap();
+
+        let svc_file = services_dir.join("svc.service");
+        let write_unit_file = |exec: &PathBuf| {
+            fs::write(
+                &svc_file,
+                format!(
+                    "SERVICE_ID=svc\nEXEC={}\nUSER=tester\nGROUP=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\nMANAGED_SOCKET=/run/down/svc.sock\n",
+                    exec.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&svc_file, Permissions::from_mode(0o644)).unwrap();
+        };
+        write_unit_file(&bin1);
+
+        let clk = Arc::new(AtomicU64::new(100_000));
+        let cfg = ManagerConfig {
+            services_dir: services_dir.clone(),
+            runtime_paths: RuntimePaths::in_dir(&run_dir),
+            manifest_policy: ManifestPolicy::for_tests(&passwd, &group),
+            cgroup_config: CgroupConfig::in_test_dir(&cg_dir),
+            require_ipc_uid: Some(sys::current_euid()),
+            auto_start_units: false,
+            shutdown_wall_timeout_ms: 15_000,
+        };
+        let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk.clone())).unwrap();
+        assert!(mgr.cgroup_root().is_active());
+
+        // 1) Simulate a service entering cgroup drain while still populated, with a staged manifest pending.
+        let cg = mgr.cgroup_root.prepare_fresh_service_cgroup("svc").unwrap();
+        mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = true;
+        let cg_svc_dir = cg_dir.join("down").join("services").join("svc");
+        fs::write(cg_svc_dir.join("cgroup.events"), b"populated 1\nfrozen 0\n").unwrap();
+        fs::write(cg_svc_dir.join("cgroup.procs"), b"777771\n").unwrap();
+
+        let fake_sock = run_dir.join("svc.sock");
+        fs::create_dir_all(&run_dir).unwrap();
+        let _fake_sock_dgram = std::os::unix::net::UnixDatagram::bind(&fake_sock).unwrap();
+
+        mgr.units[0].cgroup = Some(cg);
+        mgr.units[0].cgroup_rel_path = Some("/down/services/svc".into());
+        mgr.units[0].contained = true;
+        mgr.units[0].confinement_class = ConfinementClass::VerifiedConfined;
+        mgr.units[0].security_no_new_privs = true;
+        mgr.units[0].security_caps_cleared = true;
+        mgr.units[0].security_exec_fcaps_absent = true;
+        mgr.units[0].execution_may_have_occurred = true;
+        mgr.units[0].meta_retained = true;
+        mgr.units[0].awaiting_cgroup_drain = true;
+        mgr.units[0].state = ServiceState::Stopping;
+        mgr.stop_requested[0] = true;
+
+        write_unit_file(&bin2);
+        assert!(mgr.reload_now().is_ok());
+        assert!(matches!(
+            mgr.units[0].staged_manifest,
+            Some(StagedManifest::Update(ref m)) if m.exec == bin2.to_string_lossy()
+        ));
+
+        let drain_dl = 100_000 + CGROUP_DRAIN_TIMEOUT_MS;
+        mgr.timers
+            .schedule(TimerTarget::CgroupDrainTimeout(0), drain_dl);
+        clk.store(drain_dl, Ordering::Release);
+        assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+
+        // Drain failed at timeout -> MUST Quarantine(CgroupNotEmpty) and RETAIN all three cgroup fields + socket, blocking swap!
+        let u = &mgr.units[0];
+        assert_eq!(u.state, ServiceState::Quarantined);
+        assert_eq!(u.quarantine_reason, QuarantineReason::CgroupNotEmpty);
+        assert!(!u.awaiting_cgroup_drain);
+        assert!(u.cgroup.is_some());
+        assert_eq!(u.cgroup_rel_path.as_deref(), Some("/down/services/svc"));
+        assert!(u.contained);
+        assert!(!u.has_no_cgroup_membership());
+        assert!(!u.is_clean_for_manifest_swap());
+        assert!(u.staged_manifest.is_some());
+        assert!(fake_sock.exists());
+
+        // Reload while Quarantined with retained `cgroup` MUST NOT register cgroup.events token because awaiting_cgroup_drain == false.
+        assert!(mgr.reload_now().is_ok());
+        assert!(!mgr.is_token_registered(TOKEN_CGROUP_EVENTS_BASE));
+
+        // 2) Now simulate CgroupDrainTimeout firing when the cgroup actually HAS drained cleanly on retry.
+        mgr.cgroup_root_mut().config.faults.simulate_populated_stuck = false;
+        fs::write(cg_svc_dir.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        fs::write(cg_svc_dir.join("cgroup.procs"), b"").unwrap();
+        mgr.units[0].state = ServiceState::Stopping;
+        mgr.units[0].quarantine_reason = QuarantineReason::None;
+        mgr.units[0].awaiting_cgroup_drain = true;
+        let retry_dl = drain_dl + CGROUP_DRAIN_TIMEOUT_MS;
+        mgr.timers
+            .schedule(TimerTarget::CgroupDrainTimeout(0), retry_dl);
+        clk.store(retry_dl, Ordering::Release);
+        assert!(mgr.process_expired_timers_now().unwrap() >= 1);
+
+        let u_done = &mgr.units[0];
+        assert_eq!(u_done.state, ServiceState::Stopped);
+        assert!(u_done.cgroup.is_none());
+        assert!(u_done.cgroup_rel_path.is_none());
+        assert!(!u_done.contained);
+        assert!(u_done.has_no_cgroup_membership());
+        assert!(u_done.is_clean_for_manifest_swap());
+        assert!(
+            !fake_sock.exists(),
+            "VerifiedConfined drain completion must reclaim socket before clearing contained"
+        );
+        assert!(!cg_svc_dir.exists());
+        assert!(u_done.staged_manifest.is_none());
+        assert_eq!(u_done.manifest.exec, bin2.to_string_lossy());
+
+        mgr.cleanup_on_exit();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpc_reset_validates_cgroup_open_failure_and_clears_stale_fields_strictly_after_removal() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "down-svcmgr-m1-reset-{}-{nanos}",
+            std::process::id()
+        ));
+        let services_dir = root.join("services");
+        let run_dir = root.join("run");
+        let cg_dir = root.join("cgfs");
+        fs::create_dir_all(&services_dir).unwrap();
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cgroup.procs"), b"").unwrap();
+        fs::write(cg_dir.join("cgroup.controllers"), b"cpuset cpu io memory\n").unwrap();
+
+        let passwd = root.join("passwd");
+        let group = root.join("group");
+        let uid = sys::current_uid();
+        let gid = sys::current_egid();
+        fs::write(&passwd, format!("tester:x:{uid}:{gid}:test:/:/bin/sh\n")).unwrap();
+        fs::write(&group, format!("tester:x:{gid}:tester\n")).unwrap();
+
+        let bin1 = root.join("svc-bin-1");
+        let bin2 = root.join("svc-bin-2");
+        fs::write(&bin1, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&bin2, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin1, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin2, Permissions::from_mode(0o755)).unwrap();
+
+        let svc_file = services_dir.join("svc.service");
+        let write_unit_file = |exec: &PathBuf| {
+            fs::write(
+                &svc_file,
+                format!(
+                    "SERVICE_ID=svc\nEXEC={}\nUSER=tester\nGROUP=tester\nREADINESS_MODE=none\nRESTART_POLICY=never\n",
+                    exec.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&svc_file, Permissions::from_mode(0o644)).unwrap();
+        };
+        write_unit_file(&bin1);
+
+        let clk = Arc::new(AtomicU64::new(200_000));
+        let cfg = ManagerConfig {
+            services_dir: services_dir.clone(),
+            runtime_paths: RuntimePaths::in_dir(&run_dir),
+            manifest_policy: ManifestPolicy::for_tests(&passwd, &group),
+            cgroup_config: CgroupConfig::in_test_dir(&cg_dir),
+            require_ipc_uid: Some(sys::current_euid()),
+            auto_start_units: false,
+            shutdown_wall_timeout_ms: 15_000,
+        };
+        let mut mgr = DownSvcmgr::start_with_clock(cfg, Some(clk)).unwrap();
+
+        let cg = mgr.cgroup_root.prepare_fresh_service_cgroup("svc").unwrap();
+        let cg_svc_dir = cg_dir.join("down").join("services").join("svc");
+        fs::write(cg_svc_dir.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        fs::write(cg_svc_dir.join("cgroup.procs"), b"").unwrap();
+
+        mgr.units[0].cgroup = Some(cg);
+        mgr.units[0].cgroup_rel_path = Some("down/services/svc".into());
+        mgr.units[0].contained = true;
+        mgr.units[0].confinement_class = ConfinementClass::VerifiedConfined;
+        mgr.units[0].execution_may_have_occurred = true;
+        mgr.units[0].meta_retained = true;
+        mgr.units[0].state = ServiceState::Quarantined;
+        mgr.units[0].quarantine_reason = QuarantineReason::CgroupNotEmpty;
+
+        write_unit_file(&bin2);
+        assert!(mgr.reload_now().is_ok());
+        assert!(mgr.units[0].staged_manifest.is_some());
+
+        // 1) Non-directory symlink at service cgroup path must cause `Reset` to fail closed with `cgroup_open_failed`.
+        let decoy = root.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::remove_dir_all(&cg_svc_dir).unwrap();
+        std::os::unix::fs::symlink(&decoy, &cg_svc_dir).unwrap();
+        let (f_open, b_open, _) = mgr.execute_rpc(
+            RpcOp::Reset,
+            "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+            200_000,
+        );
+        assert_ne!(f_open, 0);
+        assert!(b_open.contains("ERROR=cgroup_open_failed"), "resp={b_open}");
+        assert_eq!(mgr.units[0].state, ServiceState::Quarantined);
+        assert!(mgr.units[0].cgroup.is_some());
+        assert!(mgr.units[0].staged_manifest.is_some());
+
+        // 2) Restore empty directory on disk, verify missing ACK returns `ack_unverified_tree_required` BEFORE removing dir!
+        fs::remove_file(&cg_svc_dir).unwrap();
+        let fresh_cg = mgr.cgroup_root.prepare_fresh_service_cgroup("svc").unwrap();
+        fs::write(cg_svc_dir.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+        fs::write(cg_svc_dir.join("cgroup.procs"), b"").unwrap();
+        mgr.units[0].cgroup = Some(fresh_cg);
+
+        let (f_ack, b_ack, _) = mgr.execute_rpc(RpcOp::Reset, "SERVICE=svc\n", 200_000);
+        assert_ne!(f_ack, 0);
+        assert!(
+            b_ack.contains("ERROR=ack_unverified_tree_required"),
+            "resp={b_ack}"
+        );
+        assert!(
+            cg_svc_dir.exists(),
+            "ACK failure must not unlink cgroup dir prematurely"
+        );
+
+        // 3) Inject EBUSY on rmdir -> fails closed with `cgroup_remove_failed` and retains all fields.
+        mgr.cgroup_root_mut().config.faults.simulate_rmdir_ebusy = true;
+        let (f_ebusy, b_ebusy, _) = mgr.execute_rpc(
+            RpcOp::Reset,
+            "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+            200_000,
+        );
+        assert_ne!(f_ebusy, 0);
+        assert!(
+            b_ebusy.contains("ERROR=cgroup_remove_failed"),
+            "resp={b_ebusy}"
+        );
+        assert_eq!(mgr.units[0].state, ServiceState::Quarantined);
+        assert!(mgr.units[0].cgroup.is_some());
+        assert!(mgr.units[0].contained);
+        assert!(mgr.units[0].staged_manifest.is_some());
+        mgr.cgroup_root_mut().config.faults.simulate_rmdir_ebusy = false;
+
+        // 4) Simulate empty cgroup directory already removed externally while stale `(cgroup, cgroup_rel_path, contained)` remained.
+        fs::remove_dir_all(&cg_svc_dir).unwrap();
+        let (f_noack2, b_noack2, _) = mgr.execute_rpc(RpcOp::Reset, "SERVICE=svc\n", 200_000);
+        assert_ne!(f_noack2, 0);
+        assert!(b_noack2.contains("ERROR=ack_unverified_tree_required"));
+
+        let (f_ok, b_ok, _) = mgr.execute_rpc(
+            RpcOp::Reset,
+            "SERVICE=svc\nACK_UNVERIFIED_TREE=1\n",
+            200_000,
+        );
+        assert_eq!(f_ok, 0, "resp={b_ok}");
+        assert!(b_ok.contains("STATE=Inactive"), "resp={b_ok}");
+
+        let u_clean = &mgr.units[0];
+        assert_eq!(u_clean.state, ServiceState::Inactive);
+        assert!(u_clean.cgroup.is_none());
+        assert!(u_clean.cgroup_rel_path.is_none());
+        assert!(!u_clean.contained);
+        assert!(u_clean.has_no_cgroup_membership());
+        assert!(u_clean.is_clean_for_manifest_swap());
+        assert!(u_clean.staged_manifest.is_none());
+        assert_eq!(u_clean.manifest.exec, bin2.to_string_lossy());
 
         mgr.cleanup_on_exit();
         let _ = fs::remove_dir_all(&root);
